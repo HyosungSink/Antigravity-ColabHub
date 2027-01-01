@@ -68,20 +68,27 @@ def _isolate_test_environment(
         lambda _url, _background=False: False,
     )
 
-    sv_mod = sys.modules.get("secrets_vault")
-    if sv_mod is not None and hasattr(sv_mod, "invalidate_secrets_cache"):
-        sv_mod.invalidate_secrets_cache()
-    dc_mod = sys.modules.get("drive_creds")
-    if dc_mod is not None and hasattr(dc_mod, "clear_drive_token_cache"):
-        dc_mod.clear_drive_token_cache()
-
-    try:
-        yield
-    finally:
-        settings.set_data_dir(prev_dir)
+    def _reset_runtime_caches() -> None:
         sv_mod = sys.modules.get("secrets_vault")
         if sv_mod is not None and hasattr(sv_mod, "invalidate_secrets_cache"):
             sv_mod.invalidate_secrets_cache()
         dc_mod = sys.modules.get("drive_creds")
         if dc_mod is not None and hasattr(dc_mod, "clear_drive_token_cache"):
             dc_mod.clear_drive_token_cache()
+        aa_mod = sys.modules.get("auth_adapter")
+        if aa_mod is not None and hasattr(aa_mod, "invalidate_token_cache"):
+            aa_mod.invalidate_token_cache()
+        rm_mod = sys.modules.get("runtime_manager")
+        if rm_mod is not None and hasattr(rm_mod, "invalidate_telemetry_cache"):
+            rm_mod.invalidate_telemetry_cache()
+        srv_mod = sys.modules.get("server")
+        if srv_mod is not None and hasattr(srv_mod, "_invalidate_snapshot_cache"):
+            srv_mod._invalidate_snapshot_cache()
+
+    _reset_runtime_caches()
+
+    try:
+        yield
+    finally:
+        settings.set_data_dir(prev_dir)
+        _reset_runtime_caches()

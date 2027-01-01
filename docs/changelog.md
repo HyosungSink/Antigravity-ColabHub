@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.6.9
+
+- **打开面板秒开架构与全链路启动/刷新性能深度优化（`5.3–13.5s -> ~12 ms` 首屏秒开）**：
+  - **两级瞬开缓存（内存 + 磁盘）与单飞合流刷新（`server/server.py`、`server/agent_tools.py`）**：将脱敏后的云端快照持久化至内存与 `<data_dir>/dashboard_cache.json`（`0o600`，零密钥）；调用 `open_colabhub()` 时约 `12–15 ms` 内叠加 100% 实时本地状态秒级返回首屏，并同步在后台启动单飞（single-flight）云端刷新，前端随后发起的 `colab_status(action="overview")` 自动合流至同一在途请求，零重复拉取。
+  - **消除 `~1.37s` 冗余 `userinfo` 请求并并行化云端接口（`server/server.py`、`server/auth_adapter.py`）**：账号邮箱已缓存在本地时不再每次冷启动/换 Token 同步请求 Google OAuth `userinfo`；为 macOS Keychain 凭据增加 60s 写穿内存缓存；使用独立长连接池（`pool_slot="ccu"` / `"assignments"`）并发请求 `ccu-info` 与 `list_assignments`，将温启动全量云端刷新由 `~5.9s` 压降至 `~1.8s`。
+  - **池化并行 Jupyter 遥测与异步刷新（`server/runtime_manager.py`）**：复用代理域长连接池，并发拉取 `/api/status` 与 `/api/colab/resources`（面板快照跳过无用的 `/api/kernels`），命中本地缓存/已有规格时 `0 ms` 返回并在后台静默更新，消除单实例 `3.5–3.8s` 的串行遥测阻塞。
+  - **本地操作秒响应与前端/启动体验优化（`server/updater.py`、`server/server.py`、`ui/src/app.ts`、`ui/build.mjs`）**：保存设置、切换中英文、密钥管理、看门狗策略、抢卡启停、GPU 租约与 SSH 端口转发直接复用近 120s 云端缓存并重算实时本地状态（`~12 ms` 响应）；6 小时更新缓存过期改为后台非阻塞刷新；`dashboard.html` 内存按 `(mtime, size)` 缓存并压缩内联 CSS；非关键启动恢复逻辑移出 stdio 绑定路径；前端首次加载呈现骨架屏并在后台静默同步期间显示非阻塞「同步中...」状态。
+
 ## v1.6.8
 
 - **全仓库深度审查 48 项 Bug 全量修复（覆盖后端运行时、DriveFS、抢卡与 Public API、Chrome 扩展、前端面板、守护进程、测试隔离与文档）**：

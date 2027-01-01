@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.6.8" }, {});
+const app = new App({ name: "ColabHub", version: "1.6.9" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -55,6 +55,10 @@ let pendingEditorDiscardAction: (() => void) | null = null;
 let pendingShutdownTimer: number | null = null;
 let pendingShutdownSyncedAt = 0;
 let pendingShutdownZeroRefreshed = false;
+
+// Instant-open stale-while-revalidate follow-up tracking (v1.6.9)
+let syncingFollowupForUpdatedAt: string | null = null;
+let bootFallbackTimer: number | null = null;
 
 function resetTerminalWriteQueue() {
   terminalWriteEpoch++;
@@ -1134,6 +1138,11 @@ function applySnapshotFromResult(result: any, silent = false) {
   const snap = sc?.snapshot || (sc?.cloud ? sc : null);
   if (!snap) return;
 
+  if (bootFallbackTimer !== null) {
+    window.clearTimeout(bootFallbackTimer);
+    bootFallbackTimer = null;
+  }
+
   // Invalidate any stale in-flight silent refresh / sniper poll
   if (!silent) {
     state.refreshEpoch++;
@@ -1171,6 +1180,21 @@ function applySnapshotFromResult(result: any, silent = false) {
     if (a.drive_mount_job && !a.drive_mount_job.finished) {
       state.driveMountJobs[a.endpoint] = a.drive_mount_job;
     }
+  }
+
+  // Instant-open SWR: when server returned a warm cached snapshot with syncing=true,
+  // render immediately and join the server's in-flight live refresh in the background.
+  const needsLiveFollowup = Boolean(state.currentSnapshot.syncing);
+  const snapUpdatedAt = state.currentSnapshot.updated_at || "";
+  if (!needsLiveFollowup) {
+    syncingFollowupForUpdatedAt = null;
+  } else if (syncingFollowupForUpdatedAt !== snapUpdatedAt && !state.isRefreshing) {
+    syncingFollowupForUpdatedAt = snapUpdatedAt;
+    window.setTimeout(() => {
+      if (state.currentSnapshot?.syncing && !state.isRefreshing) {
+        void refreshNow(true);
+      }
+    }, 0);
   }
 
   if (silent && shouldSkipSilentRender()) {
@@ -3377,7 +3401,22 @@ function render() {
     `
       : "";
 
-  let bodyHtml = `<div class="card"><div class="empty-desc">${escapeHtml(t("正在读取 Google Colab 云端状态...", "Loading Google Colab cloud status..."))}</div></div>`;
+  let bodyHtml = `
+    <div class="skeleton-shell" aria-busy="true" aria-label="${escapeHtml(t("正在加载 ColabHub...", "Loading ColabHub..."))}">
+      <div class="skeleton-kpi-grid">
+        <div class="card skeleton-kpi"><div class="skeleton-line skeleton-w-40"></div><div class="skeleton-line skeleton-lg skeleton-w-70"></div><div class="skeleton-line skeleton-w-55"></div></div>
+        <div class="card skeleton-kpi"><div class="skeleton-line skeleton-w-40"></div><div class="skeleton-line skeleton-lg skeleton-w-55"></div><div class="skeleton-line skeleton-w-65"></div></div>
+        <div class="card skeleton-kpi"><div class="skeleton-line skeleton-w-40"></div><div class="skeleton-line skeleton-lg skeleton-w-50"></div><div class="skeleton-line skeleton-w-60"></div></div>
+      </div>
+      <div class="card skeleton-block">
+        <div class="skeleton-line skeleton-w-30"></div>
+        <div class="skeleton-card-grid">
+          <div class="skeleton-mini-card"></div>
+          <div class="skeleton-mini-card"></div>
+          <div class="skeleton-mini-card"></div>
+        </div>
+      </div>
+    </div>`;
   if (snap) {
     if (state.showSettings) {
       bodyHtml = renderSettingsPanel(snap);
@@ -3392,6 +3431,8 @@ function render() {
     }
   }
 
+  const isSyncingLive = Boolean(snap?.syncing || state.isRefreshing);
+
   root.innerHTML = `
     <div class="shell">
       <header class="topbar">
@@ -3402,7 +3443,10 @@ function render() {
               <span class="brand-title">ColabHub</span>
               ${headerStatusHtml}
             </div>
-            <div class="brand-sub">${escapeHtml(t("同步于", "Synced"))} <span id="sync-time-label">${formatLocalTime(snap?.updated_at)}</span></div>
+            <div class="brand-sub">
+              ${escapeHtml(t("同步于", "Synced"))} <span id="sync-time-label">${formatLocalTime(snap?.updated_at)}</span>
+              ${isSyncingLive && snap ? `<span class="sync-badge">${escapeHtml(t("同步中...", "Syncing..."))}</span>` : ""}
+            </div>
           </div>
         </div>
         <div class="controls">
@@ -3410,7 +3454,7 @@ function render() {
           <button id="btn-toggle-locale" class="btn btn-secondary btn-sm locale-btn" title="${escapeHtml(t("切换界面语言 (中文 / EN)", "Switch UI Language (EN / 中文)"))}">
             ${state.uiLocale === "en" ? "中文" : "EN"}
           </button>
-          <button id="btn-refresh" class="btn btn-secondary btn-sm ${state.isRefreshing ? "is-spinning" : ""}" ${state.isRefreshing ? "disabled" : ""} title="${escapeHtml(t("立即刷新", "Refresh now"))}">
+          <button id="btn-refresh" class="btn btn-secondary btn-sm ${isSyncingLive ? "is-spinning" : ""}" ${state.isRefreshing ? "disabled" : ""} title="${escapeHtml(t("立即刷新", "Refresh now"))}">
             ${ICONS.refresh}
           </button>
           <button id="btn-settings" class="btn btn-secondary btn-sm btn-icon-rel ${state.showSettings ? "btn-settings-active" : ""}" title="${escapeHtml(t("插件设置与更新检查", "Settings & updates"))}">
@@ -5006,7 +5050,7 @@ function bindEvents() {
 
 // Register handlers BEFORE connecting so no notification is missed.
 app.ontoolinput = () => {
-  if (!isUserTyping()) render();
+  if (!state.currentSnapshot && !isUserTyping()) render();
 };
 
 app.ontoolresult = (result) => {
@@ -5020,6 +5064,10 @@ app.onhostcontextchanged = (ctx) => {
 };
 
 app.onteardown = async () => {
+  if (bootFallbackTimer !== null) {
+    window.clearTimeout(bootFallbackTimer);
+    bootFallbackTimer = null;
+  }
   if (state.pollTimer !== null) {
     window.clearInterval(state.pollTimer);
     state.pollTimer = null;
@@ -5068,8 +5116,18 @@ async function init() {
   const savedLocale = state.currentSnapshot?.preferences?.ui_locale;
   if (ctx?.locale && savedLocale !== "zh" && savedLocale !== "en") {
     const det = setLocale(ctx.locale);
-    state.uiLocale = det;
-    render();
+    if (det !== state.uiLocale) {
+      state.uiLocale = det;
+      render();
+    }
+  }
+  if (!state.currentSnapshot) {
+    bootFallbackTimer = window.setTimeout(() => {
+      bootFallbackTimer = null;
+      if (!state.currentSnapshot && !state.isRefreshing) {
+        void refreshNow(false);
+      }
+    }, 1500);
   }
   syncPolling();
 }

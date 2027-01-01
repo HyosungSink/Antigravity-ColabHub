@@ -54,6 +54,10 @@ SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-
 _check_lock = threading.Lock()
 _install_lock = threading.Lock()
 _last_manual_ts: float = 0.0
+_bg_check_lock = threading.Lock()
+_bg_check_running = False
+_bg_last_attempt_ts: float = 0.0
+BG_CHECK_RETRY_COOLDOWN_SEC = 60.0
 
 
 def parse_semver(raw: Any) -> Optional[tuple[int, int, int, list[str]]]:
@@ -321,9 +325,43 @@ def _download_with_limit(
     raise ValueError("更新包重定向次数超出安全限制")
 
 
+def _trigger_background_update_check(
+    *,
+    plugin_root: Path = PLUGIN_ROOT,
+    session_factory: Callable[[], Any] = create_proxied_session,
+) -> None:
+    global _bg_check_running, _bg_last_attempt_ts
+    now = time.time()
+    with _bg_check_lock:
+        if _bg_check_running:
+            return
+        if (now - _bg_last_attempt_ts) < BG_CHECK_RETRY_COOLDOWN_SEC:
+            return
+        _bg_check_running = True
+        _bg_last_attempt_ts = now
+
+    def _worker() -> None:
+        global _bg_check_running
+        try:
+            check_for_updates(
+                manual=False,
+                non_blocking=False,
+                plugin_root=plugin_root,
+                session_factory=session_factory,
+            )
+        except Exception:
+            pass
+        finally:
+            with _bg_check_lock:
+                _bg_check_running = False
+
+    threading.Thread(target=_worker, daemon=True, name="colabhub-update-check").start()
+
+
 def check_for_updates(
     *,
     manual: bool = False,
+    non_blocking: bool = False,
     plugin_root: Path = PLUGIN_ROOT,
     session_factory: Callable[[], Any] = create_proxied_session,
 ) -> dict[str, Any]:
@@ -349,6 +387,33 @@ def check_for_updates(
         dt = parse_iso_timestamp(str(cached["checked_at"]))
         if dt is not None and (datetime.now(timezone.utc) - dt).total_seconds() < CHECK_TTL_SECONDS:
             return _decorate_result(cached, current_ver, releases_url, dismissed_ver, cached_flag=True)
+
+    if not manual and non_blocking:
+        if settings.get("auto_check_updates", True):
+            _trigger_background_update_check(
+                plugin_root=plugin_root, session_factory=session_factory
+            )
+        if isinstance(cached, dict):
+            return _decorate_result(cached, current_ver, releases_url, dismissed_ver, cached_flag=True)
+        return {
+            "ok": True,
+            "status": "checking",
+            "current_version": current_ver,
+            "running_version": RUNNING_VERSION,
+            "disk_version": current_ver,
+            "needs_restart": compare_semver(current_ver, RUNNING_VERSION) == 1,
+            "has_update": False,
+            "dismissed": False,
+            "latest_version": current_ver,
+            "release_url": releases_url,
+            "release_title": "",
+            "notes": "",
+            "download_url": "",
+            "sha256": "",
+            "can_install": False,
+            "cached": True,
+            "checking": True,
+        }
 
     if manual and isinstance(cached, dict) and (now - _last_manual_ts) < MANUAL_COOLDOWN_SECONDS:
         return _decorate_result(cached, current_ver, releases_url, dismissed_ver, cached_flag=True)

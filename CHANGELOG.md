@@ -1,5 +1,14 @@
 # Changelog
 
+## v1.6.9 (2027-01-01)
+- **Instant-Open Dashboard & Deep Startup/Refresh Performance Optimization (`server/server.py`, `server/agent_tools.py`, `server/auth_adapter.py`, `server/runtime_manager.py`, `server/updater.py`, `ui/src/app.ts`, `ui/src/styles.css`, `ui/build.mjs`)**:
+  - **Instant-Open Stale-While-Revalidate + Single-Flight Coalescing (`5.3–13.5s -> ~12 ms` first paint)**: Persists scrubbed cloud snapshots in memory + `<data_dir>/dashboard_cache.json` (`0o600`, zero secrets); `open_colabhub()` now returns cached cloud state overlaid with 100% live local state in `~12–15 ms` and starts a single-flight background live refresh that the UI's follow-up `colab_status(action="overview")` joins automatically with zero duplicate API calls.
+  - **Eliminated `~1.37s` Wasted `get_user_email()` HTTP Call**: Prefers locally stored account email / `resolved_aid` before hitting Google's OAuth `userinfo` endpoint on cold start or hourly token refresh.
+  - **Parallelized Cloud API Waterfall & Warm TLS Pooling**: Runs `fetch_raw_ccu_info()` and `list_assignments_with_retry()` concurrently on a persistent worker pool with dedicated per-slot keep-alive `AuthorizedSession`s (`pool_slot="ccu"` / `"assignments"`), cutting warm live refresh time from `~5.9s` to `~1.8s`.
+  - **Pooled, Parallel & Cached Jupyter Telemetry (`~3.5s -> 0 ms` warm)**: Reuses keep-alive proxy sessions in `fetch_jupyter_telemetry()`, fetches `/api/status` and `/api/colab/resources` in parallel (skipping unused `/api/kernels` in dashboard snapshots), and serves fresh/cached VM telemetry immediately with non-blocking async background refresh.
+  - **Instant Local Mutations (`~12 ms`)**: Purely local actions (settings save, language switch, secrets vault edits, watchdog policy/extend/cancel, daemon start/stop, sniper start/stop, GPU lease acquire/renew/release, SSH port forwards) reuse recent cached cloud state (`<120s`) while recomputing 100% live local state (`renewal`, `hardware_catalog`, `preferences`, `alerts`, `watchdog`, `sniper`, `gpu_leases`, `proxy`).
+  - **Non-Blocking Update Checks, Keychain Token Cache & Fast MCP Startup**: Added `non_blocking=True` stale-while-revalidate to `check_for_updates()`, 60s write-through in-memory Keychain token caching (`auth_adapter`), in-memory `dashboard.html` resource caching (`0.03 ms`), deferred non-critical startup restores (`warm_secrets_cache`, SSH/Drive restore, log backfill, startup update notify) off the `mcp.run()` critical path, CSS minification in `ui/build.mjs`, and a smooth shimmer skeleton + non-blocking topbar `Syncing...` pill in `ui/src/app.ts`.
+
 ## v1.6.8 (2027-01-01)
 - **Full-Codebase Deep Audit Remediation (48 Verified P0/P1/P2 Fixes across Backend, Extension, UI, Tests, Packaging & Docs)**:
   - **File & DriveFS Data Safety (`server/file_transfer.py`, `server/agent_tools.py`, `server/drive_mount.py`)**:

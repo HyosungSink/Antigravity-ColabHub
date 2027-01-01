@@ -1,4 +1,4 @@
-import { build } from "esbuild";
+import { build, transform } from "esbuild";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -22,7 +22,9 @@ const xtermCss = readFileSync(
   resolve(__dirname, "node_modules/@xterm/xterm/css/xterm.css"),
   "utf-8"
 );
-const cssCode = xtermCss + "\n" + readFileSync(resolve(srcDir, "styles.css"), "utf-8");
+const rawCss = xtermCss + "\n" + readFileSync(resolve(srcDir, "styles.css"), "utf-8");
+const cssMin = await transform(rawCss, { loader: "css", minify: true });
+const cssCode = cssMin.code.replace(/<\/style>/gi, "<\\/style>");
 const template = readFileSync(resolve(srcDir, "template.html"), "utf-8");
 
 const html = template

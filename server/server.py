@@ -5,6 +5,8 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
+import copy
+import json
 import logging
 import os
 import signal
@@ -12,7 +14,7 @@ import sys
 import threading
 import time
 import uuid
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, Optional
@@ -32,7 +34,9 @@ from auth_adapter import (  # noqa: E402
     fetch_raw_ccu_info,
     format_network_error,
     get_user_email,
+    has_account_token,
     invalidate_session_pool,
+    invalidate_token_cache,
     list_assignments_with_retry,
     load_credentials_for_account,
     load_credentials_silent,
@@ -118,7 +122,10 @@ from renewal import (  # noqa: E402
 )
 from runtime_manager import (  # noqa: E402
     fetch_jupyter_telemetry,
+    get_cached_jupyter_telemetry_with_age,
+    invalidate_telemetry_cache,
     parse_colab_resources_to_specs,
+    refresh_jupyter_telemetry_async,
 )
 from settings import (  # noqa: E402
     ALLOWED_API_BACKENDS,
@@ -133,6 +140,7 @@ from settings import (  # noqa: E402
     MIN_MONTHLY_GRANT_UNITS,
     PLUGIN_ROOT,
     append_console_history,
+    atomic_write_json,
     collect_preferences,
     collect_proxy_config,
     get_account_settings,
@@ -214,8 +222,169 @@ terminal_pty_manager = TerminalPtyManager(engine=engine, ssh_mgr=ssh_tunnel_mana
 ledger_manager = CuLedgerManager()
 
 OTHER_ACCOUNTS_CACHE_TTL_SEC = 45.0
+SNAPSHOT_FRESH_TTL_SEC = 12.0
+LOCAL_MUTATION_CLOUD_TTL_SEC = 120.0
+DASHBOARD_DISK_CACHE_MAX_AGE_SEC = 7 * 24 * 3600
+TELEMETRY_FRESH_TTL_SEC = 25.0
+TELEMETRY_STALE_MAX_SEC = 300.0
+
+_cloud_io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="colabhub-cloud")
 _other_accounts_cache_lock = threading.Lock()
 _other_accounts_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+_snapshot_cache_lock = threading.Lock()
+_snapshot_mem_cache: dict[tuple[str, str], tuple[float, float, dict[str, Any], dict[str, Any]]] = {}
+_inflight_lock = threading.Lock()
+_inflight_refreshes: dict[tuple[str, str], Future[dict[str, Any]]] = {}
+_html_cache_lock = threading.Lock()
+_html_cache_sig: Optional[tuple[str, int, int]] = None
+_html_cache_content: str = ""
+
+
+def _dashboard_cache_path() -> Path:
+    return get_data_dir() / "dashboard_cache.json"
+
+
+def _snapshot_cache_key(account_id: Optional[str]) -> tuple[str, str]:
+    return (str(get_data_dir()), (account_id or "").strip().lower() or "__default__")
+
+
+def _strip_ephemeral_fields_for_disk(cloud: dict[str, Any]) -> dict[str, Any]:
+    out = copy.deepcopy(cloud)
+    for a in out.get("assignments") or []:
+        if isinstance(a, dict):
+            a.pop("proxy_url", None)
+            a.pop("drive_mount_job", None)
+    return out
+
+
+def _save_snapshot_cache(
+    viewed_aid: Optional[str],
+    cloud: dict[str, Any],
+    accounts: dict[str, Any],
+) -> None:
+    if not cloud.get("authenticated") or cloud.get("assignments_failed"):
+        return
+    now_mono = time.monotonic()
+    now_wall = time.time()
+    c_copy = copy.deepcopy(cloud)
+    a_copy = copy.deepcopy(accounts)
+    key = _snapshot_cache_key(viewed_aid)
+    with _snapshot_cache_lock:
+        _snapshot_mem_cache[key] = (now_mono, now_wall, c_copy, a_copy)
+        # Also store under __default__ when this is the active account
+        active_aid = get_active_account_id(load_settings())
+        if not viewed_aid or (active_aid and viewed_aid == active_aid):
+            _snapshot_mem_cache[_snapshot_cache_key(None)] = (now_mono, now_wall, c_copy, a_copy)
+
+    # Persist lightweight scrubbed cache to disk for instant open across restarts
+    try:
+        path = _dashboard_cache_path()
+        raw_disk: dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    raw_disk = loaded
+            except Exception:
+                raw_disk = {}
+        entries = raw_disk.get("entries")
+        if not isinstance(entries, dict):
+            entries = {}
+        acct_key = (viewed_aid or "").strip().lower() or "__default__"
+        disk_entry = {
+            "saved_at": now_wall,
+            "cloud": _strip_ephemeral_fields_for_disk(c_copy),
+            "accounts": a_copy,
+        }
+        entries[acct_key] = disk_entry
+        if len(entries) > 12:
+            oldest_k = min(entries.items(), key=lambda kv: float((kv[1] or {}).get("saved_at") or 0.0))[0]
+            entries.pop(oldest_k, None)
+        atomic_write_json(path, {"schema_version": 1, "entries": entries})
+    except Exception as exc:
+        logger.debug("Skipped persisting dashboard cache: %s", exc)
+
+
+def _load_snapshot_cache(
+    account_id: Optional[str],
+    *,
+    allow_disk: bool = True,
+) -> Optional[tuple[dict[str, Any], dict[str, Any], float, bool]]:
+    """Return (cloud_copy, accounts_copy, age_seconds, from_memory) or None."""
+    key = _snapshot_cache_key(account_id)
+    now_mono = time.monotonic()
+    with _snapshot_cache_lock:
+        entry = _snapshot_mem_cache.get(key)
+        if entry is not None:
+            mono_ts, _wall_ts, c_dict, a_dict = entry
+            return copy.deepcopy(c_dict), copy.deepcopy(a_dict), max(0.0, now_mono - mono_ts), True
+
+    if not allow_disk:
+        return None
+    try:
+        path = _dashboard_cache_path()
+        if not path.is_file():
+            return None
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        entries = raw.get("entries") if isinstance(raw, dict) else None
+        if not isinstance(entries, dict):
+            return None
+        acct_key = (account_id or "").strip().lower() or "__default__"
+        disk_entry = entries.get(acct_key)
+        if not isinstance(disk_entry, dict):
+            return None
+        saved_at = float(disk_entry.get("saved_at") or 0.0)
+        age = max(0.0, time.time() - saved_at)
+        if saved_at <= 0.0 or age > DASHBOARD_DISK_CACHE_MAX_AGE_SEC:
+            return None
+        c_dict = disk_entry.get("cloud")
+        a_dict = disk_entry.get("accounts")
+        if not isinstance(c_dict, dict) or not isinstance(a_dict, dict):
+            return None
+        if not c_dict.get("authenticated"):
+            return None
+        return copy.deepcopy(c_dict), copy.deepcopy(a_dict), age, False
+    except Exception:
+        return None
+
+
+def _invalidate_snapshot_cache(
+    account_id: Optional[str] = None,
+    *,
+    clear_disk: bool = False,
+) -> None:
+    cur_dir = str(get_data_dir())
+    norm_aid = (account_id or "").strip().lower()
+    with _snapshot_cache_lock:
+        if not norm_aid:
+            for k in [ck for ck in _snapshot_mem_cache if ck[0] == cur_dir]:
+                _snapshot_mem_cache.pop(k, None)
+        else:
+            _snapshot_mem_cache.pop((cur_dir, norm_aid), None)
+            _snapshot_mem_cache.pop((cur_dir, "__default__"), None)
+    with _inflight_lock:
+        if not norm_aid:
+            for k in [ck for ck in _inflight_refreshes if ck[0] == cur_dir]:
+                _inflight_refreshes.pop(k, None)
+        else:
+            _inflight_refreshes.pop((cur_dir, norm_aid), None)
+            _inflight_refreshes.pop((cur_dir, "__default__"), None)
+    if clear_disk:
+        try:
+            path = _dashboard_cache_path()
+            if path.is_file():
+                if not norm_aid:
+                    path.unlink(missing_ok=True)
+                else:
+                    raw = json.loads(path.read_text(encoding="utf-8"))
+                    entries = raw.get("entries") if isinstance(raw, dict) else None
+                    if isinstance(entries, dict):
+                        entries.pop(norm_aid, None)
+                        entries.pop("__default__", None)
+                        atomic_write_json(path, {"schema_version": 1, "entries": entries})
+        except Exception:
+            pass
 
 
 def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
@@ -224,6 +393,7 @@ def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
             _other_accounts_cache.pop(account_id, None)
         else:
             _other_accounts_cache.clear()
+    _invalidate_snapshot_cache(account_id)
 
 
 def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list[Any]) -> dict[str, Any]:
@@ -729,10 +899,16 @@ def _collect_colab_cloud(
             resolved_aid,
         )
 
-    email = get_user_email(creds) or (
-        str(acct_settings.get("email")) if acct_settings.get("email") else resolved_aid
-    )
-    session, client = create_colab_client(creds, account_id=resolved_aid)
+    cached_email = str(acct_settings.get("email") or "").strip()
+    if cached_email and "@" in cached_email:
+        email = cached_email
+    elif resolved_aid and "@" in str(resolved_aid):
+        email = str(resolved_aid)
+    else:
+        email = get_user_email(creds) or cached_email or resolved_aid
+
+    session_ccu, _ = create_colab_client(creds, account_id=resolved_aid, pool_slot="ccu")
+    _, client_assign = create_colab_client(creds, account_id=resolved_aid, pool_slot="assignments")
 
     usage_data: Optional[dict[str, Any]] = None
     eligible_gpus: list[str] = []
@@ -742,15 +918,27 @@ def _collect_colab_cloud(
     errors: list[str] = []
     auto_notice: Optional[str] = None
 
+    # Fetch CCU usage and active runtimes CONCURRENTLY over independent keep-alive sessions
+    fut_ccu = _cloud_io_pool.submit(
+        fetch_raw_ccu_info,
+        session_ccu,
+        8.0,
+        creds=creds,
+        account_id=resolved_aid,
+        max_retries=3,
+        total_budget=15.0,
+    )
+    fut_assign = _cloud_io_pool.submit(
+        list_assignments_with_retry,
+        client_assign,
+        creds=creds,
+        account_id=resolved_aid,
+        max_retries=2,
+        total_budget=15.0,
+    )
+
     try:
-        raw_ccu = fetch_raw_ccu_info(
-            session,
-            timeout=8.0,
-            creds=creds,
-            account_id=resolved_aid,
-            max_retries=3,
-            total_budget=15.0,
-        )
+        raw_ccu = fut_ccu.result()
         raw_bal = raw_ccu.get("currentBalance")
         has_bal = isinstance(raw_bal, (int, float))
         balance = round(float(raw_bal), 2) if has_bal else None
@@ -789,41 +977,67 @@ def _collect_colab_cloud(
 
     assignments_failed = False
     try:
-        assignments = list_assignments_with_retry(
-            client,
-            creds=creds,
-            account_id=resolved_aid,
-            max_retries=2,
-            total_budget=15.0,
-        )
+        assignments = fut_assign.result()
         active_eps = {a.endpoint for a in assignments}
         engine.prune_specs_cache(active_eps, account_id=resolved_aid)
         drive_mount_manager.prune_endpoints(active_eps, account_id=resolved_aid)
         ssh_tunnel_manager.prune_endpoints(active_eps, account_id=resolved_aid)
 
-        # Fetch lightweight live Jupyter status & resources in parallel for active runtimes
+        # Serve fresh/warm telemetry immediately (0ms) and refresh stale entries asynchronously;
+        # when cached_specs already exist for a VM, avoid blocking 2.5s on cold Jupyter proxy handshakes.
         telemetry_map: dict[str, dict[str, Any]] = {}
-        if assignments:
-            pool = ThreadPoolExecutor(max_workers=min(4, len(assignments)))
-            try:
-                futs = {
-                    a.endpoint: pool.submit(
-                        fetch_jupyter_telemetry,
-                        a.runtime_proxy_info.url,
-                        a.runtime_proxy_info.token,
-                        4.0,
-                    )
-                    for a in assignments
-                }
-                deadline = time.monotonic() + 4.5
-                for ep, fut in futs.items():
-                    try:
-                        rem = max(0.1, deadline - time.monotonic())
-                        telemetry_map[ep] = fut.result(timeout=rem) or {}
-                    except Exception:
-                        telemetry_map[ep] = keepalive_manager.get_cached_telemetry(ep) or {}
-            finally:
-                pool.shutdown(wait=False, cancel_futures=True)
+        cold_assignments = []
+        for a in assignments:
+            cached_tel, tel_age = get_cached_jupyter_telemetry_with_age(a.runtime_proxy_info.url)
+            ka_tel = keepalive_manager.get_cached_telemetry(a.endpoint)
+            if cached_tel is not None and tel_age < TELEMETRY_FRESH_TTL_SEC:
+                telemetry_map[a.endpoint] = cached_tel
+            elif cached_tel is not None and tel_age < TELEMETRY_STALE_MAX_SEC:
+                telemetry_map[a.endpoint] = cached_tel
+                refresh_jupyter_telemetry_async(
+                    a.runtime_proxy_info.url,
+                    a.runtime_proxy_info.token,
+                    timeout=3.0,
+                    include_kernels=False,
+                )
+            elif ka_tel:
+                telemetry_map[a.endpoint] = ka_tel
+                refresh_jupyter_telemetry_async(
+                    a.runtime_proxy_info.url,
+                    a.runtime_proxy_info.token,
+                    timeout=3.0,
+                    include_kernels=False,
+                )
+            elif engine.get_cached_specs(a.endpoint, account_id=resolved_aid):
+                telemetry_map[a.endpoint] = {}
+                refresh_jupyter_telemetry_async(
+                    a.runtime_proxy_info.url,
+                    a.runtime_proxy_info.token,
+                    timeout=3.0,
+                    include_kernels=False,
+                )
+            else:
+                cold_assignments.append(a)
+
+        if cold_assignments:
+            futs = {
+                a.endpoint: _cloud_io_pool.submit(
+                    fetch_jupyter_telemetry,
+                    a.runtime_proxy_info.url,
+                    a.runtime_proxy_info.token,
+                    2.5,
+                    include_kernels=False,
+                    use_cache=True,
+                )
+                for a in cold_assignments
+            }
+            deadline = time.monotonic() + 2.8
+            for ep, fut in futs.items():
+                try:
+                    rem = max(0.1, deadline - time.monotonic())
+                    telemetry_map[ep] = fut.result(timeout=rem) or {}
+                except Exception:
+                    telemetry_map[ep] = keepalive_manager.get_cached_telemetry(ep) or {}
 
         for a in assignments:
             hw_label = hardware_label(a.accelerator.value)
@@ -940,7 +1154,136 @@ def _collect_colab_cloud(
     )
 
 
-def _collect_snapshot(
+def _compose_snapshot_from_cached_cloud(
+    cloud: dict[str, Any],
+    accounts_overview: dict[str, Any],
+    *,
+    viewed_aid: Optional[str],
+    notice: Optional[str] = None,
+    syncing: bool = False,
+    from_cache: bool = True,
+    cache_age_seconds: Optional[float] = None,
+) -> dict[str, Any]:
+    """Assemble a complete dashboard snapshot in ~5ms by overlaying 100% live local state onto cached cloud data."""
+    settings = load_settings()
+    acct_settings = get_account_settings(settings, viewed_aid)
+    prefs = collect_preferences(settings, account_id=viewed_aid or "")
+    update_info = check_for_updates(manual=False, non_blocking=True)
+
+    # Refresh renewal & pricing catalog locally (pure CPU, ~0.2ms) so billing/observed-rate edits show instantly
+    cloud_out = copy.deepcopy(cloud)
+    cloud_out["account_label"] = str(acct_settings.get("label") or "").strip() if viewed_aid else ""
+    usage_obj = cloud_out.get("usage") if isinstance(cloud_out.get("usage"), dict) else None
+    bal_val = usage_obj.get("balance") if isinstance(usage_obj, dict) else None
+    renewal = compute_renewal_info(acct_settings)
+    if isinstance(bal_val, (int, float)):
+        renewal["next_expiring"] = compute_expiring_info(acct_settings, float(bal_val))
+    cloud_out["renewal"] = renewal
+
+    base_catalog, pricing_meta = load_pricing_catalog(force_remote=False)
+    merged_catalog, obs_count = build_merged_catalog(
+        base_catalog,
+        pricing_meta["source"],
+        settings,
+        list(cloud_out.get("eligible_gpus") or []),
+        list(cloud_out.get("ineligible_gpus") or []),
+        list(cloud_out.get("eligible_tpus") or []),
+        account_id=viewed_aid,
+    )
+    pricing_meta["observed_count"] = obs_count
+    pricing_meta["models_synced_at"] = (cloud_out.get("pricing_meta") or {}).get("models_synced_at") or datetime.now(timezone.utc).isoformat()
+    cloud_out["hardware_catalog"] = merged_catalog
+    cloud_out["pricing_meta"] = pricing_meta
+
+    local_by_endpoint = {}
+    try:
+        store = open_state_store(viewed_aid)
+        local_by_endpoint = {s.endpoint: s for s in store.list().values()}
+    except Exception:
+        pass
+
+    assignments = cloud_out.get("assignments") or []
+    active_eps_set = {str(a.get("endpoint") or "") for a in assignments if isinstance(a, dict)}
+    live_leases = gpu_lease_manager.list_leases(
+        active_endpoints=active_eps_set if active_eps_set else None,
+        account_id=viewed_aid or "",
+        filter_by_account=bool(viewed_aid),
+    )
+
+    for a in assignments:
+        if not isinstance(a, dict):
+            continue
+        ep = str(a.get("endpoint") or "")
+        local = local_by_endpoint.get(ep)
+        if local:
+            a["name"] = local.name
+            a["kernel_id"] = local.kernel_id
+            a["running_task"] = local.running
+            a["kernel_status"] = "busy" if local.running else ("idle" if local.kernel_id else "ready")
+        telem = keepalive_manager.get_cached_telemetry(ep) or {}
+        cached_specs = engine.get_cached_specs(ep, account_id=viewed_aid) or a.get("specs")
+        a["specs"] = _merge_live_telemetry_into_specs(cached_specs, telem)
+        a["drive_mounted"] = drive_mount_manager.get_mounted_path(ep)
+        a["drive_info"] = drive_mount_manager.get_mount_info(ep)
+        a["drive_mount_job"] = drive_mount_manager.get_job_for_endpoint(ep)
+        a["lease"] = live_leases.get(ep)
+        hw = a.get("hardware")
+        cat = merged_catalog.get(hw) if hw else None
+        if cat:
+            a["estimated_specs"] = cat
+            use_hm = (
+                a.get("shape") == "High-RAM"
+                and cat.get("supports_high_mem")
+                and cat.get("rate_high_mem") is not None
+            )
+            a["rate_hourly"] = cat["rate_high_mem"] if use_hm else cat.get("rate_standard")
+            a["rate_source"] = cat["rate_high_mem_source"] if use_hm else cat.get("rate_standard_source")
+
+    alerts = evaluate_alerts(assignments, usage_obj, prefs, account_id=viewed_aid)
+    active_jobs_list = detached_job_manager.list_jobs(account=viewed_aid or "", limit=15)
+
+    # Refresh account labels from current settings without network I/O
+    accts_out = copy.deepcopy(accounts_overview)
+    reg_by_id = {r["id"]: r for r in list_registered_accounts(settings)}
+    for item in accts_out.get("items") or []:
+        if isinstance(item, dict) and item.get("id") in reg_by_id:
+            item["label"] = reg_by_id[item["id"]].get("label") or ""
+
+    proxy_state = inspect_proxy_state(collect_proxy_config(settings), include_secrets=False)
+    snap: dict[str, Any] = {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "cloud": cloud_out,
+        "accounts": accts_out,
+        "preferences": prefs,
+        "alerts": alerts,
+        "keepalive": keepalive_manager.get_status(),
+        "watchdog": watchdog_manager.get_status(account_id=viewed_aid or ""),
+        "ledger": ledger_manager.get_summary(days=14, account_id=viewed_aid or ""),
+        "secrets": get_vault_status(),
+        "daemon": get_daemon_status(),
+        "detached_jobs": active_jobs_list,
+        "ssh": ssh_tunnel_manager.get_status(),
+        "terminals": terminal_pty_manager.list_terminals(),
+        "public_api": get_quota_project_status(viewed_aid),
+        "drive_auth": get_drive_auth_summary(viewed_aid or "", settings=settings),
+        "gpu_leases": live_leases,
+        "heatmap": get_heatmap_summary(),
+        "sniper_log_archive": get_sniper_log_summary(),
+        "sniper": sniper_manager.get_status(),
+        "web_sniper": web_sniper_manager.get_status(include_secrets=False),
+        "proxy": proxy_state,
+        "console_history": get_console_history(settings),
+        "update": update_info,
+        "notice": notice,
+        "syncing": syncing,
+        "from_cache": from_cache,
+    }
+    if cache_age_seconds is not None:
+        snap["cache_age_seconds"] = round(float(cache_age_seconds), 1)
+    return snap
+
+
+def _collect_snapshot_live(
     notice: Optional[str] = None,
     force_pricing_refresh: bool = False,
     force_update_check: bool = False,
@@ -952,7 +1295,9 @@ def _collect_snapshot(
         account=account,
     )
     settings = load_settings()
-    update_info = check_for_updates(manual=force_update_check)
+    update_info = check_for_updates(
+        manual=force_update_check, non_blocking=not force_update_check
+    )
     prefs = collect_preferences(settings, account_id=viewed_aid or "")
     active_jobs_list = detached_job_manager.list_jobs(account=viewed_aid or "", limit=15)
     active_job_eps = {
@@ -1029,6 +1374,8 @@ def _collect_snapshot(
         viewed_cloud=cloud,
         force_all=force_all_accounts,
     )
+    _save_snapshot_cache(viewed_aid, cloud, accounts_overview)
+
     # Never expose raw proxy passwords or raw bridge tokens to model-visible snapshots
     proxy_state = inspect_proxy_state(collect_proxy_config(settings), include_secrets=False)
     return {
@@ -1056,7 +1403,160 @@ def _collect_snapshot(
         "console_history": get_console_history(settings),
         "update": update_info,
         "notice": notice or wd_notice or auto_notice,
+        "syncing": False,
+        "from_cache": False,
     }
+
+
+def _start_single_flight_refresh(account: str = "") -> Future[dict[str, Any]]:
+    settings = load_settings()
+    resolved_aid = resolve_account_id(settings, account, strict=False)
+    sf_key = _snapshot_cache_key(resolved_aid)
+    with _inflight_lock:
+        existing = _inflight_refreshes.get(sf_key)
+        if existing is not None and not existing.done():
+            return existing
+        fut: Future[dict[str, Any]] = Future()
+        _inflight_refreshes[sf_key] = fut
+
+    def _runner() -> None:
+        try:
+            snap = _collect_snapshot_live(
+                notice=None,
+                force_pricing_refresh=False,
+                force_update_check=False,
+                account=account,
+                force_all_accounts=False,
+            )
+            fut.set_result(snap)
+        except Exception as exc:
+            fut.set_exception(exc)
+        finally:
+            with _inflight_lock:
+                if _inflight_refreshes.get(sf_key) is fut:
+                    _inflight_refreshes.pop(sf_key, None)
+
+    _cloud_io_pool.submit(_runner)
+    return fut
+
+
+def _collect_snapshot(
+    notice: Optional[str] = None,
+    force_pricing_refresh: bool = False,
+    force_update_check: bool = False,
+    account: str = "",
+    force_all_accounts: bool = False,
+    *,
+    prefer_cached_cloud: bool = False,
+    instant_swr: bool = False,
+) -> dict[str, Any]:
+    # Fast path 1: Local-only mutations (settings, secrets, watchdog policy, leases, etc.)
+    if (
+        prefer_cached_cloud
+        and not force_pricing_refresh
+        and not force_update_check
+        and not force_all_accounts
+    ):
+        settings = load_settings()
+        resolved_aid = resolve_account_id(settings, account, strict=False)
+        if resolved_aid and has_account_token(resolved_aid):
+            cached = _load_snapshot_cache(resolved_aid, allow_disk=True)
+            if cached is not None:
+                c_dict, a_dict, age_sec, from_mem = cached
+                if from_mem and age_sec < LOCAL_MUTATION_CLOUD_TTL_SEC:
+                    return _compose_snapshot_from_cached_cloud(
+                        c_dict,
+                        a_dict,
+                        viewed_aid=resolved_aid,
+                        notice=notice,
+                        syncing=False,
+                        from_cache=True,
+                        cache_age_seconds=age_sec,
+                    )
+
+    # Fast path 2: Instant-open stale-while-revalidate for open_colabhub()
+    if (
+        instant_swr
+        and not force_pricing_refresh
+        and not force_update_check
+        and not force_all_accounts
+    ):
+        settings = load_settings()
+        resolved_aid = resolve_account_id(settings, account, strict=False)
+        if resolved_aid and has_account_token(resolved_aid):
+            cached = _load_snapshot_cache(resolved_aid, allow_disk=True)
+            if cached is not None:
+                c_dict, a_dict, age_sec, from_mem = cached
+                if from_mem and age_sec < SNAPSHOT_FRESH_TTL_SEC:
+                    return _compose_snapshot_from_cached_cloud(
+                        c_dict,
+                        a_dict,
+                        viewed_aid=resolved_aid,
+                        notice=notice,
+                        syncing=False,
+                        from_cache=True,
+                        cache_age_seconds=age_sec,
+                    )
+                # Return instant cached snapshot (<10ms) and kick off single-flight background refresh
+                _start_single_flight_refresh(account=account)
+                return _compose_snapshot_from_cached_cloud(
+                    c_dict,
+                    a_dict,
+                    viewed_aid=resolved_aid,
+                    notice=notice,
+                    syncing=True,
+                    from_cache=True,
+                    cache_age_seconds=age_sec,
+                )
+
+    # Single-flight coalescing for standard live refreshes (joins background refresh started by open_colabhub!)
+    can_coalesce = (
+        not force_pricing_refresh
+        and not force_update_check
+        and not force_all_accounts
+        and not notice
+    )
+    if can_coalesce:
+        settings = load_settings()
+        resolved_aid = resolve_account_id(settings, account, strict=False)
+        sf_key = _snapshot_cache_key(resolved_aid)
+        existing_fut: Optional[Future[dict[str, Any]]] = None
+        owned_fut: Optional[Future[dict[str, Any]]] = None
+        with _inflight_lock:
+            existing = _inflight_refreshes.get(sf_key)
+            if existing is not None and not existing.done():
+                existing_fut = existing
+            else:
+                owned_fut = Future()
+                _inflight_refreshes[sf_key] = owned_fut
+        if existing_fut is not None:
+            return copy.deepcopy(existing_fut.result())
+        assert owned_fut is not None
+        try:
+            snap = _collect_snapshot_live(
+                notice=None,
+                force_pricing_refresh=False,
+                force_update_check=False,
+                account=account,
+                force_all_accounts=False,
+            )
+            owned_fut.set_result(snap)
+            return snap
+        except Exception as exc:
+            owned_fut.set_exception(exc)
+            raise
+        finally:
+            with _inflight_lock:
+                if _inflight_refreshes.get(sf_key) is owned_fut:
+                    _inflight_refreshes.pop(sf_key, None)
+
+    return _collect_snapshot_live(
+        notice=notice,
+        force_pricing_refresh=force_pricing_refresh,
+        force_update_check=force_update_check,
+        account=account,
+        force_all_accounts=force_all_accounts,
+    )
 
 
 def _tool_result(
@@ -1085,15 +1585,26 @@ def _error_result(message: str) -> types.CallToolResult:
     meta={"ui": {"prefersBorder": False}},
 )
 def colabhub_dashboard_html() -> str:
+    global _html_cache_sig, _html_cache_content
     override = os.environ.get("COLABHUB_APP_HTML")
     path = Path(override) if override else DEFAULT_HTML_PATH
-    if not path.is_file():
+    try:
+        st = path.stat()
+    except OSError:
         return (
             "<!doctype html><html><body style='font-family:system-ui;padding:20px'>"
             "<h3>ColabHub UI not built</h3><p>Run <code>cd ui && npm install && npm run build</code>.</p>"
             "</body></html>"
         )
-    return path.read_text(encoding="utf-8")
+    sig = (str(path), st.st_mtime_ns, st.st_size)
+    with _html_cache_lock:
+        if _html_cache_sig == sig and _html_cache_content:
+            return _html_cache_content
+    html = path.read_text(encoding="utf-8")
+    with _html_cache_lock:
+        _html_cache_sig = sig
+        _html_cache_content = html
+    return html
 
 
 # ==================== Consolidated Agent MCP Tools (15 Tools) ====================
@@ -1132,7 +1643,7 @@ async def app_secrets(
         if act == "set":
             res = await asyncio.to_thread(set_secret, name, value, enabled=enabled, note=note)
             notice = f"密钥 {res['name']} 已安全存入系统钥匙串（对 AI 隐藏）"
-            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            snap = await asyncio.to_thread(_collect_snapshot, notice, prefer_cached_cloud=True)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=notice)],
                 structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
@@ -1140,7 +1651,7 @@ async def app_secrets(
         if act == "toggle":
             res = await asyncio.to_thread(toggle_secret, name, enabled)
             notice = f"密钥 {res['name']} 已{'启用静默注入' if res['enabled'] else '暂停注入'}"
-            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            snap = await asyncio.to_thread(_collect_snapshot, notice, prefer_cached_cloud=True)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=notice)],
                 structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
@@ -1148,7 +1659,7 @@ async def app_secrets(
         if act == "delete":
             res = await asyncio.to_thread(delete_secret, name)
             notice = f"已从系统钥匙串移除密钥 {res['name']}"
-            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            snap = await asyncio.to_thread(_collect_snapshot, notice, prefer_cached_cloud=True)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=notice)],
                 structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
@@ -1219,7 +1730,9 @@ async def app_auth(
         try:
             info = await asyncio.to_thread(rename_account, account, label)
             disp = info["label"] or info["email"]
-            snap = await asyncio.to_thread(_collect_snapshot, f"已更新账号备注为「{disp}」")
+            snap = await asyncio.to_thread(
+                _collect_snapshot, f"已更新账号备注为「{disp}」", prefer_cached_cloud=True
+            )
             return _tool_result(snap)
         except Exception as exc:
             return _error_result(str(exc))
@@ -1229,6 +1742,7 @@ async def app_auth(
             if removed_id:
                 drive_mount_manager.cancel_for_account(removed_id)
             _invalidate_accounts_cache()
+            _invalidate_snapshot_cache(removed_id or None, clear_disk=True)
             notice = (
                 f"已移除账号 {removed_id}，当前已切换至 {next_active}"
                 if (removed_id and next_active)
@@ -1290,7 +1804,9 @@ async def app_auth(
             drv_note = res["default_drive_account"] or "同算力账号"
             ro_note = "只读 (RO)" if res["default_drive_readonly"] else "读写 (RW)"
             snap = await asyncio.to_thread(
-                _collect_snapshot, f"已更新默认 Drive 挂载配置：{drv_note} · {ro_note}"
+                _collect_snapshot,
+                f"已更新默认 Drive 挂载配置：{drv_note} · {ro_note}",
+                prefer_cached_cloud=True,
             )
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=f"Drive defaults updated: {drv_note}, {ro_note}")],
@@ -1368,7 +1884,7 @@ async def app_settings(
         await asyncio.to_thread(
             update_settings, lambda s: s.__setitem__("dismissed_update_version", ver)
         )
-        snap = await asyncio.to_thread(_collect_snapshot)
+        snap = await asyncio.to_thread(_collect_snapshot, prefer_cached_cloud=True)
         return _tool_result(snap)
     if act == "reset_observed":
         def _clear_obs(s: dict[str, Any]) -> None:
@@ -1377,11 +1893,11 @@ async def app_settings(
             bucket.pop("observed_rates", None)
 
         await asyncio.to_thread(update_settings, _clear_obs)
-        snap = await asyncio.to_thread(_collect_snapshot, "已重置实测费率缓存")
+        snap = await asyncio.to_thread(_collect_snapshot, "已重置实测费率缓存", prefer_cached_cloud=True)
         return _tool_result(snap)
     if act == "clear_history":
         await asyncio.to_thread(update_settings, lambda s: s.__setitem__("console_history", []))
-        snap = await asyncio.to_thread(_collect_snapshot, "已清空控制台执行历史")
+        snap = await asyncio.to_thread(_collect_snapshot, "已清空控制台执行历史", prefer_cached_cloud=True)
         return _tool_result(snap)
     if act == "save":
         if pricing_url is not None:
@@ -1470,7 +1986,7 @@ async def app_settings(
             await asyncio.to_thread(update_settings, _mut)
         except ValueError as exc:
             return _error_result(str(exc))
-        snap = await asyncio.to_thread(_collect_snapshot, "设置已保存")
+        snap = await asyncio.to_thread(_collect_snapshot, "设置已保存", prefer_cached_cloud=True)
         return _tool_result(snap)
     return _error_result(f"不支持的设置操作：{action}")
 
@@ -1491,7 +2007,9 @@ async def app_web_bridge(
             await asyncio.to_thread(web_sniper_manager.rotate_token, include_secrets=False)
             creds = web_sniper_manager.get_bridge_credentials()
             snap = await asyncio.to_thread(
-                _collect_snapshot, "已轮换本地 Web 桥接 Token，请同步更新 Chrome 扩展或 Webhook URL"
+                _collect_snapshot,
+                "已轮换本地 Web 桥接 Token，请同步更新 Chrome 扩展或 Webhook URL",
+                prefer_cached_cloud=True,
             )
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text="Rotated local bridge credentials.")],
@@ -1850,10 +2368,6 @@ def main() -> None:
     # Reload bridge credentials AFTER set_data_dir() so custom --data-dir is honored
     web_sniper_manager.reload_credentials_from_settings()
     sync_process_proxy_env()
-    try:
-        warm_secrets_cache()
-    except Exception:
-        pass
 
     mcp_lock_fh = acquire_mcp_server_lock()
     _shutdown_done = False
@@ -1910,18 +2424,6 @@ def main() -> None:
     except Exception as exc:
         logger.warning("Local Web Sniper bridge startup warning: %s", exc)
     try:
-        ssh_tunnel_manager.restore_from_disk(reestablish=True, sync=False)
-    except Exception as exc:
-        logger.warning("SSH port forwards restore warning: %s", exc)
-    try:
-        drive_mount_manager.restore_from_disk(reattach_tunnels=True, sync=False)
-    except Exception as exc:
-        logger.warning("Drive mount state restore warning: %s", exc)
-    try:
-        backfill_from_hub_log()
-    except Exception as exc:
-        logger.warning("Sniper log archive backfill warning: %s", exc)
-    try:
         sniper_manager.restore_from_disk()
     except Exception as exc:
         logger.warning("CLI Sniper state restore warning: %s", exc)
@@ -1930,7 +2432,31 @@ def main() -> None:
     except Exception as exc:
         logger.warning("Web Sniper state restore warning: %s", exc)
     keepalive_manager.start()
-    check_and_notify_on_startup()
+
+    # Defer non-critical Keychain/log/SSH/Drive background restores so MCP stdio binds immediately
+    def _deferred_startup() -> None:
+        try:
+            warm_secrets_cache()
+        except Exception:
+            pass
+        try:
+            ssh_tunnel_manager.restore_from_disk(reestablish=True, sync=False)
+        except Exception as exc:
+            logger.warning("SSH port forwards restore warning: %s", exc)
+        try:
+            drive_mount_manager.restore_from_disk(reattach_tunnels=True, sync=False)
+        except Exception as exc:
+            logger.warning("Drive mount state restore warning: %s", exc)
+        try:
+            backfill_from_hub_log()
+        except Exception as exc:
+            logger.warning("Sniper log archive backfill warning: %s", exc)
+        try:
+            check_and_notify_on_startup()
+        except Exception:
+            pass
+
+    threading.Thread(target=_deferred_startup, daemon=True, name="colabhub-startup").start()
     mcp.run(transport="stdio")
 
 

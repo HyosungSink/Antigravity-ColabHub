@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from typing import Any, Callable, Optional
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from google.auth.transport.requests import AuthorizedSession
 from google.oauth2.credentials import Credentials
@@ -24,7 +27,12 @@ from colab_cli.client import (
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore
 
-from auth_adapter import create_colab_client, create_proxied_session, open_state_store
+from auth_adapter import (
+    create_colab_client,
+    create_proxied_session,
+    open_state_store,
+    register_pool_invalidation_hook,
+)
 from engine_utils import (
     SPECS_PROBE_CODE,
     TOKEN_REFRESH_MARGIN,
@@ -38,7 +46,7 @@ from engine_utils import (
     parse_specs_outputs,
     resolve_hardware,
 )
-from proxy_tunnel import sync_process_proxy_env
+from proxy_tunnel import get_requests_proxies, sync_process_proxy_env
 from public_api import proxy_info_from_connection
 from secrets_vault import merge_vault_env
 from settings import (
@@ -54,59 +62,229 @@ from settings import (
 
 logger = logging.getLogger("colabhub.engine.runtime")
 
+TELEMETRY_CACHE_TTL_SEC = 20.0
+_telemetry_exec_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="colabhub-telem")
+_telemetry_session_lock = threading.Lock()
+_telemetry_sessions: OrderedDict[tuple[int, str, str], Any] = OrderedDict()
+_telemetry_cache_lock = threading.Lock()
+_telemetry_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+_telemetry_bg_lock = threading.Lock()
+_telemetry_bg_inflight: set[str] = set()
+
+
+def invalidate_telemetry_sessions(_account_id: Optional[str] = None) -> None:
+    """Drop pooled telemetry sessions (e.g. after proxy config changes)."""
+    to_close: list[Any] = []
+    with _telemetry_session_lock:
+        while _telemetry_sessions:
+            _, sess = _telemetry_sessions.popitem(last=False)
+            to_close.append(sess)
+    for sess in to_close:
+        try:
+            sess.close()
+        except Exception:
+            pass
+
+
+def invalidate_telemetry_cache(proxy_url: Optional[str] = None) -> None:
+    """Clear short-TTL live Jupyter telemetry cache."""
+    with _telemetry_cache_lock:
+        if proxy_url is None:
+            _telemetry_cache.clear()
+        else:
+            _telemetry_cache.pop(proxy_url.rstrip("/"), None)
+
+
+register_pool_invalidation_hook(invalidate_telemetry_sessions)
+
+
+def get_cached_jupyter_telemetry_with_age(
+    proxy_url: str,
+) -> tuple[Optional[dict[str, Any]], float]:
+    """Return (cached_telemetry_copy, age_seconds) or (None, inf)."""
+    base = (proxy_url or "").rstrip("/")
+    if not base:
+        return None, float("inf")
+    with _telemetry_cache_lock:
+        entry = _telemetry_cache.get(base)
+        if entry is None:
+            return None, float("inf")
+        ts, data = entry
+        return dict(data), max(0.0, time.monotonic() - ts)
+
+
+def _get_telemetry_session(base_url: str) -> Any:
+    """Reuse a keep-alive requests.Session per proxy host so TLS isn't rebuilt on every poll."""
+    parsed = urlparse(base_url)
+    origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else base_url
+    proxies = get_requests_proxies()
+    proxy_sig = f"{proxies.get('https', '')}|{proxies.get('http', '')}"
+    key = (id(create_proxied_session), origin, proxy_sig)
+    with _telemetry_session_lock:
+        sess = _telemetry_sessions.get(key)
+        if sess is not None:
+            _telemetry_sessions.move_to_end(key)
+            return sess
+        sess = create_proxied_session()
+        _telemetry_sessions[key] = sess
+        while len(_telemetry_sessions) > 16:
+            _, evicted = _telemetry_sessions.popitem(last=False)
+            try:
+                evicted.close()
+            except Exception:
+                pass
+        return sess
+
 
 def fetch_jupyter_telemetry(
-    proxy_url: str, proxy_token: str, timeout: float = 5.0
+    proxy_url: str,
+    proxy_token: str,
+    timeout: float = 5.0,
+    *,
+    include_kernels: bool = True,
+    use_cache: bool = False,
+    cache_ttl: float = TELEMETRY_CACHE_TTL_SEC,
 ) -> dict[str, Any]:
-    """Fetch live Jupyter /api/status, /api/kernels, and /api/colab/resources without executing user code."""
+    """Fetch live Jupyter /api/status, /api/colab/resources (and optionally /api/kernels) concurrently over pooled TLS."""
     if not proxy_url or not proxy_token:
         return {}
     base = proxy_url.rstrip("/")
+    if use_cache:
+        cached, age = get_cached_jupyter_telemetry_with_age(base)
+        if cached is not None and age < max(0.0, float(cache_ttl)):
+            if not include_kernels or ("kernels" in cached or "kernel_status" in cached):
+                return cached
+
     headers = {
         "X-Colab-Runtime-Proxy-Token": proxy_token,
         "X-Colab-Client-Agent": "colab-cli",
     }
-    out: dict[str, Any] = {}
-    with create_proxied_session() as sess:
+    sess = _get_telemetry_session(base)
+    connect_to = min(3.0, float(timeout))
+    req_to = (connect_to, float(timeout))
+
+    def _get_status() -> Optional[dict[str, Any]]:
         try:
-            st = sess.get(f"{base}/api/status", headers=headers, timeout=timeout)
+            st = sess.get(f"{base}/api/status", headers=headers, timeout=req_to)
             if st.ok:
                 st_json = st.json()
                 if isinstance(st_json, dict):
-                    out["jupyter_status"] = st_json
+                    return st_json
         except Exception:
             pass
+        return None
+
+    def _get_kernels() -> Optional[tuple[list[Any], Optional[str]]]:
         try:
-            ks = sess.get(f"{base}/api/kernels", headers=headers, timeout=timeout)
+            ks = sess.get(f"{base}/api/kernels", headers=headers, timeout=req_to)
             if ks.ok:
                 k_json = ks.json()
                 if isinstance(k_json, list):
-                    out["kernels"] = k_json
                     states = [
                         str(k.get("execution_state") or "").strip().lower()
                         for k in k_json
                         if isinstance(k, dict) and k.get("execution_state")
                     ]
+                    k_status: Optional[str] = None
                     if "busy" in states:
-                        out["kernel_status"] = "busy"
+                        k_status = "busy"
                     elif "starting" in states:
-                        out["kernel_status"] = "starting"
+                        k_status = "starting"
                     elif states:
-                        out["kernel_status"] = states[0]
+                        k_status = states[0]
+                    return k_json, k_status
         except Exception:
             pass
+        return None
+
+    def _get_resources() -> Optional[dict[str, Any]]:
         try:
-            rs = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=timeout)
+            rs = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=req_to)
             if rs.ok:
                 raw_text = rs.text.lstrip()
                 if raw_text.startswith(")]}'"):
                     raw_text = raw_text[4:].lstrip()
                 res_json = json.loads(raw_text)
                 if isinstance(res_json, dict):
-                    out["resources"] = res_json
+                    return res_json
         except Exception:
             pass
+        return None
+
+    fut_status = _telemetry_exec_pool.submit(_get_status)
+    fut_resources = _telemetry_exec_pool.submit(_get_resources)
+    fut_kernels = _telemetry_exec_pool.submit(_get_kernels) if include_kernels else None
+
+    deadline = time.monotonic() + float(timeout) + 0.5
+    out: dict[str, Any] = {}
+    try:
+        st_json = fut_status.result(timeout=max(0.1, deadline - time.monotonic()))
+        if st_json is not None:
+            out["jupyter_status"] = st_json
+    except Exception:
+        pass
+    try:
+        res_json = fut_resources.result(timeout=max(0.1, deadline - time.monotonic()))
+        if res_json is not None:
+            out["resources"] = res_json
+    except Exception:
+        pass
+    if fut_kernels is not None:
+        try:
+            k_res = fut_kernels.result(timeout=max(0.1, deadline - time.monotonic()))
+            if k_res is not None:
+                out["kernels"] = k_res[0]
+                if k_res[1]:
+                    out["kernel_status"] = k_res[1]
+        except Exception:
+            pass
+
+    if out:
+        now = time.monotonic()
+        with _telemetry_cache_lock:
+            prev_entry = _telemetry_cache.get(base)
+            merged = dict(prev_entry[1]) if prev_entry else {}
+            merged.update(out)
+            if len(_telemetry_cache) >= 64:
+                oldest = min(_telemetry_cache.items(), key=lambda kv: kv[1][0])[0]
+                _telemetry_cache.pop(oldest, None)
+            _telemetry_cache[base] = (now, merged)
+            return dict(merged)
     return out
+
+
+def refresh_jupyter_telemetry_async(
+    proxy_url: str,
+    proxy_token: str,
+    timeout: float = 3.5,
+    *,
+    include_kernels: bool = False,
+) -> None:
+    """Single-flight background telemetry refresh so dashboard snapshots never block on stale VMs."""
+    base = (proxy_url or "").rstrip("/")
+    if not base or not proxy_token:
+        return
+    with _telemetry_bg_lock:
+        if base in _telemetry_bg_inflight:
+            return
+        _telemetry_bg_inflight.add(base)
+
+    def _job() -> None:
+        try:
+            fetch_jupyter_telemetry(
+                base,
+                proxy_token,
+                timeout=timeout,
+                include_kernels=include_kernels,
+                use_cache=False,
+            )
+        except Exception:
+            pass
+        finally:
+            with _telemetry_bg_lock:
+                _telemetry_bg_inflight.discard(base)
+
+    _telemetry_exec_pool.submit(_job)
 
 
 def parse_colab_resources_to_specs(resources: dict[str, Any]) -> dict[str, Any]:

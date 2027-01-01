@@ -785,6 +785,9 @@ export interface Snapshot {
   console_history?: ConsoleHistoryEntry[];
   update?: UpdateInfo;
   notice?: string | null;
+  syncing?: boolean;
+  from_cache?: boolean;
+  cache_age_seconds?: number;
 }
 
 export interface ExecResult {

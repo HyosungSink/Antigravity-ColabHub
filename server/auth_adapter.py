@@ -23,6 +23,7 @@ from urllib.parse import urljoin
 
 import keyring
 import requests
+from requests.adapters import HTTPAdapter
 from google.auth.transport.requests import AuthorizedSession, Request
 from google.oauth2.credentials import Credentials
 from google_auth_oauthlib.flow import InstalledAppFlow
@@ -55,6 +56,7 @@ from settings import (
     collect_proxy_config,
     ensure_account_entry,
     get_active_account_id,
+    get_data_dir,
     load_settings,
     normalize_account_id,
     resolve_account_id,
@@ -65,6 +67,7 @@ logger = logging.getLogger("colabhub.auth")
 
 MULTI_KEYRING_SERVICE = "colabhub-accounts"
 LEGACY_MONITOR_KEYRING_SERVICE = "colab-monitor-accounts"
+TOKEN_MEM_CACHE_TTL_SEC = 60.0
 
 _auth_lock = threading.Lock()
 _account_locks_guard = threading.Lock()
@@ -72,8 +75,11 @@ _account_locks: dict[str, threading.Lock] = {}
 _pending_flow: Optional[InstalledAppFlow] = None
 _pending_label: str = ""
 _email_cache: dict[str, str] = {}
+_token_cache_lock = threading.Lock()
+_token_mem_cache: dict[tuple[str, str], tuple[float, str]] = {}
 _session_pool_lock = threading.Lock()
 _session_pool: OrderedDict[str, tuple[str, AuthorizedSession, Optional[int]]] = OrderedDict()
+_pool_invalidation_hooks: list[Any] = []
 
 __all__ = [
     "Client",
@@ -90,6 +96,9 @@ __all__ = [
     "list_assignments_with_retry",
     "format_network_error",
     "invalidate_session_pool",
+    "invalidate_token_cache",
+    "has_account_token",
+    "register_pool_invalidation_hook",
     "create_colab_client",
     "create_proxied_session",
     "begin_oauth_flow",
@@ -110,13 +119,42 @@ def _get_account_lock(account_id: str) -> threading.Lock:
         return lock
 
 
+def register_pool_invalidation_hook(hook: Any) -> None:
+    if callable(hook) and hook not in _pool_invalidation_hooks:
+        _pool_invalidation_hooks.append(hook)
+
+
+def invalidate_token_cache(account_id: Optional[str] = None) -> None:
+    """Clear in-memory Keychain token cache (globally or for a single account)."""
+    with _token_cache_lock:
+        if account_id is None:
+            _token_mem_cache.clear()
+        else:
+            key = normalize_account_id(account_id)
+            for k in [ck for ck in _token_mem_cache if ck[1] == key]:
+                _token_mem_cache.pop(k, None)
+
+
+def has_account_token(account_id: str) -> bool:
+    """Fast local check whether an account has stored OAuth token JSON without refreshing over network."""
+    return bool(_read_account_token(account_id))
+
+
 def _read_account_token(account_id: str) -> Optional[str]:
     key = normalize_account_id(account_id)
     if not key:
         return None
+    cache_key = (str(get_data_dir()), key)
+    now = time.monotonic()
+    with _token_cache_lock:
+        cached = _token_mem_cache.get(cache_key)
+        if cached is not None and (now - cached[0]) < TOKEN_MEM_CACHE_TTL_SEC:
+            return cached[1]
     try:
         tok = keyring.get_password(MULTI_KEYRING_SERVICE, key)
         if tok:
+            with _token_cache_lock:
+                _token_mem_cache[cache_key] = (now, tok)
             return tok
         # Smooth migration fallback if user previously authenticated in colab-monitor
         legacy = keyring.get_password(LEGACY_MONITOR_KEYRING_SERVICE, key)
@@ -125,6 +163,8 @@ def _read_account_token(account_id: str) -> Optional[str]:
                 keyring.set_password(MULTI_KEYRING_SERVICE, key, legacy)
             except Exception:
                 pass
+            with _token_cache_lock:
+                _token_mem_cache[cache_key] = (now, legacy)
             return legacy
         return None
     except Exception as exc:
@@ -137,12 +177,15 @@ def _write_account_token(account_id: str, token_json: str) -> None:
     if not key:
         raise ValueError("account_id 不能为空")
     keyring.set_password(MULTI_KEYRING_SERVICE, key, token_json)
+    with _token_cache_lock:
+        _token_mem_cache[(str(get_data_dir()), key)] = (time.monotonic(), token_json)
 
 
 def _delete_account_token(account_id: str) -> None:
     key = normalize_account_id(account_id)
     if not key:
         return
+    invalidate_token_cache(key)
     try:
         keyring.delete_password(MULTI_KEYRING_SERVICE, key)
     except keyring.errors.KeyringError:
@@ -155,6 +198,9 @@ def create_proxied_session() -> requests.Session:
     """Create a requests.Session strictly controlled by ColabHub's dynamic no-TUN proxy relay."""
     sess = requests.Session()
     sess.trust_env = False
+    adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+    sess.mount("https://", adapter)
+    sess.mount("http://", adapter)
     proxies = get_requests_proxies()
     if proxies:
         sess.proxies.update(proxies)
@@ -361,12 +407,15 @@ def _creds_fingerprint(creds: Any) -> str:
     return f"{ref[:24]}|{tok[:24]}|{id(creds) if not (ref or tok) else ''}"
 
 
-def _pool_key(creds: Any, account_id: Optional[str] = None) -> str:
+def _pool_key(
+    creds: Any, account_id: Optional[str] = None, pool_slot: str = "default"
+) -> str:
     aid = normalize_account_id(account_id)
     tid = threading.get_ident()
+    slot = (pool_slot or "default").strip() or "default"
     if aid:
-        return f"acct:{aid}:{tid}"
-    return f"cred:{_creds_fingerprint(creds)[:32]}:{tid}"
+        return f"acct:{aid}:{slot}:{tid}"
+    return f"cred:{_creds_fingerprint(creds)[:32]}:{slot}:{tid}"
 
 
 def _live_thread_ids() -> set[int]:
@@ -398,6 +447,11 @@ def invalidate_session_pool(account_id: Optional[str] = None) -> None:
                         to_close.append(sess)
     for sess in to_close:
         _safe_close_session(sess)
+    for hook in list(_pool_invalidation_hooks):
+        try:
+            hook(account_id)
+        except Exception:
+            pass
 
 
 def _get_or_create_session(
@@ -405,8 +459,9 @@ def _get_or_create_session(
     account_id: Optional[str] = None,
     *,
     force_new: bool = False,
+    pool_slot: str = "default",
 ) -> AuthorizedSession:
-    key = _pool_key(creds, account_id)
+    key = _pool_key(creds, account_id, pool_slot=pool_slot)
     cur_tid = threading.get_ident()
     fp = _creds_fingerprint(creds)
     proxies = get_requests_proxies()
@@ -444,6 +499,9 @@ def _get_or_create_session(
         )
         session._auth_request_session = refresh_sess
         session.trust_env = False
+        adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
+        session.mount("https://", adapter)
+        session.mount("http://", adapter)
         if proxies:
             session.proxies.update(proxies)
         _session_pool[key] = (full_fp, session, cur_tid)
@@ -689,9 +747,10 @@ def create_colab_client(
     account_id: Optional[str] = None,
     *,
     api_backend: Optional[str] = None,
+    pool_slot: str = "default",
 ) -> tuple[AuthorizedSession, DualEngineClient]:
     sync_process_proxy_env()
-    session = _get_or_create_session(creds, account_id=account_id)
+    session = _get_or_create_session(creds, account_id=account_id, pool_slot=pool_slot)
     return session, DualEngineClient(
         Prod(),
         session,

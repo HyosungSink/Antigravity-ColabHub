@@ -37,7 +37,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         meta=PANE_META,
     )
     async def open_colabhub() -> types.CallToolResult:
-        snapshot = await asyncio.to_thread(srv._collect_snapshot, None, False, False, "", True)
+        snapshot = await asyncio.to_thread(
+            srv._collect_snapshot, None, False, False, "", False, instant_swr=True
+        )
         return srv._tool_result(snapshot)
 
     # 2. colab_status (4 -> 1: get_colab_status, colab_accounts_switch, colab_cu_ledger, set_billing_day)
@@ -448,7 +450,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     cnt = sweep_res.get("active_runtimes", 0)
                     notice_parts.append(f"已触发保活心跳（覆盖 {cnt} 台活跃实例）")
                 notice = "；".join(notice_parts) if notice_parts else "已查询后台保活状态"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot,
+                    notice,
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=not trigger,
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=f"{notice}\n{srv.format_summary(snap)}")],
                     structuredContent={
@@ -1215,7 +1225,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                         drive_mode=drive_mode,
                     )
                     snap = await asyncio.to_thread(
-                        srv._collect_snapshot, res["status_text"], False, False, account
+                        srv._collect_snapshot,
+                        res["status_text"],
+                        False,
+                        False,
+                        account,
+                        False,
+                        prefer_cached_cloud=True,
                     )
                     return types.CallToolResult(
                         content=[types.TextContent(type="text", text=f"Sniper started: {res['status_text']}")],
@@ -1223,7 +1239,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     )
                 if act == "stop":
                     res = await asyncio.to_thread(srv.sniper_manager.stop)
-                    snap = await asyncio.to_thread(srv._collect_snapshot, "已停止后台排队抢卡")
+                    snap = await asyncio.to_thread(
+                        srv._collect_snapshot, "已停止后台排队抢卡", prefer_cached_cloud=True
+                    )
                     return types.CallToolResult(
                         content=[types.TextContent(type="text", text="Sniper queue stopped.")],
                         structuredContent={"ok": True, "sniper": res, "snapshot": snap},
@@ -1247,7 +1265,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     poll_res = await asyncio.to_thread(srv.sniper_manager.stop)
                     web_res = await asyncio.to_thread(srv.web_sniper_manager.stop_watch)
                     snap = await asyncio.to_thread(
-                        srv._collect_snapshot, "已停止全部抢卡队列（后台轮询 + 网页接管）", False, False, account
+                        srv._collect_snapshot,
+                        "已停止全部抢卡队列（后台轮询 + 网页接管）",
+                        False,
+                        False,
+                        account,
+                        False,
+                        prefer_cached_cloud=True,
                     )
                     return types.CallToolResult(
                         content=[types.TextContent(type="text", text="All snipers stopped (poll + web).")],
@@ -1288,7 +1312,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     if pair_res.get("launched")
                     else f"请在 Chrome 手动访问 {pair_res.get('pair_page')} 完成扩展配对"
                 )
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot,
+                    notice,
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={
@@ -1328,7 +1360,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     auto_launch_chrome=auto_launch_chrome,
                 )
                 snap = await asyncio.to_thread(
-                    srv._collect_snapshot, res["status_text"], False, False, account
+                    srv._collect_snapshot,
+                    res["status_text"],
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
                 )
                 txt = (
                     f"Web Adopt started: {res['status_text']}\n"
@@ -1341,7 +1379,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
             if act == "stop":
                 res = await asyncio.to_thread(srv.web_sniper_manager.stop_watch)
                 snap = await asyncio.to_thread(
-                    srv._collect_snapshot, "已停止网页抢卡接管监听", False, False, account
+                    srv._collect_snapshot,
+                    "已停止网页抢卡接管监听",
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
                 )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text="Web Adopt watch stopped.")],
@@ -1472,7 +1516,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     keep_local_dir=keep_local_dir,
                 )
                 notice = f"看门狗配置已应用（{res.get('session') or '全局成本熔断'}）"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
@@ -1486,7 +1532,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
                 rem = (res.get("policy") or {}).get("remaining_minutes")
                 notice = f"[{res['session']}] 定时关机已延长 +{extend_hours:g}h（当前剩余 {rem} 分钟）"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
@@ -1504,7 +1552,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     else ""
                 )
                 notice = f"[{res['session']}] 已取消本次关机并缓冲顺延 +{res['snooze_minutes']} 分钟{warn_suffix}"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
@@ -1527,7 +1577,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     else ""
                 )
                 notice = f"[{res['session']}] 已关闭云端自动停机看门狗{warn_suffix}"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
@@ -1552,7 +1604,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     if res.get("running")
                     else "启动独立后台守护进程失败"
                 )
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice)
+                snap = await asyncio.to_thread(srv._collect_snapshot, notice, prefer_cached_cloud=True)
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": bool(res.get("running")), "daemon": res, "snapshot": snap},
@@ -1561,7 +1613,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
             if act == "daemon_stop":
                 res = await asyncio.to_thread(srv.stop_detached_daemon)
                 notice = "已停止独立后台守护进程"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice)
+                snap = await asyncio.to_thread(srv._collect_snapshot, notice, prefer_cached_cloud=True)
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, "daemon": res, "snapshot": snap},
@@ -1670,7 +1722,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
                 fwd = res["forward"]
                 notice = f"已开启端口转发：{fwd['label']} ({fwd['local_url']} → {fwd['session']}:{fwd['remote_port']})"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot,
+                    notice,
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
@@ -1683,7 +1743,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     session=session,
                 )
                 notice = f"已关闭 {len(res.get('removed') or [])} 条端口转发"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot,
+                    notice,
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
@@ -1691,7 +1759,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
             if act == "forward_stop_all":
                 res = await asyncio.to_thread(srv.ssh_tunnel_manager.stop_all)
                 notice = "已关闭所有本地端口转发与 ControlMaster 隧道"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot,
+                    notice,
+                    False,
+                    False,
+                    account,
+                    False,
+                    prefer_cached_cloud=True,
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
@@ -1762,7 +1838,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
                 lease = res["lease"]
                 notice = f"已为 {lease['owner']} 锁定 GPU 租约：{lease['session']}（分片 {lease['shard_index']}/{lease['shard_total']}，TTL {lease['ttl_minutes']}m）"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
@@ -1775,7 +1853,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     ep or endpoint_or_name, owner=owner, ttl_minutes=ttl_minutes, note=note or None
                 )
                 notice = f"已续期 GPU 租约：{res['lease']['session']}（owner={owner}，+{ttl_minutes}m）"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
@@ -1788,7 +1868,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     ep or endpoint_or_name, owner=owner, force=force
                 )
                 notice = f"已释放 GPU 租约：{endpoint_or_name}"
-                snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
+                snap = await asyncio.to_thread(
+                    srv._collect_snapshot, notice, False, False, account, False, prefer_cached_cloud=True
+                )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": True, **res, "snapshot": snap},
