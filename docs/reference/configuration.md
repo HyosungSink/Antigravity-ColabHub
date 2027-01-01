@@ -6,15 +6,15 @@ ColabHub 默认将所有运行时数据保存在 Antigravity 分配的 `${PLUGIN
 
 | 路径 | 用途 | 是否包含敏感明文 |
 | :--- | :--- | :---: |
-| `settings.json` | 偏好设置、费率校准缓存、看门狗策略、代理配置、密钥掩码元数据 | ❌ 否（原子写 `os.replace`） |
-| `cu_ledger.json` | 持久化 CU 消费账单流水与活跃会话核算状态 | ❌ 否 |
-| `detached_jobs.json` | 云端脱钩长任务注册表与最新 0-Token 遥测缓存 | ❌ 否 |
-| `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话状态（Endpoint / Kernel ID） | ⚠️ 仅短期代理令牌 |
-| `ssh/id_ed25519` (+ `.pub`) | 自动生成的专用 Ed25519 SSH 密钥（权限 `0600`） | 🔐 私钥（仅限本机用户读） |
-| `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` 复用 Socket（过长路径自动回退 `/tmp/ch-ssh-<uid>/`） | ❌ 否 |
-| `daemon.pid` / `daemon.lock` / `daemon_status.json` | 独立守护进程单实例锁、PID 与心跳状态 | ❌ 否 |
-| `reload.trigger` | `supervisor.py` 零重启热重载触发信号文件 | ❌ 否 |
-| `logs/colabhub.log` / `logs/daemon.log` | 保活、看门狗、抢卡、SSH 与守护进程运行日志（已自动脱敏） | ❌ 否 |
+| `settings.json` | 偏好设置、费率校准缓存、看门狗策略、代理配置、密钥掩码元数据 | 否（原子写 `os.replace`） |
+| `cu_ledger.json` | 持久化 CU 消费账单流水与活跃会话核算状态 | 否 |
+| `detached_jobs.json` | 云端脱钩长任务注册表与最新 0-Token 遥测缓存 | 否 |
+| `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话状态（Endpoint / Kernel ID） | 仅短期代理令牌 |
+| `ssh/id_ed25519` (+ `.pub`) | 自动生成的专用 Ed25519 SSH 密钥（权限 `0600`） | 本机私钥（仅当前用户可读） |
+| `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` 复用 Socket（过长路径自动回退 `/tmp/ch-ssh-<uid>/`） | 否 |
+| `daemon.pid` / `daemon.lock` / `daemon_status.json` | 独立守护进程单实例锁、PID 与心跳状态 | 否 |
+| `reload.trigger` | `supervisor.py` 零重启热重载触发信号文件 | 否 |
+| `logs/colabhub.log` / `logs/daemon.log` | 保活、看门狗、抢卡、SSH 与守护进程运行日志（已自动脱敏） | 否 |
 
 ### 系统凭据库（OS Keychain）槽位
 

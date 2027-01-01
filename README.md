@@ -1,13 +1,12 @@
 # Antigravity-ColabHub
 
-[![Online Docs](https://img.shields.io/badge/docs-GitHub%20Pages-ee4c2c?style=flat-square&logo=vitepress)](https://hyosungsink.github.io/Antigravity-ColabHub/)
+[![Online Docs](https://img.shields.io/badge/docs-GitHub%20Pages-F9AB00?style=flat-square&logo=googlecolab&logoColor=white)](https://hyosungsink.github.io/Antigravity-ColabHub/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.2.0-f97316?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.2.0-E37400?style=flat-square)](CHANGELOG.md)
 
 > 面向 **Google Antigravity**（100% 原生 macOS 体验）的一体化 **Google Colab 官方 MCP App 工作台**：融合零 GCP 官方 OAuth、OS Keychain 多账号与零泄漏密钥库、持久化 CU 消费账单与 14 天趋势、云端自动停机看门狗与成本硬熔断、脱钩后台长任务与 0-Token 进度遥测、显存验收抢卡队列、ControlMaster 免 TUN SSH 端口转发、脱离 IDE 独立守护进程、零重启 MCP 热重载与 SHA-256 校验热更新。
 
-📖 **完整在线文档（PyTorch 风格三栏文档 · 支持本地全文检索）**：  
-👉 **[https://hyosungsink.github.io/Antigravity-ColabHub/](https://hyosungsink.github.io/Antigravity-ColabHub/)**
+**在线文档（三栏技术文档 · 支持本地全文检索）**：[https://hyosungsink.github.io/Antigravity-ColabHub/](https://hyosungsink.github.io/Antigravity-ColabHub/)
 
 - [快速开始](https://hyosungsink.github.io/Antigravity-ColabHub/guide/getting-started) · [原生面板指南](https://hyosungsink.github.io/Antigravity-ColabHub/guide/dashboard) · [典型工作流](https://hyosungsink.github.io/Antigravity-ColabHub/guide/workflows)
 - [云端看门狗与成本账单](https://hyosungsink.github.io/Antigravity-ColabHub/features/watchdog-and-cost) · [脱钩长任务与 0-Token 遥测](https://hyosungsink.github.io/Antigravity-ColabHub/features/detached-jobs) · [进阶抢卡队列](https://hyosungsink.github.io/Antigravity-ColabHub/features/gpu-sniper)

@@ -1,92 +1,287 @@
-/* PyTorch-inspired crisp flame-orange documentation theme for Antigravity-ColabHub */
+/*
+ * PyTorch / PyData Sphinx documentation aesthetic
+ * paired with the authentic Google Colab color palette.
+ *
+ * Google Colab brand accents:
+ *   Amber Gold:  #F9AB00
+ *   Deep Amber:  #E37400 (WCAG-AA accessible on light canvas)
+ *   Hover Amber: #C26401 / #FDD663 (dark)
+ * Neutral Google Material / Colab surfaces:
+ *   Light: #FFFFFF canvas, #F8F9FA sidebar/code, #DADCE0 dividers, #202124 ink
+ *   Dark:  #1E1E1E canvas, #252526 sidebar/code, #3C4043 dividers, #E8EAED ink
+ */
 
 :root {
-  --vp-c-brand-1: #ee4c2c;
-  --vp-c-brand-2: #d93f20;
-  --vp-c-brand-3: #f97316;
-  --vp-c-brand-soft: rgba(238, 76, 44, 0.12);
+  --vp-c-brand-1: #e37400;
+  --vp-c-brand-2: #c26401;
+  --vp-c-brand-3: #f9ab00;
+  --vp-c-brand-soft: rgba(249, 171, 0, 0.12);
 
-  --vp-home-hero-name-color: transparent;
-  --vp-home-hero-name-background: linear-gradient(120deg, #ee4c2c 20%, #f97316 80%);
-  --vp-home-hero-image-background-image: radial-gradient(
-    circle at center,
-    rgba(238, 76, 44, 0.24) 0%,
-    rgba(249, 115, 22, 0.08) 55%,
-    transparent 75%
-  );
-  --vp-home-hero-image-filter: blur(44px);
+  --vp-c-bg: #ffffff;
+  --vp-c-bg-alt: #f8f9fa;
+  --vp-c-bg-elv: #ffffff;
+  --vp-c-bg-soft: #f8f9fa;
+
+  --vp-c-text-1: #202124;
+  --vp-c-text-2: #5f6368;
+  --vp-c-text-3: #80868b;
+
+  --vp-c-divider: #dadce0;
+  --vp-c-border: #dadce0;
+  --vp-c-gutter: #dadce0;
+
+  --vp-sidebar-bg-color: #f8f9fa;
+  --vp-nav-bg-color: #ffffff;
+  --vp-code-block-bg: #f8f9fa;
+  --vp-code-tab-active-bar-color: #f9ab00;
+  --vp-code-bg: #f1f3f4;
+  --vp-code-color: #b06000;
 
   --vp-button-brand-border: transparent;
-  --vp-button-brand-text: #ffffff;
-  --vp-button-brand-bg: #ee4c2c;
+  --vp-button-brand-text: #202124;
+  --vp-button-brand-bg: #f9ab00;
   --vp-button-brand-hover-border: transparent;
-  --vp-button-brand-hover-text: #ffffff;
-  --vp-button-brand-hover-bg: #d93f20;
-  --vp-button-brand-active-bg: #bf3419;
+  --vp-button-brand-hover-text: #202124;
+  --vp-button-brand-hover-bg: #e37400;
+  --vp-button-brand-active-bg: #c26401;
 
-  --vp-code-tab-active-bar-color: #ee4c2c;
+  --vp-custom-block-info-border: #dadce0;
+  --vp-custom-block-info-bg: #f8f9fa;
+  --vp-custom-block-tip-border: #e37400;
+  --vp-custom-block-tip-bg: #fef7e0;
+  --vp-custom-block-tip-text: #202124;
+  --vp-custom-block-warning-border: #f9ab00;
+  --vp-custom-block-warning-bg: #fef7e0;
+
+  --vp-font-family-base: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto,
+    "Helvetica Neue", "PingFang SC", "Noto Sans SC", sans-serif;
+  --vp-font-family-mono: "JetBrains Mono", "SFMono-Regular", Menlo, Monaco,
+    Consolas, "Liberation Mono", monospace;
 }
 
 .dark {
-  --vp-c-brand-1: #ff6b4a;
-  --vp-c-brand-2: #ee4c2c;
-  --vp-c-brand-3: #fb923c;
-  --vp-c-brand-soft: rgba(255, 107, 74, 0.16);
+  --vp-c-brand-1: #f9ab00;
+  --vp-c-brand-2: #fdd663;
+  --vp-c-brand-3: #e37400;
+  --vp-c-brand-soft: rgba(249, 171, 0, 0.14);
+
+  --vp-c-bg: #1e1e1e;
+  --vp-c-bg-alt: #252526;
+  --vp-c-bg-elv: #252526;
+  --vp-c-bg-soft: #252526;
+
+  --vp-c-text-1: #e8eaed;
+  --vp-c-text-2: #9aa0a6;
+  --vp-c-text-3: #80868b;
+
+  --vp-c-divider: #3c4043;
+  --vp-c-border: #3c4043;
+  --vp-c-gutter: #3c4043;
+
+  --vp-sidebar-bg-color: #252526;
+  --vp-nav-bg-color: #1e1e1e;
+  --vp-code-block-bg: #252526;
+  --vp-code-bg: #2d2e30;
+  --vp-code-color: #fdd663;
+
+  --vp-custom-block-info-border: #3c4043;
+  --vp-custom-block-info-bg: #252526;
+  --vp-custom-block-tip-border: #f9ab00;
+  --vp-custom-block-tip-bg: rgba(249, 171, 0, 0.08);
+  --vp-custom-block-tip-text: #e8eaed;
+  --vp-custom-block-warning-border: #f9ab00;
+  --vp-custom-block-warning-bg: rgba(249, 171, 0, 0.10);
 }
 
-/* PyTorch-style clean API signature boxes */
+/* Flat PyTorch-style top bar with subtle Colab amber top hairline (zero layout shift) */
+.VPNavBar {
+  box-shadow: inset 0 3px 0 0 #f9ab00;
+}
+
+/* Clean, dense Sphinx-style sidebar with left accent rule for active item */
+.VPSidebarItem.level-0 > .item > .text {
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.01em;
+  color: var(--vp-c-text-1);
+}
+
+.VPSidebarItem.level-1.is-active > .item > .link {
+  border-left: 2px solid var(--vp-c-brand-1);
+  padding-left: 10px;
+  margin-left: -12px;
+}
+
+.VPSidebarItem.level-1.is-active > .item > .link > .text {
+  font-weight: 600;
+  color: var(--vp-c-brand-1);
+}
+
+/* Crisp Sphinx-like document headings and rules */
+.vp-doc h1 {
+  font-size: 30px;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  line-height: 1.25;
+}
+
+.vp-doc h2 {
+  font-size: 21px;
+  font-weight: 650;
+  border-top: 1px solid var(--vp-c-divider);
+  padding-top: 22px;
+  margin-top: 36px;
+}
+
+.vp-doc h3 {
+  font-size: 16.5px;
+  font-weight: 650;
+}
+
+/* Subtle Sphinx-style code blocks and admonitions (sharp corners, hairline border) */
+.vp-doc div[class*='language-'] {
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 4px;
+}
+
+.vp-doc .custom-block {
+  border-radius: 4px;
+  border-width: 1px;
+  border-left-width: 3px;
+}
+
+/* Document portal header metadata row */
+.doc-meta-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 14px;
+  margin: 12px 0 22px;
+  font-size: 13px;
+  color: var(--vp-c-text-2);
+}
+
+.doc-version-tag {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 3px;
+  border: 1px solid var(--vp-c-brand-3);
+  background: var(--vp-c-brand-soft);
+  color: var(--vp-c-brand-1);
+  font-family: var(--vp-font-family-mono);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* PyTorch Docs (sphinx-design) crisp bordered directory cards */
+.doc-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(260px, 1fr));
+  gap: 14px;
+  margin: 20px 0 28px;
+}
+
+.doc-card {
+  display: flex;
+  flex-direction: column;
+  padding: 16px 18px;
+  border: 1px solid var(--vp-c-divider);
+  border-top: 2px solid var(--vp-c-divider);
+  border-radius: 4px;
+  background: var(--vp-c-bg);
+  text-decoration: none !important;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.doc-card:hover {
+  border-color: var(--vp-c-brand-3);
+  border-top-color: var(--vp-c-brand-1);
+  background: var(--vp-c-bg-soft);
+}
+
+.doc-card-kicker {
+  font-family: var(--vp-font-family-mono);
+  font-size: 11px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.05em;
+  color: var(--vp-c-brand-1);
+  margin-bottom: 6px;
+}
+
+.doc-card-title {
+  font-size: 15.5px;
+  font-weight: 650;
+  color: var(--vp-c-text-1);
+  margin-bottom: 6px;
+  line-height: 1.35;
+}
+
+.doc-card-desc {
+  font-size: 13.5px;
+  color: var(--vp-c-text-2);
+  line-height: 1.55;
+  margin: 0;
+}
+
+/* Sphinx-style API signature strip */
 .api-sig {
-  margin: 18px 0 12px;
-  padding: 12px 16px;
-  border-radius: 8px;
-  border-left: 4px solid var(--vp-c-brand-1);
+  margin: 14px 0 12px;
+  padding: 10px 14px;
+  border: 1px solid var(--vp-c-divider);
+  border-left: 3px solid var(--vp-c-brand-1);
+  border-radius: 3px;
   background: var(--vp-c-bg-soft);
   font-family: var(--vp-font-family-mono);
-  font-size: 13.5px;
+  font-size: 13px;
   line-height: 1.6;
   overflow-x: auto;
 }
 
 .api-badge {
   display: inline-block;
-  padding: 2px 8px;
-  border-radius: 999px;
+  padding: 1px 7px;
+  border-radius: 3px;
+  font-family: var(--vp-font-family-mono);
   font-size: 11px;
   font-weight: 600;
   vertical-align: middle;
   margin-left: 8px;
-  letter-spacing: 0.02em;
+  letter-spacing: 0.01em;
 }
 
 .api-badge-agent {
-  background: rgba(238, 76, 44, 0.14);
+  border: 1px solid rgba(227, 116, 0, 0.35);
+  background: var(--vp-c-brand-soft);
   color: var(--vp-c-brand-1);
 }
 
 .api-badge-app {
-  background: rgba(59, 130, 246, 0.14);
-  color: #3b82f6;
+  border: 1px solid rgba(95, 99, 104, 0.35);
+  background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-2);
 }
 
-/* Architecture diagram card */
+/* Architecture cards (flat, crisp hairline borders) */
 .arch-grid {
   display: grid;
   grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 14px;
-  margin: 20px 0;
+  gap: 12px;
+  margin: 18px 0;
 }
 
 .arch-card {
-  padding: 16px;
-  border-radius: 10px;
+  padding: 14px 16px;
+  border-radius: 4px;
   border: 1px solid var(--vp-c-divider);
   background: var(--vp-c-bg-soft);
 }
 
 .arch-card h4 {
   margin: 0 0 6px !important;
-  font-size: 15px;
-  color: var(--vp-c-brand-1);
+  font-size: 14.5px;
+  font-weight: 650;
+  color: var(--vp-c-text-1);
 }
 
 .arch-card p {
@@ -96,14 +291,22 @@
   line-height: 1.55;
 }
 
-/* Crisp tables */
+/* Compact Sphinx-style reference tables */
 .vp-doc table {
   display: table;
   width: 100%;
-  font-size: 14px;
+  font-size: 13.5px;
+  border-collapse: collapse;
 }
 
 .vp-doc th {
   font-weight: 650;
   background: var(--vp-c-bg-soft);
+  color: var(--vp-c-text-1);
+}
+
+.vp-doc th,
+.vp-doc td {
+  padding: 8px 12px;
+  border-color: var(--vp-c-divider);
 }
