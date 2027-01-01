@@ -7,7 +7,7 @@
         "${PLUGIN_ROOT}/server",
         "run",
         "python",
-        "server.py",
+        "supervisor.py",
         "--data-dir",
         "${PLUGIN_DATA}"
       ]

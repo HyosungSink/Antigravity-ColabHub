@@ -71,9 +71,93 @@ _sys_cache_expires: float = 0.0
 _sys_cache_urls: list[str] = []
 _tun_cache_expires: float = 0.0
 _tun_cache_info: dict[str, Any] = {"detected": False, "interface": "", "gateway": ""}
+_AUTO_LOCAL_PROBE_LOCK_UNUSED = None
 _auto_local_probe_lock = threading.Lock()
 _auto_local_expires: float = 0.0
 _auto_local_url: str = ""
+
+# Single-account Proxy Failover Pool circuit breaker (P1-4)
+_PROXY_COOLDOWN_SEC = 60.0
+_proxy_cb_lock = threading.Lock()
+_proxy_unhealthy_until: dict[str, float] = {}
+
+
+def normalize_proxy_fallback_list(raw: Any = "") -> list[str]:
+    """Parse comma/newline/whitespace-separated backup proxy URLs into validated normalized list."""
+    if not raw:
+        return []
+    parts = re.split(r"[,;\n\s]+", raw) if isinstance(raw, str) else [str(x) for x in raw]
+    out: list[str] = []
+    seen: set[str] = set()
+    for p in parts:
+        norm = normalize_proxy_url(p)
+        if norm and norm not in seen:
+            seen.add(norm)
+            out.append(norm)
+    return out
+
+
+def mark_proxy_unhealthy(proxy_url: str, *, cooldown_sec: float = _PROXY_COOLDOWN_SEC) -> None:
+    norm = normalize_proxy_url(proxy_url or "")
+    if not norm:
+        return
+    with _proxy_cb_lock:
+        _proxy_unhealthy_until[norm] = time.monotonic() + max(5.0, float(cooldown_sec))
+
+
+def mark_proxy_healthy(proxy_url: str) -> None:
+    norm = normalize_proxy_url(proxy_url or "")
+    if not norm:
+        return
+    with _proxy_cb_lock:
+        _proxy_unhealthy_until.pop(norm, None)
+
+
+def clear_proxy_circuit_breakers() -> None:
+    with _proxy_cb_lock:
+        _proxy_unhealthy_until.clear()
+
+
+def get_unhealthy_proxies() -> list[dict[str, Any]]:
+    now = time.monotonic()
+    out: list[dict[str, Any]] = []
+    with _proxy_cb_lock:
+        for url, until in list(_proxy_unhealthy_until.items()):
+            rem = int(round(until - now))
+            if rem <= 0:
+                _proxy_unhealthy_until.pop(url, None)
+            else:
+                out.append({"display_url": mask_proxy_url(url), "cooldown_remaining_sec": rem})
+    return out
+
+
+def order_proxy_candidates(primary_url: Optional[str], fallback_urls: Optional[list[str]] = None) -> list[str]:
+    """Return proxy candidates with healthy nodes prioritized ahead of circuit-broken nodes."""
+    raw_list: list[str] = []
+    if primary_url:
+        norm = normalize_proxy_url(primary_url)
+        if norm:
+            raw_list.append(norm)
+    for fb in (fallback_urls or []):
+        norm = normalize_proxy_url(fb)
+        if norm and norm not in raw_list:
+            raw_list.append(norm)
+    if len(raw_list) <= 1:
+        return raw_list
+
+    now = time.monotonic()
+    healthy: list[str] = []
+    cooling: list[str] = []
+    with _proxy_cb_lock:
+        for u in raw_list:
+            until = _proxy_unhealthy_until.get(u, 0.0)
+            if until > now:
+                cooling.append(u)
+            else:
+                if u in _proxy_unhealthy_until:
+                    _proxy_unhealthy_until.pop(u, None)
+                healthy.append(u)
+    return healthy + cooling
 
 
 class ProxyAuthRequiredError(RuntimeError):
@@ -613,6 +697,9 @@ def resolve_effective_proxy(
     external = detect_external_notun_proxy(home=home, env=env)
     self_enabled = bool(cfg.get("proxy_enabled", False))
     self_url = normalize_proxy_url(str(cfg.get("proxy_url") or "")) or ""
+    self_fallbacks = [
+        u for u in normalize_proxy_fallback_list(cfg.get("proxy_fallback_urls") or "") if u != self_url
+    ]
     self_bypass = normalize_proxy_bypass(str(cfg.get("proxy_bypass") or "")) or DEFAULT_PROXY_BYPASS
     auto_discover_enabled = bool(cfg.get("proxy_auto_discover", True))
 
@@ -620,6 +707,7 @@ def resolve_effective_proxy(
         "self_enabled": self_enabled,
         "self_url": self_url,
         "self_display_url": mask_proxy_url(self_url),
+        "self_fallback_urls": self_fallbacks,
         "self_bypass": self_bypass,
         "auto_discover_enabled": auto_discover_enabled,
         "powertools": external["powertools"],
@@ -637,10 +725,14 @@ def resolve_effective_proxy(
         }
 
     if self_enabled and self_url:
+        ordered = order_proxy_candidates(self_url, self_fallbacks)
+        active_url = ordered[0] if ordered else self_url
+        active_fbs = ordered[1:] if len(ordered) > 1 else []
         return {
             "mode": "self",
-            "proxy_url": self_url,
-            "display_url": mask_proxy_url(self_url),
+            "proxy_url": active_url,
+            "fallback_proxies": active_fbs,
+            "display_url": mask_proxy_url(active_url),
             "bypass": self_bypass,
             "backed_off": False,
             "backoff_source": "",
@@ -730,6 +822,9 @@ def inspect_proxy_state(
         "proxy_enabled": eff["self_enabled"],
         "proxy_url": eff["self_url"],
         "proxy_display_url": eff["self_display_url"],
+        "proxy_fallback_urls": ", ".join(eff.get("self_fallback_urls") or []),
+        "proxy_fallback_display_urls": [mask_proxy_url(u) for u in (eff.get("self_fallback_urls") or [])],
+        "unhealthy_proxies": get_unhealthy_proxies(),
         "proxy_bypass": eff["self_bypass"],
         "proxy_auto_discover": eff["auto_discover_enabled"],
         "powertools_detected": eff["powertools"]["detected"],
@@ -907,18 +1002,22 @@ def dial_via_proxy(
     target_port: int,
     *,
     proxy_url: Optional[str] = None,
+    fallback_proxies: Optional[list[str]] = None,
     timeout: float = 8.0,
     wrap_tls: bool = False,
     tls_verify: bool = True,
     proxy_tls_verify: bool = True,
     fallback_direct_on_error: bool = False,
 ) -> socket.socket:
-    """Connect TCP (and optionally TLS) to target_host:target_port directly or via proxy_url."""
+    """Connect TCP (and optionally TLS) to target_host:target_port directly or via proxy pool with failover."""
     clean_target = target_host.strip("[]")
     sock: Optional[socket.socket] = None
-    if proxy_url:
+    candidates = order_proxy_candidates(proxy_url, fallback_proxies) if proxy_url else []
+    last_exc: Optional[Exception] = None
+
+    for idx, cand_url in enumerate(candidates):
         try:
-            parsed = urlparse(proxy_url)
+            parsed = urlparse(cand_url)
             scheme = (parsed.scheme or "http").lower()
             phost = parsed.hostname or ""
             pport = parsed.port or default_port_for_scheme(scheme)
@@ -949,14 +1048,30 @@ def dial_via_proxy(
                 )
             else:
                 raise ValueError(f"Unsupported proxy scheme: {scheme}")
-        except ProxyAuthRequiredError:
-            raise
-        except OSError as exc:
-            if not fallback_direct_on_error:
+            mark_proxy_healthy(cand_url)
+            break
+        except (ProxyAuthRequiredError, OSError) as exc:
+            last_exc = exc
+            has_next = idx + 1 < len(candidates)
+            if has_next:
+                mark_proxy_unhealthy(cand_url)
+                logger.warning(
+                    "Proxy node %s failed (%s), failing over to next proxy in pool",
+                    mask_proxy_url(cand_url),
+                    exc,
+                )
+                continue
+            if isinstance(exc, ProxyAuthRequiredError) or not fallback_direct_on_error:
+                if len(candidates) > 1:
+                    mark_proxy_unhealthy(cand_url)
                 raise
-            logger.debug("System proxy %s unreachable (%s), falling back to direct", mask_proxy_url(proxy_url), exc)
+            logger.debug("Proxy %s unreachable (%s), falling back to direct", mask_proxy_url(cand_url), exc)
             invalidate_system_proxy_cache()
             sock = None
+            break
+
+    if sock is None and candidates and last_exc is not None and not fallback_direct_on_error:
+        raise last_exc
 
     if sock is None:
         sock = socket.create_connection((clean_target, target_port), timeout=timeout)
@@ -1710,6 +1825,7 @@ class LoopbackProxyRelay:
 
             eff = self._resolver(self._config_getter())
             eff_proxy = eff["proxy_url"] or None
+            eff_fallbacks = list(eff.get("fallback_proxies") or [])
             bypass = eff["bypass"]
             fallback_direct = eff["mode"] in ("system", "auto_local")
 
@@ -1732,6 +1848,7 @@ class LoopbackProxyRelay:
                     thost,
                     tport,
                     proxy_url=use_proxy,
+                    fallback_proxies=eff_fallbacks if use_proxy else None,
                     timeout=12.0,
                     proxy_tls_verify=self._proxy_tls_verify,
                     fallback_direct_on_error=fallback_direct,
@@ -1784,6 +1901,7 @@ class LoopbackProxyRelay:
                     thost,
                     tport,
                     proxy_url=use_proxy,
+                    fallback_proxies=eff_fallbacks if use_proxy else None,
                     timeout=12.0,
                     proxy_tls_verify=self._proxy_tls_verify,
                     fallback_direct_on_error=fallback_direct,

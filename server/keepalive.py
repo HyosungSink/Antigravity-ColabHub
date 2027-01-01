@@ -44,8 +44,14 @@ MAX_RECENT_EVENTS = 25
 
 
 def append_hub_log(level: str, tag: str, message: str) -> None:
+    try:
+        from secrets_vault import scrub_secrets
+
+        safe_msg = scrub_secrets(str(message or ""))
+    except Exception:
+        safe_msg = str(message or "")
     ts = datetime.now(timezone.utc).isoformat()
-    line = f"[{ts}] [{level.upper()}] [{tag}] {message}\n"
+    line = f"[{ts}] [{level.upper()}] [{tag}] {safe_msg}\n"
     try:
         lp = log_file_path()
         with lp.open("a", encoding="utf-8") as fh:
@@ -341,10 +347,19 @@ class KeepAliveManager:
                 has_cost_guard = False
 
             if keep_on or has_cost_guard:
+                # If standalone detached daemon is already alive & fresh, skip duplicate timer sweeps
+                daemon_active = False
                 try:
-                    self.run_sweep(reason="timer" if keep_on else "watchdog", skip_keepalive=not keep_on)
-                except Exception as exc:
-                    logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
+                    from daemon import is_daemon_alive_and_fresh
+
+                    daemon_active = is_daemon_alive_and_fresh()
+                except Exception:
+                    daemon_active = False
+                if not daemon_active:
+                    try:
+                        self.run_sweep(reason="timer" if keep_on else "watchdog", skip_keepalive=not keep_on)
+                    except Exception as exc:
+                        logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
             if self._stop_event.wait(float(self._interval)):
                 break
 

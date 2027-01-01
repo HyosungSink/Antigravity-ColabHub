@@ -349,6 +349,7 @@ def collect_proxy_config(settings: dict[str, Any]) -> dict[str, Any]:
     return {
         "proxy_enabled": bool(settings.get("proxy_enabled", False)),
         "proxy_url": str(settings.get("proxy_url") or "").strip(),
+        "proxy_fallback_urls": str(settings.get("proxy_fallback_urls") or "").strip(),
         "proxy_bypass": (
             str(settings.get("proxy_bypass") or "").strip() or DEFAULT_PROXY_BYPASS
         ),
@@ -433,6 +434,7 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
         "default_keep_paths": str(settings.get("default_keep_paths") or "").strip(),
         "default_keep_dest_dir": str(settings.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR).strip()
         or DEFAULT_KEEP_DEST_DIR,
+        "default_keep_local_dir": str(settings.get("default_keep_local_dir") or "").strip(),
         "console_history_limit": console_history_limit,
         "sniper_interval_sec": sniper_interval_sec,
         "sniper_accelerator": str(settings.get("sniper_accelerator") or "L4").strip().upper() or "L4",

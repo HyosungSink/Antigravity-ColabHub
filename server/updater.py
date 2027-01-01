@@ -588,13 +588,28 @@ def install_update(
             except OSError:
                 pass
 
+            hot_reloading = False
+            if os.environ.get("COLABHUB_SUPERVISED") == "1":
+                try:
+                    from daemon import trigger_supervisor_hot_reload
+
+                    trigger_supervisor_hot_reload(reason=f"hot_update_v{latest_ver}")
+                    hot_reloading = True
+                except Exception as exc:
+                    logger.debug("Failed triggering zero-restart supervisor reload: %s", exc)
+
             return {
                 "ok": True,
                 "updated": True,
                 "version": latest_ver,
                 "sha256_verified": bool(expected_sha),
-                "needs_restart": True,
-                "message": f"已成功热更新至 v{latest_ver}，请在插件页重载或重启 Antigravity 使新版本生效。",
+                "needs_restart": not hot_reloading,
+                "hot_reloading": hot_reloading,
+                "message": (
+                    f"已成功热更新至 v{latest_ver}，Supervisor 正在 ~150ms 内零重启无感切换，无需重启 Antigravity！"
+                    if hot_reloading
+                    else f"已成功热更新至 v{latest_ver}，请在插件页重载或重启 Antigravity 使新版本生效。"
+                ),
             }
         except Exception as exc:
             return {"ok": False, "error": f"热更新失败：{exc}"}

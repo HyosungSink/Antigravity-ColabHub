@@ -106,6 +106,8 @@ def has_active_detached_job(now: float) -> bool:
 
 
 def max_gpu_utilization() -> int:
+    if not shutil.which("nvidia-smi"):
+        return -1
     try:
         proc = subprocess.run(
             ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
@@ -115,7 +117,7 @@ def max_gpu_utilization() -> int:
             check=False,
         )
         if proc.returncode != 0:
-            return 0
+            return -1
         vals = []
         for line in (proc.stdout or "").splitlines():
             s = line.strip()
@@ -123,7 +125,43 @@ def max_gpu_utilization() -> int:
                 vals.append(int(s))
         return max(vals) if vals else 0
     except Exception:
-        return 0
+        return -1
+
+
+def cpu_utilization_pct() -> float:
+    """Measure 1-second CPU utilization via /proc/stat for CPU-only Colab VMs."""
+    try:
+        def _read_stat():
+            with open("/proc/stat", "r", encoding="utf-8") as fh:
+                parts = [int(x) for x in fh.readline().split()[1:]]
+            idle = parts[3] + (parts[4] if len(parts) > 4 else 0)
+            return sum(parts), idle
+
+        t1, i1 = _read_stat()
+        time.sleep(1.0)
+        t2, i2 = _read_stat()
+        dt = max(1, t2 - t1)
+        di = max(0, i2 - i1)
+        return round(((dt - di) / dt) * 100.0, 1)
+    except Exception:
+        return 0.0
+
+
+def has_busy_jupyter_kernel() -> bool:
+    """Best-effort check of local Jupyter kernels API for busy execution state (CPU fallback)."""
+    import urllib.request
+
+    for port in (8080, 9000, 8888):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/kernels", timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, list) and any(
+                    str(k.get("execution_state") or "").lower() == "busy" for k in data if isinstance(k, dict)
+                ):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 def sync_keep_paths(state: dict) -> list[str]:
@@ -234,7 +272,12 @@ def main() -> None:
         idle_stop_min = int(state.get("idle_stop_minutes") or 0)
         if idle_stop_min > 0:
             gpu_thresh = int(state.get("gpu_idle_threshold_pct") or 5)
-            busy = has_active_detached_job(now) or (max_gpu_utilization() >= gpu_thresh)
+            gpu_u = max_gpu_utilization()
+            if gpu_u >= 0:
+                busy = has_active_detached_job(now) or (gpu_u >= gpu_thresh)
+            else:
+                # CPU-only VM fallback: check detached jobs, busy Jupyter kernel, or >=15% CPU load
+                busy = has_active_detached_job(now) or has_busy_jupyter_kernel() or (cpu_utilization_pct() >= 15.0)
             if busy:
                 last_active = now
             elif (now - last_active) >= idle_stop_min * 60:
@@ -493,6 +536,7 @@ class WatchdogManager:
         balance_floor_cu: Optional[float] = None,
         keep_paths: Any = None,
         keep_dest_dir: Optional[str] = None,
+        keep_local_dir: Optional[str] = None,
         now_ts: Optional[float] = None,
     ) -> dict[str, Any]:
         """Configure cloud-side VM watchdog and/or account cost circuit breakers."""
@@ -515,7 +559,14 @@ class WatchdogManager:
 
         has_runtime_cfg = any(
             v is not None
-            for v in (max_runtime_minutes, idle_stop_minutes, spending_cap_cu, keep_paths, keep_dest_dir)
+            for v in (
+                max_runtime_minutes,
+                idle_stop_minutes,
+                spending_cap_cu,
+                keep_paths,
+                keep_dest_dir,
+                keep_local_dir,
+            )
         )
         if not has_runtime_cfg and not (session or "").strip():
             return {"ok": True, **self.get_status()}
@@ -551,6 +602,11 @@ class WatchdogManager:
             if keep_dest_dir is not None
             else str(existing.get("keep_dest_dir") or prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
         )
+        local_pull_dir = (
+            str(keep_local_dir).strip()
+            if keep_local_dir is not None
+            else str(existing.get("keep_local_dir") or prefs.get("default_keep_local_dir") or "").strip()
+        )
 
         deadline_epoch = (now + max_min * 60.0) if max_min > 0 else 0.0
         enabled = bool(max_min > 0 or idle_min > 0 or cap_cu > 0)
@@ -572,6 +628,7 @@ class WatchdogManager:
             "spending_cap_cu": cap_cu,
             "keep_paths": paths,
             "keep_dest_dir": dest_dir,
+            "keep_local_dir": local_pull_dir,
             "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
         }
 
@@ -709,27 +766,56 @@ class WatchdogManager:
         keep_paths: list[str],
         keep_dest_dir: str,
         account_id: str,
+        keep_local_dir: str = "",
     ) -> list[str]:
         if not keep_paths:
             return []
-        try:
-            s, _ = self._engine.resolve_or_create_session(
-                session=session_name or endpoint, auto_create=False, account=account_id
-            )
-            code = build_keep_plan_sync_code(keep_paths, keep_dest_dir, s.name)
-            outs = self._engine._execute_on_session(
-                s, code, label="keep-plan-sync", timeout=90.0, account=account_id
-            )
-            text = "".join(
-                str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
-            )
-            m = re.search(r"__COLABHUB_SYNC__=(\{.*\})", text)
-            if m:
-                data = json.loads(m.group(1))
-                return list(data.get("synced") or [])
-        except Exception as exc:
-            logger.warning("Keep Plan pre-stop sync failed for %s: %s", endpoint, exc)
-        return []
+        synced: list[str] = []
+        # 1. Cloud Drive / remote directory sync
+        if keep_dest_dir:
+            try:
+                s, _ = self._engine.resolve_or_create_session(
+                    session=session_name or endpoint, auto_create=False, account=account_id
+                )
+                code = build_keep_plan_sync_code(keep_paths, keep_dest_dir, s.name)
+                outs = self._engine._execute_on_session(
+                    s, code, label="keep-plan-sync", timeout=90.0, account=account_id
+                )
+                text = "".join(
+                    str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+                )
+                m = re.search(r"__COLABHUB_SYNC__=(\{.*\})", text)
+                if m:
+                    data = json.loads(m.group(1))
+                    synced.extend(list(data.get("synced") or []))
+            except Exception as exc:
+                logger.warning("Keep Plan Drive sync failed for %s: %s", endpoint, exc)
+
+        # 2. Local Mac pull-back (P1-5: works even when Google Drive is NOT mounted!)
+        clean_local = (keep_local_dir or "").strip()
+        if clean_local and hasattr(self._engine, "download_file"):
+            from pathlib import Path
+
+            stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+            safe_sess = re.sub(r"[^A-Za-z0-9_.-]+", "_", session_name or endpoint)
+            dest_root = Path(clean_local).expanduser().resolve() / f"{safe_sess}_{stamp}"
+            try:
+                dest_root.mkdir(parents=True, exist_ok=True)
+            except OSError as exc:
+                logger.warning("Keep Plan local dir create failed (%s): %s", dest_root, exc)
+                return synced
+            for rp in keep_paths:
+                try:
+                    self._engine.download_file(
+                        remote_path=rp,
+                        local_path=str(dest_root),
+                        session=session_name or endpoint,
+                        account=account_id,
+                    )
+                    synced.append(f"local:{rp}")
+                except Exception as exc:
+                    logger.warning("Keep Plan local pull failed for %s: %s", rp, exc)
+        return synced
 
     def evaluate_cost_breakers(
         self,
@@ -749,6 +835,7 @@ class WatchdogManager:
         default_cap = float(prefs.get("default_spending_cap_cu") or 0.0)
         default_keep_paths = normalize_keep_paths(prefs.get("default_keep_paths") or "")
         default_keep_dest = str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
+        default_keep_local = str(prefs.get("default_keep_local_dir") or "").strip()
 
         balance = usage_data.get("balance") if isinstance(usage_data, dict) else None
         has_balance = isinstance(balance, (int, float))
@@ -805,6 +892,7 @@ class WatchdogManager:
             eff_cap = float((pol or {}).get("spending_cap_cu") or 0.0) or default_cap
             keep_paths = list((pol or {}).get("keep_paths") or default_keep_paths)
             keep_dest = str((pol or {}).get("keep_dest_dir") or default_keep_dest)
+            keep_local = str((pol or {}).get("keep_local_dir") or default_keep_local)
 
             wd_view = self._format_policy_view(pol, now=now) if pol else None
             if wd_view is None and (eff_cap > 0 or balance_floor > 0):
@@ -846,7 +934,9 @@ class WatchdogManager:
             if reason:
                 with self._lock:
                     self._tripped_endpoints.add(ep)
-                synced = self._run_keep_plan_best_effort(ep, sess_name, keep_paths, keep_dest, account_id)
+                synced = self._run_keep_plan_best_effort(
+                    ep, sess_name, keep_paths, keep_dest, account_id, keep_local_dir=keep_local
+                )
                 try:
                     do_stop(ep, account_id)
                     sync_note = f"（已提前同步 {len(synced)} 项产物）" if synced else ""
@@ -886,6 +976,7 @@ class WatchdogManager:
             "spending_cap_cu": float(pol.get("spending_cap_cu") or 0.0),
             "keep_paths": list(pol.get("keep_paths") or []),
             "keep_dest_dir": str(pol.get("keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "keep_local_dir": str(pol.get("keep_local_dir") or ""),
             "vm_pid": pol.get("vm_pid"),
         }
 
@@ -905,6 +996,7 @@ class WatchdogManager:
             "default_spending_cap_cu": float(prefs.get("default_spending_cap_cu") or 0.0),
             "default_keep_paths": str(prefs.get("default_keep_paths") or ""),
             "default_keep_dest_dir": str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "default_keep_local_dir": str(prefs.get("default_keep_local_dir") or ""),
             "policies": active_views,
             "recent_events": events,
         }

@@ -99,6 +99,7 @@ class DriveMountJob:
     account_id: str
     account_email: str
     mount_path: str = DEFAULT_MOUNT_PATH
+    force_remount: bool = False
     status: str = "starting"  # starting | awaiting_auth | mounting | mounted | error | cancelled
     auth_url: Optional[str] = None
     message: str = "正在准备挂载 Google Drive…"
@@ -213,6 +214,7 @@ class DriveMountManager:
         session: str = "",
         mount_path: str = DEFAULT_MOUNT_PATH,
         account: str = "",
+        force_remount: bool = False,
     ) -> dict[str, Any]:
         clean_path = normalize_mount_path(mount_path)
         s, _ = self._engine.resolve_or_create_session(
@@ -239,8 +241,9 @@ class DriveMountManager:
                 account_id=aid,
                 account_email=email,
                 mount_path=clean_path,
+                force_remount=bool(force_remount),
                 status="starting",
-                message=f"正在向云端实例 {s.name} 请求挂载 {clean_path}…",
+                message=f"正在向云端实例 {s.name} 请求{'原地重挂' if force_remount else '挂载'} {clean_path}…",
             )
             self._jobs_by_id[job.job_id] = job
             self._active_by_endpoint[s.endpoint] = job
@@ -255,6 +258,79 @@ class DriveMountManager:
         job.ready_event.wait(timeout=self._start_wait_timeout)
         with self._lock:
             return job.to_dict()
+
+    def heal_mount(
+        self,
+        session: str = "",
+        mount_path: str = DEFAULT_MOUNT_PATH,
+        account: str = "",
+    ) -> dict[str, Any]:
+        """Probe Drive FUSE health and perform in-place remount if hung/stale (no GPU/kernel restart)."""
+        clean_path = normalize_mount_path(mount_path)
+        s, _ = self._engine.resolve_or_create_session(
+            session=session,
+            auto_create=False,
+            account=account,
+        )
+        probe_code = (
+            "import json, os, subprocess, sys\n"
+            f"_mp = {clean_path!r}\n"
+            "_mydrive = os.path.join(_mp, 'MyDrive')\n"
+            "_status = 'stale'\n"
+            "_detail = ''\n"
+            "try:\n"
+            "    _p = subprocess.run([sys.executable, '-c', f'import os; print(len(os.listdir({_mydrive!r})))'], capture_output=True, text=True, timeout=8)\n"
+            "    if _p.returncode == 0:\n"
+            "        _status = 'healthy'\n"
+            "        _detail = f'entries={_p.stdout.strip()}'\n"
+            "    else:\n"
+            "        _detail = (_p.stderr or _p.stdout or '').strip()[:160]\n"
+            "except subprocess.TimeoutExpired:\n"
+            "    _status = 'hung'\n"
+            "    _detail = 'FUSE stat/listdir timed out (>8s)'\n"
+            "except Exception as _e:\n"
+            "    _detail = str(_e)[:160]\n"
+            "if _status != 'healthy':\n"
+            "    subprocess.run(['fusermount', '-uz', _mp], capture_output=True, timeout=8, check=False)\n"
+            "    subprocess.run(['pkill', '-f', '/opt/google/drive/drive'], capture_output=True, timeout=5, check=False)\n"
+            "print('__CM_DRIVE_HEAL__=' + json.dumps({'status': _status, 'detail': _detail}))\n"
+        )
+        outs = self._engine._execute_on_session(
+            s, probe_code, label="drive-fuse-heal", timeout=25.0, account=account
+        )
+        text = "".join(
+            str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+        )
+        m = re.search(r"__CM_DRIVE_HEAL__=(\{.*\})", text)
+        probe = json.loads(m.group(1)) if m else {"status": "stale", "detail": "probe_inconclusive"}
+        if probe.get("status") == "healthy":
+            with self._lock:
+                self._mounted_by_endpoint[s.endpoint] = clean_path
+            return {
+                "ok": True,
+                "healthy": True,
+                "healed": False,
+                "status": "mounted",
+                "endpoint": s.endpoint,
+                "session": s.name,
+                "mount_path": clean_path,
+                "message": f"Google Drive FUSE 健康正常（{clean_path}/MyDrive，{probe.get('detail', '')}），无需修复",
+            }
+
+        remount = self.start_mount(
+            session=s.name or s.endpoint,
+            mount_path=clean_path,
+            account=account,
+            force_remount=True,
+        )
+        return {
+            "ok": remount.get("status") in ("mounted", "awaiting_auth", "mounting"),
+            "healthy": False,
+            "healed": remount.get("status") == "mounted",
+            "previous_state": probe.get("status"),
+            "previous_detail": probe.get("detail"),
+            **remount,
+        }
 
     def confirm_auth(self, job_id: str) -> dict[str, Any]:
         with self._lock:
@@ -431,14 +507,16 @@ class DriveMountManager:
             store.add(s)
 
             try:
+                force_flag = "True" if job.force_remount else "False"
                 mount_code = (
                     "import os\n"
                     f"_cm_mp = {job.mount_path!r}\n"
-                    "if os.path.isdir(os.path.join(_cm_mp, 'MyDrive')):\n"
+                    f"_cm_force = {force_flag}\n"
+                    "if (not _cm_force) and os.path.isdir(os.path.join(_cm_mp, 'MyDrive')):\n"
                     "    print('__CM_DRIVE_OK__=already_mounted')\n"
                     "else:\n"
                     "    from google.colab import drive\n"
-                    "    drive.mount(_cm_mp)\n"
+                    "    drive.mount(_cm_mp, force_remount=_cm_force)\n"
                     "    if os.path.isdir(os.path.join(_cm_mp, 'MyDrive')):\n"
                     "        print('__CM_DRIVE_OK__=mounted')\n"
                     "    else:\n"
