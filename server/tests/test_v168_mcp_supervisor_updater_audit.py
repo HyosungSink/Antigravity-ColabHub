@@ -568,6 +568,11 @@ def test_package_release_checks_ext_version_and_uv_lock(
     # Current repository passes --check-only cleanly
     assert pkg.main(["--check-only"]) == 0
 
+    # Isolate synthetic fake-repo checks from GitHub Actions tag-push env vars
+    monkeypatch.delenv("GITHUB_REF", raising=False)
+    monkeypatch.delenv("GITHUB_REF_TYPE", raising=False)
+    monkeypatch.delenv("GITHUB_REF_NAME", raising=False)
+
     # Create a minimal fake repo root to test EXT_VERSION & uv.lock mismatch detection
     def _build_fake_repo(root: Path, *, ext_ver: str = "1.6.7", uv_ver: str = "1.6.7") -> None:
         (root / "extension").mkdir(parents=True, exist_ok=True)
