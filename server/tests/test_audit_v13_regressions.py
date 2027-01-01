@@ -17,6 +17,7 @@ from types import SimpleNamespace
 from typing import Any
 
 import pytest
+import requests
 
 import auth_adapter
 import detached_jobs
@@ -660,3 +661,143 @@ def test_c7_h9_h17_m16_m17_l3_additional_regressions(tmp_path: Path) -> None:
         cached_flag=False,
     )
     assert dec["can_install"] is False
+
+
+def test_public_api_runtimespecs_key_schema_and_sniper_single_shot(tmp_path: Path) -> None:
+    """Verify live Google /v1beta/runtimespecs `key` wire schema, single-shot sniper assign, and live sniper logs."""
+    settings.set_data_dir(tmp_path)
+    settings.save_settings(
+        {
+            "active_account": "u@example.com",
+            "api_backend": "auto",
+            "accounts": {
+                "u@example.com": {
+                    "id": "u@example.com",
+                    "email": "u@example.com",
+                    "label": "User",
+                    "quota_project_id": "gen-lang-client-123",
+                    "colab_api_enabled": True,
+                }
+            },
+        }
+    )
+
+    # 1. Google's live /v1beta/runtimespecs returns `{"eligible": true, "key": {...}}`
+    live_payload = {
+        "runtimeSpecs": [
+            {"eligible": True, "key": {"variant": "VARIANT_CPU", "shape": "SHAPE_STANDARD"}},
+            {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "H100", "shape": "SHAPE_STANDARD"}},
+            {"eligible": True, "key": {"variant": "VARIANT_GPU", "accelerator": "G4", "shape": "SHAPE_STANDARD"}},
+            {"eligible": False, "key": {"variant": "VARIANT_TPU", "accelerator": "V6E1", "shape": "SHAPE_STANDARD"}},
+        ]
+    }
+    parsed = public_api._parse_runtimespecs_payload(live_payload)
+    by_hw = {(p["accelerator"], p["shape"]): p for p in parsed}
+    assert by_hw[("CPU", "SHAPE_STANDARD")]["eligible"] is True
+    assert by_hw[("H100", "SHAPE_STANDARD")]["eligible"] is True
+    assert by_hw[("G4", "SHAPE_STANDARD")]["eligible"] is True
+    assert by_hw[("V6E1", "SHAPE_STANDARD")]["eligible"] is False
+
+    # 2. Single-shot tunnel assign makes exactly 1 GET + 1 POST (no 3x internal retry / 70s sleep)
+    class _TunnelOnlyStub(public_api.DualEngineClient):
+        def __init__(self) -> None:
+            self.get_calls = 0
+            self.post_calls = 0
+            super().__init__(
+                public_api.Prod,
+                session=SimpleNamespace(),
+                account_id="u@example.com",
+                api_backend="tunnel",
+            )
+
+        def _get_assignment(self, *_args, **_kwargs):
+            self.get_calls += 1
+            return SimpleNamespace(token="xsrf-tok")
+
+        def _post_assignment(self, *_args, **_kwargs):
+            self.post_calls += 1
+            fake = requests.Response()
+            fake.status_code = 503
+            fake.reason = "Service Unavailable"
+            raise public_api.ColabRequestError(
+                "503 Service Unavailable for /tun/m/assign",
+                request=None,
+                response=fake,
+                response_body="",
+            )
+
+    tclient = _TunnelOnlyStub()
+    with pytest.raises(public_api.ColabRequestError):
+        tclient.assign(uuid.uuid4(), public_api.Variant.GPU, public_api.Accelerator.H100, single_attempt=True)
+    assert tclient.get_calls == 1
+    assert tclient.post_calls == 1
+
+    # 3. Auto mode with Public API ready does NOT fall back to legacy tunnel on gRPC code 8 (RESOURCE_EXHAUSTED)
+    class _PubStockoutStub(public_api.DualEngineClient):
+        def __init__(self) -> None:
+            self.tunnel_called = False
+            super().__init__(
+                public_api.Prod,
+                session=SimpleNamespace(),
+                account_id="u@example.com",
+                api_backend="auto",
+            )
+
+        def _issue_public_request(self, path, *, method="GET", **_kwargs):
+            assert path == "/v1beta/runtimes" and method == "POST"
+            return {
+                "name": "operations/op-1",
+                "done": True,
+                "error": {"code": 8, "message": "No H100 backends available (RESOURCE_EXHAUSTED)"},
+            }
+
+        def _assign_tunnel_single_shot(self, *_args, **_kwargs):
+            self.tunnel_called = True
+            raise AssertionError("Should not fall back to tunnel on Public API stockout")
+
+    pclient = _PubStockoutStub()
+    with pytest.raises(public_api.ColabRequestError) as exc_info:
+        pclient.assign(uuid.uuid4(), public_api.Variant.GPU, public_api.Accelerator.H100, single_attempt=True)
+    assert getattr(exc_info.value, "grpc_code", None) == 8
+    assert pclient.tunnel_called is False
+
+    # 4. SniperQueueManager formats errors cleanly, passes single_attempt=True, and logs attempt start + elapsed time
+    assert "RESOURCE_EXHAUSTED" in sniper._format_sniper_attempt_error(exc_info.value, "H100")
+    assert "/tun/m/assign" in sniper._format_sniper_attempt_error(
+        RuntimeError("503 Server Error: Service Unavailable for url: https://colab.research.google.com/tun/m/assign"),
+        "H100",
+    )
+
+    seen_kwargs: list[dict[str, Any]] = []
+    done_ev = threading.Event()
+
+    class _FakeEngine:
+        def create_runtime(self, *, accelerator="CPU", name="", high_mem=False, init_kernel=True, probe_specs=True, account="", single_attempt=False):
+            seen_kwargs.append({"accelerator": accelerator, "single_attempt": single_attempt})
+            done_ev.set()
+            raise exc_info.value
+
+    mgr = sniper.SniperQueueManager(
+        _FakeEngine(),
+        notify_fn=lambda _t, _b: None,
+        list_endpoints_fn=lambda _a: set(),
+    )
+    mgr.start(accelerator="H100", interval=30, account="u@example.com")
+    assert done_ev.wait(timeout=3.0)
+    # Wait briefly for worker to record round error log
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        st = mgr.get_status()
+        if any("第 1 轮未获分配" in row["message"] for row in st["logs"]):
+            break
+        time.sleep(0.05)
+    st = mgr.get_status()
+    mgr.stop()
+    assert seen_kwargs and seen_kwargs[0]["single_attempt"] is True
+    assert any("第 1 轮开始" in row["message"] for row in st["logs"])
+    assert any("RESOURCE_EXHAUSTED" in row["message"] for row in st["logs"])
+    assert st["active_engine"] != ""
+    stopped_st = mgr.get_status()
+    assert stopped_st["attempt_started_at"] == ""
+    assert stopped_st["attempt_elapsed_sec"] is None
+

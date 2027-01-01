@@ -208,7 +208,7 @@ def _parse_runtimespecs_payload(data: dict[str, Any]) -> list[dict[str, Any]]:
     for entry in raw_list:
         if not isinstance(entry, dict):
             continue
-        src = entry.get("runtimeSpec") or entry.get("runtime_spec") or entry
+        src = entry.get("key") or entry.get("runtimeSpec") or entry.get("runtime_spec") or entry
         if not isinstance(src, dict):
             continue
         variant = str(src.get("variant") or "").strip().upper()
@@ -524,12 +524,34 @@ class DualEngineClient(Client):
                 return self._list_assignments_tunnel()
             raise
 
+    def _assign_tunnel_single_shot(
+        self,
+        notebook_hash: uuid.UUID,
+        variant: Optional[Variant] = None,
+        accelerator: Optional[Accelerator] = None,
+        shape: Optional[Shape] = None,
+    ) -> Union[PostAssignmentResponse, Assignment]:
+        """Single-attempt Tunnel assign (no 3x internal retry + 70s silent sleep; sniper handles retries)."""
+        assignment = self._get_assignment(notebook_hash, variant, accelerator, shape)
+        if isinstance(assignment, Assignment):
+            return assignment
+        try:
+            return self._post_assignment(
+                notebook_hash, assignment.token, variant, accelerator, shape
+            )
+        except ColabRequestError as exc:
+            if get_status_code(exc) == 412:
+                raise TooManyAssignmentsError(str(exc)) from exc
+            raise
+
     def _assign_public_v1beta(
         self,
         notebook_hash: uuid.UUID,
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
         shape: Optional[Shape] = None,
+        *,
+        single_attempt: bool = False,
     ) -> Union[PostAssignmentResponse, Assignment]:
         runtime_id = f"r-{notebook_hash}"
         request_id = str(uuid.uuid4())
@@ -560,7 +582,8 @@ class DualEngineClient(Client):
                         }
                     },
                     timeout=45.0,
-                )
+                ),
+                max_retries=0 if single_attempt else 3,
             )
         except ColabRequestError as exc:
             if get_status_code(exc) == 409:
@@ -576,7 +599,8 @@ class DualEngineClient(Client):
             raise
         op = Operation.model_validate(op_dict)
 
-        max_polls = max(1, int(os.getenv("COLAB_CLI_PUBLIC_WAIT_POLLS", "10")))
+        default_polls = "3" if single_attempt else "10"
+        max_polls = max(1, int(os.getenv("COLAB_CLI_PUBLIC_WAIT_POLLS", default_polls)))
         polls = 0
         while not op.done:
             op_name = (op.name or "").strip().lstrip("/")
@@ -594,7 +618,8 @@ class DualEngineClient(Client):
             op_dict = self._call_with_public_retries(
                 lambda wp=wait_path: self._issue_public_request(
                     wp, method="GET", params={"timeout": "30s"}, timeout=45.0
-                )
+                ),
+                max_retries=1 if single_attempt else 3,
             )
             op = Operation.model_validate(op_dict)
 
@@ -654,18 +679,42 @@ class DualEngineClient(Client):
         variant: Optional[Variant] = None,
         accelerator: Optional[Accelerator] = None,
         shape: Optional[Shape] = None,
+        *,
+        single_attempt: bool = False,
     ) -> Union[PostAssignmentResponse, Assignment]:
         if not self.should_use_public_api():
+            if single_attempt:
+                return self._assign_tunnel_single_shot(
+                    notebook_hash, variant=variant, accelerator=accelerator, shape=shape
+                )
             return super().assign(
                 notebook_hash, variant=variant, accelerator=accelerator, shape=shape
             )
         try:
             return self._assign_public_v1beta(
-                notebook_hash, variant=variant, accelerator=accelerator, shape=shape
+                notebook_hash,
+                variant=variant,
+                accelerator=accelerator,
+                shape=shape,
+                single_attempt=single_attempt,
             )
         except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
-            if self.api_backend_mode == "auto":
+            # Never fall back to legacy /tun/m/assign on genuine capacity/quota/rate-limit answers from Public API
+            grpc_code = getattr(exc, "grpc_code", None)
+            st_code = get_status_code(exc) if isinstance(exc, ColabRequestError) else None
+            body_up = str(getattr(exc, "response_body", "") or "").upper()
+            is_capacity_or_limit = (
+                grpc_code in (8, 9)
+                or st_code == 429
+                or "RESOURCE_EXHAUSTED" in body_up
+                or (isinstance(exc, ColabRequestError) and st_code == 503 and grpc_code == 8)
+            )
+            if self.api_backend_mode == "auto" and not is_capacity_or_limit:
                 logger.warning("Public API assign failed in auto mode, falling back to tunnel: %s", exc)
+                if single_attempt:
+                    return self._assign_tunnel_single_shot(
+                        notebook_hash, variant=variant, accelerator=accelerator, shape=shape
+                    )
                 return super().assign(
                     notebook_hash, variant=variant, accelerator=accelerator, shape=shape
                 )

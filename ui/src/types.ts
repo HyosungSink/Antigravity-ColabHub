@@ -503,6 +503,9 @@ export interface SniperInfo {
   consecutive_429: number;
   backoff_seconds: number;
   next_attempt_at: string;
+  active_engine?: string;
+  attempt_started_at?: string;
+  attempt_elapsed_sec?: number | null;
   status_text: string;
   last_error: string;
   acquired_runtime: SniperAcquiredRuntime | null;

@@ -499,16 +499,71 @@ function renderCliSniper(snap: Snapshot): string {
           .join("")
       : `<div class="tiny-label">${escapeHtml(t("暂无排队日志。后台无浏览器纯 API 模式，支持多账号轮询、显存验收与预约定时。", "No queue logs yet. Headless API mode supports multi-account rotation, Min-VRAM checks, and scheduled starts."))}</div>`;
 
+  const pubReady = Boolean(snap.public_api?.ready);
+  const forcedTunnel = snap.public_api?.api_backend === "tunnel";
+  const pubActive = pubReady && !forcedTunnel;
+  const pubBannerHtml =
+    !pubReady && !forcedTunnel
+      ? `<div class="alert-banner alert-warn">
+        <div class="alert-banner-text">
+          ${ICONS.alert}
+          <span>${escapeHtml(
+            t(
+              "当前账号尚未初始化免费 GCP 配额项目，后台抢卡会回退到旧接口 (/tun/m/assign，稀缺卡易遇 30s 503 超时)。建议一键初始化以启用官方 Public API (v1beta) 异步长轮询。",
+              "Free GCP Quota Project is not initialized yet; headless sniping falls back to legacy /tun/m/assign (prone to 30s 503 timeouts). Click to enable official Public API (v1beta) async long-polling."
+            )
+          )}</span>
+        </div>
+        <div class="controls">
+          <button type="button" id="btn-sniper-init-public-api" class="btn btn-primary btn-sm" ${state.publicApiBusy ? "disabled" : ""}>
+            ${escapeHtml(state.publicApiBusy ? t("初始化中...", "Initializing...") : t("一键初始化 Public API", "Init Public API"))}
+          </button>
+          ${
+            state.publicApiTosUrl
+              ? `<button type="button" id="btn-sniper-open-tos" class="btn btn-secondary btn-sm">${escapeHtml(t("同意免费 GCP 条款", "Accept Free GCP ToS"))}</button>`
+              : ""
+          }
+        </div>
+      </div>`
+    : "";
+
+  const liveClockText = (() => {
+    if (!isRunning || !sniper) return "";
+    if (sniper.attempt_started_at) {
+      const startedMs = Date.parse(sniper.attempt_started_at);
+      const sec = Number.isFinite(startedMs)
+        ? Math.max(0, Math.floor((Date.now() - startedMs) / 1000))
+        : Math.max(0, Math.floor(Number(sniper.attempt_elapsed_sec || 0)));
+      return t(`本轮已等待 ${sec}s`, `Elapsed ${sec}s`);
+    }
+    if (sniper.next_attempt_at) {
+      const nextMs = Date.parse(sniper.next_attempt_at);
+      if (Number.isFinite(nextMs)) {
+        const rem = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
+        return sniper.scheduled_start_at
+          ? t(`预约倒计时 ${rem}s`, `Starts in ${rem}s`)
+          : t(`距离下轮还有 ${rem}s`, `Next attempt in ${rem}s`);
+      }
+    }
+    return "";
+  })();
+
   return `
     <section class="card">
       <div class="card-head">
         <div class="item-top">
           ${ICONS.chip}
           <span class="card-title">${escapeHtml(t("后台 API 抢算力（无浏览器模式）", "Headless API Sniper (No Browser)"))}</span>
+          <span class="tag ${pubActive ? "tag-ok" : ""}">${escapeHtml(
+            pubActive
+              ? t("Public API v1beta 就绪", "Public API v1beta Ready")
+              : t("旧通道 /tun/m/assign", "Legacy /tun/m/assign")
+          )}</span>
         </div>
         ${statusPill}
       </div>
 
+      ${pubBannerHtml}
       ${backoffHtml}
       ${acquiredHtml}
 
@@ -516,8 +571,10 @@ function renderCliSniper(snap: Snapshot): string {
         <div class="sniper-status-main">
           <strong>${escapeHtml(sniper?.status_text || t("空闲", "Idle"))}</strong>
           ${
-            isRunning && sniper?.next_attempt_at
-              ? `<span class="tiny-label">${escapeHtml(
+            liveClockText
+              ? `<span id="sniper-live-timer" class="tag">${escapeHtml(liveClockText)}</span>`
+              : isRunning && sniper?.next_attempt_at
+              ? `<span id="sniper-live-timer" class="tiny-label">${escapeHtml(
                   sniper.scheduled_start_at ? t("预约开抢：", "Starts at: ") : t("下次轮询：", "Next poll: ")
                 )}${escapeHtml(formatLocalTime(sniper.next_attempt_at))}</span>`
               : ""

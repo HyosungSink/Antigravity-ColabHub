@@ -136,6 +136,26 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return False
 
 
+def _format_sniper_attempt_error(exc: Exception, hw_name: str) -> str:
+    """Turn raw HTTP/gRPC exceptions into concise, readable Chinese sniper logs."""
+    msg = str(exc or "").strip()
+    low = msg.lower()
+    if _is_public_api_stockout(exc) or any(
+        k in low for k in ("resource_exhausted", "no backend", "currently unavailable", "capacity")
+    ):
+        return f"当前暂无 {hw_name} 库存（RESOURCE_EXHAUSTED）"
+    if _is_rate_limit_error(exc):
+        ra = _extract_retry_after_seconds(exc)
+        return f"触发 Google 速率限制 HTTP 429{f'（建议冷却 {ra}s）' if ra else ''}"
+    if "412" in low or "too many" in low or "上限" in msg or getattr(exc, "grpc_code", None) == 9:
+        return "账号已达同时运行实例数量上限"
+    if "/tun/m/assign" in low and any(k in low for k in ("503", "502", "504", "timed out", "timeout")):
+        return "旧通道 /tun/m/assign 超时 503（建议初始化 Public API v1beta 或切「网页抢卡」）"
+    if "timed out" in low or "timeout" in low:
+        return "请求超时（已自动检查防重复开卡）"
+    return msg[:140] or "未获得分配"
+
+
 def _is_uncertain_network_error(exc: Exception) -> bool:
     """Return True if the error might have occurred AFTER Google created the runtime."""
     if _is_rate_limit_error(exc) or _is_public_api_stockout(exc):
@@ -355,6 +375,9 @@ class SniperQueueManager:
         self._consecutive_429 = 0
         self._backoff_seconds = 0
         self._next_attempt_at = ""
+        self._active_engine = ""
+        self._attempt_started_at = ""
+        self._attempt_started_mono = 0.0
         self._status_text = "空闲"
         self._last_error = ""
         self._acquired_runtime: Optional[dict[str, Any]] = None
@@ -486,6 +509,9 @@ class SniperQueueManager:
             self._consecutive_429 = 0
             self._backoff_seconds = 0
             self._next_attempt_at = sched_dt.isoformat() if sched_dt else ""
+            self._active_engine = ""
+            self._attempt_started_at = ""
+            self._attempt_started_mono = 0.0
             self._status_text = (
                 f"已预约开抢（{sched_dt.astimezone().strftime('%H:%M:%S')}）：{chain_label}"
                 if sched_dt
@@ -534,6 +560,8 @@ class SniperQueueManager:
             self._next_attempt_at = ""
             self._scheduled_start_at = ""
             self._backoff_seconds = 0
+            self._attempt_started_at = ""
+            self._attempt_started_mono = 0.0
             if was_running:
                 self._status_text = "已手动停止"
         if was_running:
@@ -614,15 +642,24 @@ class SniperQueueManager:
         before_eps = self._list_endpoints_fn(aid)
 
         sess = None
+        create_kw: dict[str, Any] = {
+            "accelerator": hw_name,
+            "name": session_name,
+            "high_mem": high_mem,
+            "init_kernel": True,
+            "probe_specs": True,
+            "account": aid,
+        }
         try:
-            sess = self._engine.create_runtime(
-                accelerator=hw_name,
-                name=session_name,
-                high_mem=high_mem,
-                init_kernel=True,
-                probe_specs=True,
-                account=aid,
-            )
+            import inspect as _inspect
+
+            sig = _inspect.signature(self._engine.create_runtime)
+            if "single_attempt" in sig.parameters:
+                create_kw["single_attempt"] = True
+        except Exception:
+            pass
+        try:
+            sess = self._engine.create_runtime(**create_kw)
         except Exception as exc:
             # Anti-Duplicate Allocation Guard: reconcile before retrying on uncertain timeouts
             if before_eps is not None and _is_uncertain_network_error(exc):
@@ -750,11 +787,14 @@ class SniperQueueManager:
                     if acct["id"] in rate_limited_accounts:
                         continue
 
-                    # Optional Public API /v1beta/runtimespecs eligibility pre-check
+                    # Optional Public API /v1beta/runtimespecs eligibility pre-check + active engine detection
+                    engine_label = "旧通道 /tun/m/assign"
                     try:
                         creds, _cerr, _aid = load_credentials_for_account(acct["id"])
                         if creds is not None:
                             _, pub_client = create_colab_client(creds, account_id=acct["id"])
+                            if hasattr(pub_client, "should_use_public_api") and pub_client.should_use_public_api():
+                                engine_label = "Public API v1beta"
                             elig = pub_client.is_spec_eligible(hw_name, high_mem=bool(target["high_mem"]))
                             if elig is False:
                                 round_ineligible.append(f"{hw_name}/{acct['label']}")
@@ -764,12 +804,21 @@ class SniperQueueManager:
 
                     target_attempted = True
                     attempted_this_round += 1
+                    attempt_t0 = time.monotonic()
+                    attempt_iso = datetime.now(timezone.utc).isoformat()
                     with self._lock:
                         if run_id != self._run_id:
                             return
+                        self._active_engine = engine_label
+                        self._attempt_started_mono = attempt_t0
+                        self._attempt_started_at = attempt_iso
                         self._status_text = (
-                            f"第 {attempt_no} 轮尝试 {hw_name}（{acct['label']}）…"
+                            f"第 {attempt_no} 轮：正在经 {engine_label} 申请 {hw_name}（{acct['label']}）…"
                         )
+                    self._push_log(
+                        f"第 {attempt_no} 轮开始：经 {engine_label} 申请 {hw_name}（{acct['label']}）…",
+                        "info",
+                    )
 
                     sess, vram_gb, exc, rejected_vram = self._try_acquire_once(
                         acct=acct,
@@ -777,6 +826,10 @@ class SniperQueueManager:
                         session_name=session_name,
                         min_vram_gb=min_vram_gb,
                     )
+                    attempt_elapsed = round(max(0.0, time.monotonic() - attempt_t0), 1)
+                    with self._lock:
+                        self._attempt_started_mono = 0.0
+                        self._attempt_started_at = ""
                     record_sniper_outcome(hw_name, hit=(sess is not None), source="api")
                     if sess is not None:
                         with self._lock:
@@ -828,7 +881,8 @@ class SniperQueueManager:
                             if ra is not None:
                                 max_retry_after = max(max_retry_after or 0, ra)
                         tag = f"{hw_name}/{acct['label']}"
-                        round_errors.append(f"[{tag}] {str(exc)[:140]}")
+                        clean_err = _format_sniper_attempt_error(exc, hw_name)
+                        round_errors.append(f"[{tag} · {attempt_elapsed:.1f}s] {clean_err}")
                         # If VRAM was rejected for a high-tier card (e.g. A100 40G < 80G), end this round
                         # instead of immediately downgrading to lower-VRAM fallback GPUs on the same tick.
                         if rejected_vram:
@@ -890,6 +944,11 @@ class SniperQueueManager:
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
+            elapsed_sec = (
+                round(max(0.0, time.monotonic() - self._attempt_started_mono), 1)
+                if (self._running and self._attempt_started_mono > 0)
+                else None
+            )
             return {
                 "running": self._running,
                 "account_id": self._account_id,
@@ -907,6 +966,9 @@ class SniperQueueManager:
                 "consecutive_429": self._consecutive_429,
                 "backoff_seconds": self._backoff_seconds,
                 "next_attempt_at": self._next_attempt_at,
+                "active_engine": self._active_engine,
+                "attempt_started_at": self._attempt_started_at,
+                "attempt_elapsed_sec": elapsed_sec,
                 "status_text": self._status_text,
                 "last_error": self._last_error,
                 "acquired_runtime": dict(self._acquired_runtime) if self._acquired_runtime else None,

@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.3.3
+
+### 修复与优化
+- **后台 API 抢卡防 3 分钟卡死与实时反馈**：
+  - 修复 `server/public_api.py` 中 `/v1beta/runtimespecs` 解析未兼容 Google 线上 `entry["key"]` 结构的问题，完整识别账号可用的全部规格（含 `H100`、`G4`、`A100`、`L4`、`T4`、`V6E1`、`V5E1`、`CPU`）。
+  - 为后台抢卡链路新增 `single_attempt=True` 单次请求模式，绕过底层 `google-colab-cli` 默认 3 次静默重试加 70 秒退避导致的单轮盲等 3 分钟问题，并阻止 `auto` 模式在 Public API 明确返回缺货（gRPC `8` / `RESOURCE_EXHAUSTED`）、上限（`9`）或限流（`429`）时回退慢速旧接口 `/tun/m/assign`。
+  - 后台抢卡新增每轮开始通道日志、单轮实测耗时、精简中文报错翻译、前端 1 秒级实时读秒（已等待 / 下轮倒计时）、`Public API v1beta 就绪` 徽章以及未初始化免费 GCP 配额项目时的一键初始化引导横幅。
+
 ## v1.3.2
 
 ### 修复

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.3.3 (2027-01-01)
+- **Headless API Sniper Anti-Stall, Public API Live Spec Parsing & Real-Time UI Feedback**:
+  - Fixed `_parse_runtimespecs_payload()` in `server/public_api.py` to parse Google's live `GET /v1beta/runtimespecs` wire format (`{"eligible": true, "key": {...}}`) alongside `runtimeSpec`, restoring full spec eligibility discovery (including `H100`, `G4`, `A100`, `L4`, `T4`, `V6E1`, `V5E1`, `CPU`).
+  - Added `single_attempt=True` single-shot mode to `DualEngineClient.assign()` and `RuntimeManager.create_runtime()` for background sniper rounds, eliminating the 3-minute blind stall caused by `google-colab-cli`'s internal 3-retry + 70s sleep backoff on legacy `/tun/m/assign` 503 timeouts.
+  - Prevented `auto`-mode `DualEngineClient.assign()` from falling back to slow legacy `/tun/m/assign` when Public API `v1beta` returns genuine capacity, limit, or rate-limit responses (gRPC code `8`/`9`, HTTP `429`, or `RESOURCE_EXHAUSTED`).
+  - Added per-round start logging (with active engine name), elapsed duration, concise localized failure translation (`_format_sniper_attempt_error`), 1-second live elapsed/countdown timer (`#sniper-live-timer`), `Public API v1beta Ready` engine badge, and an uninitialized Public API one-click setup banner in the Headless API Sniper view.
+
 ## v1.3.2 (2027-01-01)
 - **Live-Verified Google Colab Web DOM Fixes for Companion Extension**:
   - Fixed `queryAllDeep(selector, root)` in `extension/content.js` to also traverse `root.shadowRoot` itself (fixing `colab-connect-button` Connect and dropdown button discovery).

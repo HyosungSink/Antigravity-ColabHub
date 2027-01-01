@@ -394,6 +394,7 @@ class RuntimeManagerMixin:
         probe_specs: bool = True,
         client: Optional[Client] = None,
         account: str = "",
+        single_attempt: bool = False,
     ) -> SessionState:
         sync_process_proxy_env()
         aid = self._resolve_account_scope(account)
@@ -475,12 +476,14 @@ class RuntimeManagerMixin:
 
         adopted_from_reconcile: Optional[ListedAssignment] = None
         try:
-            res = client.assign(
-                uuid.uuid4(),
-                variant=variant,
-                accelerator=accel,
-                shape=shape,
-            )
+            assign_kw: dict[str, Any] = {
+                "variant": variant,
+                "accelerator": accel,
+                "shape": shape,
+            }
+            if single_attempt and hasattr(client, "_assign_tunnel_single_shot"):
+                assign_kw["single_attempt"] = True
+            res = client.assign(uuid.uuid4(), **assign_kw)
         except Exception as exc:
             msg_l = str(exc or "").lower()
             is_uncertain = (

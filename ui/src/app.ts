@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.3.2" }, {});
+const app = new App({ name: "ColabHub", version: "1.3.3" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -764,17 +764,48 @@ function syncPolling() {
   }
 }
 
+let sniperLiveClockTimer: number | null = null;
+
+function updateSniperLiveClockDom() {
+  const el = document.getElementById("sniper-live-timer");
+  const sniper = state.currentSnapshot?.sniper;
+  if (!el || !sniper || !sniper.running) return;
+  if (sniper.attempt_started_at) {
+    const startedMs = Date.parse(sniper.attempt_started_at);
+    if (Number.isFinite(startedMs)) {
+      const sec = Math.max(0, Math.floor((Date.now() - startedMs) / 1000));
+      el.textContent = t(`本轮已等待 ${sec}s`, `Elapsed ${sec}s`);
+      return;
+    }
+  }
+  if (sniper.next_attempt_at) {
+    const nextMs = Date.parse(sniper.next_attempt_at);
+    if (Number.isFinite(nextMs)) {
+      const rem = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
+      el.textContent = sniper.scheduled_start_at
+        ? t(`预约倒计时 ${rem}s`, `Starts in ${rem}s`)
+        : t(`距离下轮还有 ${rem}s`, `Next attempt in ${rem}s`);
+    }
+  }
+}
+
 function syncSniperPolling() {
+  const cliRunning = Boolean(state.currentSnapshot?.sniper?.running);
   const running =
-    Boolean(state.currentSnapshot?.sniper?.running) ||
-    Boolean(state.currentSnapshot?.web_sniper?.watching);
+    cliRunning || Boolean(state.currentSnapshot?.web_sniper?.watching);
   if (running && state.sniperPollTimer === null) {
     state.sniperPollTimer = window.setInterval(() => {
       void pollSniperStatus();
-    }, 3000);
+    }, 2500);
   } else if (!running && state.sniperPollTimer !== null) {
     window.clearInterval(state.sniperPollTimer);
     state.sniperPollTimer = null;
+  }
+  if (cliRunning && sniperLiveClockTimer === null) {
+    sniperLiveClockTimer = window.setInterval(updateSniperLiveClockDom, 1000);
+  } else if (!cliRunning && sniperLiveClockTimer !== null) {
+    window.clearInterval(sniperLiveClockTimer);
+    sniperLiveClockTimer = null;
   }
 }
 
@@ -2019,6 +2050,10 @@ async function handleProxySave() {
 
 function resetAccountTransientState() {
   stopConsolePolling();
+  if (sniperLiveClockTimer !== null) {
+    window.clearInterval(sniperLiveClockTimer);
+    sniperLiveClockTimer = null;
+  }
   // H-19: Close any active backend PTY, bump poll epoch, and reset all terminal/editor/ToS state
   const oldTermId = state.terminalId;
   terminalPollEpoch++;
@@ -3430,6 +3465,14 @@ function bindEvents() {
     state.sniperMode = "cli";
     render();
   });
+  document.getElementById("btn-sniper-init-public-api")?.addEventListener("click", () => {
+    void handlePublicApiAction("init_quota_project");
+  });
+  document.getElementById("btn-sniper-open-tos")?.addEventListener("click", () => {
+    if (state.publicApiTosUrl) {
+      void openExternalLink(state.publicApiTosUrl, "gcp_tos");
+    }
+  });
   document.getElementById("btn-web-pair-chrome")?.addEventListener("click", () => {
     void handleWebSniperAction("pair_extension");
   });
@@ -4380,6 +4423,10 @@ app.onteardown = async () => {
   if (state.sniperPollTimer !== null) {
     window.clearInterval(state.sniperPollTimer);
     state.sniperPollTimer = null;
+  }
+  if (sniperLiveClockTimer !== null) {
+    window.clearInterval(sniperLiveClockTimer);
+    sniperLiveClockTimer = null;
   }
   if (pendingShutdownTimer !== null) {
     window.clearInterval(pendingShutdownTimer);
