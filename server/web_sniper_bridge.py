@@ -37,6 +37,7 @@ import threading
 import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
 
@@ -51,7 +52,9 @@ from engine_utils import build_colab_web_url, hardware_label
 from keepalive import append_hub_log, mark_endpoint_active
 from settings import (
     PLUGIN_ROOT,
+    atomic_write_json,
     get_active_account_id,
+    get_data_dir,
     load_settings,
     resolve_account_id,
     update_settings,
@@ -400,7 +403,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.4.0"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.4.1"},
                     )
                     return
                 if route == "/pair":
@@ -562,6 +565,7 @@ class WebSniperManager:
         self._last_error: str = ""
         self._adopted_runtime: Optional[dict[str, Any]] = None
         self._logs: list[dict[str, Any]] = []
+        self._start_params: dict[str, Any] = {}
 
         # Companion Chrome MV3 extension live telemetry
         self._ext_last_seen_mono: float = 0.0
@@ -587,6 +591,171 @@ class WebSniperManager:
                 self._bridge.start()
             except Exception as exc:
                 logger.warning("Failed starting local Web Sniper bridge: %s", exc)
+
+    def _state_file_path(self) -> Path:
+        return get_data_dir() / "web_sniper_state.json"
+
+    def _save_state(self) -> None:
+        """Atomically persist web sniper watching state, baseline endpoints, and recent logs (no secrets)."""
+        with self._lock:
+            payload: dict[str, Any] = {
+                "version": 1,
+                "watching": bool(self._watching),
+                "updated_at": time.time(),
+                "params": dict(self._start_params),
+                "account_id": self._account_id,
+                "account_label": self._account_label,
+                "targets_queue": list(self._targets_queue),
+                "min_vram_gb": self._min_vram_gb,
+                "auto_reject_low_vram": self._auto_reject_low_vram,
+                "vram_rejections": self._vram_rejections,
+                "poll_interval": self._poll_interval,
+                "extension_interval": self._extension_interval,
+                "session_name": self._session_name,
+                "init_script": self._init_script,
+                "scheduled_start_at": self._scheduled_start_at,
+                "watchdog_preset": dict(self._watchdog_preset),
+                "baseline_endpoints": sorted(self._baseline_endpoints),
+                "rejected_endpoints": sorted(self._rejected_endpoints),
+                "checks": self._checks,
+                "webhook_hits": self._webhook_hits,
+                "paused_human": self._paused_human,
+                "paused_reason": self._paused_reason,
+                "status_text": self._status_text,
+                "last_error": self._last_error,
+                "adopted_runtime": dict(self._adopted_runtime) if self._adopted_runtime else None,
+                "logs": list(self._logs[:MAX_WEB_SNIPER_LOGS]),
+            }
+        try:
+            atomic_write_json(self._state_file_path(), payload, mode=0o600)
+        except Exception as exc:
+            logger.debug("Skipping web_sniper_state.json write: %s", exc)
+
+    def restore_from_disk(self, *, max_age_sec: float = 12 * 3600) -> dict[str, Any]:
+        """Restore web sniper logs/state and silently resume active watch after reload/restart (no browser popup)."""
+        path = self._state_file_path()
+        if not path.is_file():
+            return {"restored": False, "resumed": False}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.debug("Ignoring unreadable web_sniper_state.json: %s", exc)
+            return {"restored": False, "resumed": False}
+        if not isinstance(raw, dict):
+            return {"restored": False, "resumed": False}
+
+        saved_logs = [
+            row
+            for row in (raw.get("logs") or [])
+            if isinstance(row, dict) and isinstance(row.get("message"), str)
+        ][:MAX_WEB_SNIPER_LOGS]
+        was_watching = bool(raw.get("watching"))
+        updated_at = float(raw.get("updated_at") or 0.0)
+        age = max(0.0, time.time() - updated_at) if updated_at > 0 else float("inf")
+
+        with self._lock:
+            if self._watching:
+                return {"restored": False, "resumed": False, "reason": "already_watching"}
+            self._logs = saved_logs
+            self._checks = max(0, int(raw.get("checks") or 0))
+            self._webhook_hits = max(0, int(raw.get("webhook_hits") or 0))
+            self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
+            self._status_text = str(raw.get("status_text") or self._status_text)
+            self._last_error = str(raw.get("last_error") or "")
+            self._adopted_runtime = (
+                dict(raw["adopted_runtime"]) if isinstance(raw.get("adopted_runtime"), dict) else None
+            )
+            self._account_id = str(raw.get("account_id") or "")
+            self._account_label = str(raw.get("account_label") or "")
+            self._targets_queue = (
+                list(raw["targets_queue"]) if isinstance(raw.get("targets_queue"), list) else []
+            )
+            self._start_params = dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}
+
+        if not was_watching:
+            return {"restored": True, "resumed": False, "reason": "idle"}
+
+        if age > float(max_age_sec):
+            with self._lock:
+                self._watching = False
+                self._status_text = "上次网页抢卡监听已超时未自动恢复（超过 12 小时）"
+            self._push_log("检测到上次网页抢卡监听距今已超过 12 小时，已暂停自动恢复；如需继续请重新点击启动", "warn")
+            self._save_state()
+            return {"restored": True, "resumed": False, "reason": "stale"}
+
+        try:
+            aid, alabel = self._resolve_account(str(raw.get("account_id") or ""))
+            targets = list(raw.get("targets_queue") or [])
+            if not targets:
+                p = raw.get("params") or {}
+                targets = parse_target_chain(
+                    str(p.get("accelerator") or "A100"),
+                    high_mem=bool(p.get("high_mem", False)),
+                    fallback_accelerators=p.get("fallback_accelerators", ""),
+                )
+        except Exception as exc:
+            with self._lock:
+                self._watching = False
+            self._push_log(f"重启恢复网页抢卡监听失败：{exc}", "warn")
+            self._save_state()
+            return {"restored": True, "resumed": False, "reason": str(exc)}
+
+        sched_dt: Optional[datetime] = None
+        raw_sched = str(raw.get("scheduled_start_at") or "").strip()
+        if raw_sched:
+            try:
+                cand_dt = datetime.fromisoformat(raw_sched.replace("Z", "+00:00"))
+                if cand_dt > datetime.now(timezone.utc):
+                    sched_dt = cand_dt
+            except ValueError:
+                sched_dt = None
+
+        chain_label = " → ".join(t["accelerator"] for t in targets)
+        with self._lock:
+            self._stop_event.set()
+            self._run_id += 1
+            my_run_id = self._run_id
+            my_stop = threading.Event()
+            my_wake = threading.Event()
+            self._stop_event = my_stop
+            self._wake_event = my_wake
+            self._watching = True
+            self._account_id = aid
+            self._account_label = alabel
+            self._targets_queue = targets
+            self._min_vram_gb = float(raw.get("min_vram_gb") or 0.0)
+            self._auto_reject_low_vram = bool(raw.get("auto_reject_low_vram", False))
+            self._poll_interval = max(
+                MIN_WEB_POLL_SEC, min(MAX_WEB_POLL_SEC, int(raw.get("poll_interval") or 8))
+            )
+            self._extension_interval = max(20, min(300, int(raw.get("extension_interval") or 30)))
+            self._session_name = str(raw.get("session_name") or "")
+            self._init_script = str(raw.get("init_script") or "")
+            self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._watchdog_preset = (
+                dict(raw["watchdog_preset"]) if isinstance(raw.get("watchdog_preset"), dict) else {}
+            )
+            self._baseline_endpoints = {str(x) for x in (raw.get("baseline_endpoints") or []) if x}
+            self._rejected_endpoints = {str(x) for x in (raw.get("rejected_endpoints") or []) if x}
+            self._paused_human = bool(raw.get("paused_human", False))
+            self._paused_reason = str(raw.get("paused_reason") or "")
+            self._acquired_in_watch = False
+            self._status_text = (
+                f"已自动恢复网页抢卡接管监听（目标 {chain_label} · 账号 {alabel}）"
+            )
+
+        self._push_log(
+            f"插件重载/重启后已自动恢复网页抢卡监听：目标 {chain_label} · 账号 {alabel}（已保留 {len(self._baseline_endpoints)} 台基线过滤）",
+            "info",
+        )
+        self._save_state()
+        threading.Thread(
+            target=self._watch_worker,
+            args=(my_run_id, my_stop, my_wake, sched_dt),
+            name=f"colabhub-web-adopt-{my_run_id}",
+            daemon=True,
+        ).start()
+        return {"restored": True, "resumed": True}
 
     def set_dependencies(self, *, watchdog_manager: Any = None, detached_jobs: Any = None) -> None:
         if watchdog_manager is not None:
@@ -815,6 +984,15 @@ class WebSniperManager:
                 if sched_dt
                 else f"网页抢卡接管监听中（目标 {chain_label} · 账号 {alabel} · 已过滤 {len(baseline)} 台存量实例）"
             )
+            self._start_params = {
+                "accelerator": targets[0]["accelerator"],
+                "fallback_accelerators": (
+                    fallback_accelerators
+                    if isinstance(fallback_accelerators, str)
+                    else ",".join(str(x).strip() for x in (fallback_accelerators or []) if str(x).strip())
+                ),
+                "high_mem": bool(high_mem),
+            }
 
         extras: list[str] = [f"Webhook {self._bridge.base_url}/webhook/***"]
         if vram_floor > 0:
@@ -828,6 +1006,7 @@ class WebSniperManager:
         self._push_log(
             f"已启动网页抢卡自动接管：目标 {chain_label} · 账号 {alabel} · {' · '.join(extras)}"
         )
+        self._save_state()
 
         threading.Thread(
             target=self._watch_worker,
@@ -864,6 +1043,7 @@ class WebSniperManager:
                 self._status_text = "已手动停止网页抢卡监听"
         if was:
             self._push_log("已停止网页抢卡自动接管监听")
+        self._save_state()
         return {"ok": True, **self.get_status()}
 
     def resume_after_human(self) -> dict[str, Any]:
@@ -874,6 +1054,7 @@ class WebSniperManager:
                 self._status_text = f"人工验证已确认，继续监听网页抢卡（{self._account_label}）"
             self._wake_event.set()
         self._push_log("用户已确认完成浏览器登录/验证，恢复网页抢卡与自动接管", "info")
+        self._save_state()
         return {"ok": True, **self.get_status()}
 
     def _run_post_adopt_pipeline(
@@ -1094,6 +1275,7 @@ class WebSniperManager:
             self._run_id += 1
             self._stop_event.set()
             self._status_text = f"已立即接管网页实例：{adopted['hardware']} ({adopted['session']})"
+        self._save_state()
         if self._on_acquired is not None:
             try:
                 self._on_acquired(adopted)
@@ -1201,6 +1383,7 @@ class WebSniperManager:
                     self._status_text = (
                         f"已自动接管网页实例 {adopted['hardware']}{vram_note} ({adopted['session']})"
                     )
+                self._save_state()
                 if self._on_acquired is not None:
                     try:
                         self._on_acquired(adopted)

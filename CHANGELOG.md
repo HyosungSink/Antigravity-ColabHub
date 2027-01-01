@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.4.1 (2027-01-01)
+- **Persistent Sniper Queue Recovery Across Hot Reloads, Updates & IDE Restarts**:
+  - Added atomic `0o600` disk persistence (`sniper_state.json` and `web_sniper_state.json` under `PLUGIN_DATA`) for both `SniperQueueManager` and `WebSniperManager`, preserving active targets, attempt counts, baseline endpoint snapshots, acquired runtime records, and the last 60 rolling logs.
+  - Added startup `restore_from_disk()` auto-resume in `server/server.py` (within a 12-hour staleness guard to prevent surprise billing on multi-day old sessions; silently resumes Web Sniper without popping open new browser tabs; never resurrects explicitly stopped or already-acquired queues).
+
 ## v1.4.0 (2027-01-01)
 - **Zero-Browser Google DriveFS Mount, Native Read-Only & Cross-Account Shared Drive**:
   - Added `server/drive_creds.py` storing one-time DriveFS OAuth credentials (including Gaia `user_id`) in a dedicated macOS Keychain service (`colabhub-drive-accounts`) via App-Only `app_auth` actions (`drive_begin`, `drive_complete`, `drive_remove`, `drive_defaults`), so refresh tokens and client secrets NEVER leave the user's Mac or touch LLM context.

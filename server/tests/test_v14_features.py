@@ -383,3 +383,136 @@ def test_compact_summary_and_opt_in_legacy_tools() -> None:
     names = {t.name for t in scratch_mcp._tool_manager.list_tools()}
     assert {"get_colab_status", "mount_colab_drive", "colab_sniper_start", "colab_web_sniper", "colab_daemon"}.issubset(names)
     assert len(registered) == 27
+
+
+def test_sniper_and_web_sniper_disk_persistence_and_auto_resume(tmp_path: Path) -> None:
+    """Active CLI & Web sniper queues persist to disk and auto-resume cleanly across reloads without duplicating stopped/stale queues."""
+    import threading
+    import sniper
+    from web_sniper_bridge import WebSniperManager
+
+    settings.set_data_dir(tmp_path)
+    settings.save_settings(
+        {
+            "active_account": "u@example.com",
+            "accounts": {
+                "u@example.com": {"id": "u@example.com", "email": "u@example.com", "label": "User"}
+            },
+        }
+    )
+
+    # 1. Background API Sniper persists active run + attempts + logs and auto-resumes on fresh instance
+    first_round_done = threading.Event()
+
+    class _AlwaysStockoutEngine:
+        def create_runtime(self, **_kw):
+            first_round_done.set()
+            raise RuntimeError("No H100 backends available (RESOURCE_EXHAUSTED)")
+
+    mgr1 = sniper.SniperQueueManager(
+        _AlwaysStockoutEngine(),
+        notify_fn=lambda _t, _b: None,
+        list_endpoints_fn=lambda _a: set(),
+    )
+    mgr1.start(accelerator="H100", interval=30, account="u@example.com")
+    assert first_round_done.wait(timeout=3.0)
+    # Wait until round 1 failure is persisted
+    deadline = time.monotonic() + 2.0
+    while time.monotonic() < deadline:
+        if any("第 1 轮未获分配" in row["message"] for row in mgr1.get_status()["logs"]):
+            break
+        time.sleep(0.05)
+
+    # Simulate abrupt process exit (do NOT call stop(); just cancel thread event)
+    mgr1._stop_event.set()
+    state_file = tmp_path / "sniper_state.json"
+    assert state_file.is_file()
+    saved = json.loads(state_file.read_text(encoding="utf-8"))
+    assert saved["running"] is True
+    assert saved["attempts"] >= 1
+
+    # Fresh SniperQueueManager after hot reload auto-resumes from attempt #2 and preserves logs!
+    second_round_done = threading.Event()
+
+    class _ResumedEngine:
+        def create_runtime(self, **_kw):
+            second_round_done.set()
+            raise RuntimeError("No H100 backends available (RESOURCE_EXHAUSTED)")
+
+    mgr2 = sniper.SniperQueueManager(
+        _ResumedEngine(),
+        notify_fn=lambda _t, _b: None,
+        list_endpoints_fn=lambda _a: set(),
+    )
+    res_restore = mgr2.restore_from_disk()
+    assert res_restore["resumed"] is True
+    assert second_round_done.wait(timeout=3.0)
+    st2 = mgr2.get_status()
+    assert st2["attempts"] >= 2
+    assert any("已自动恢复排队抢卡" in row["message"] for row in st2["logs"])
+    assert any("第 1 轮未获分配" in row["message"] for row in st2["logs"])
+
+    # Calling stop() persists running=False so a subsequent restart does NOT resurrect it
+    mgr2.stop()
+    mgr3 = sniper.SniperQueueManager(
+        _ResumedEngine(),
+        notify_fn=lambda _t, _b: None,
+        list_endpoints_fn=lambda _a: set(),
+    )
+    res_idle = mgr3.restore_from_disk()
+    assert res_idle["restored"] is True
+    assert res_idle["resumed"] is False
+    assert mgr3.get_status()["running"] is False
+    assert len(mgr3.get_status()["logs"]) >= 2
+
+    # Stale state (>12h old) refuses auto-resume to prevent surprise billing
+    saved["updated_at"] = time.time() - (13 * 3600)
+    saved["running"] = True
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
+    mgr4 = sniper.SniperQueueManager(
+        _ResumedEngine(),
+        notify_fn=lambda _t, _b: None,
+        list_endpoints_fn=lambda _a: set(),
+    )
+    res_stale = mgr4.restore_from_disk()
+    assert res_stale["resumed"] is False
+    assert res_stale["reason"] == "stale"
+    assert mgr4.get_status()["running"] is False
+
+    # 2. Web Sniper persists watching + baseline_endpoints and resumes silently WITHOUT opening Chrome
+    chrome_opens: list[str] = []
+    existing_gpu = SimpleNamespace(endpoint="m-s-existing", accelerator=SimpleNamespace(value="L4"))
+    wm1 = WebSniperManager(
+        engine=SimpleNamespace(),
+        notify_fn=lambda _t, _b: None,
+        list_assignments_fn=lambda _a: [existing_gpu],
+        open_url_fn=lambda url, _bg=False: chrome_opens.append(url) or True,
+        preferred_port=0,
+        auto_start_bridge=False,
+    )
+    wm1.start_watch(accelerator="H100", account="u@example.com", auto_launch_chrome=False)
+    wm1._stop_event.set()  # simulate abrupt process reload without stop_watch()
+
+    wm2 = WebSniperManager(
+        engine=SimpleNamespace(),
+        notify_fn=lambda _t, _b: None,
+        list_assignments_fn=lambda _a: [existing_gpu],
+        open_url_fn=lambda url, _bg=False: chrome_opens.append(url) or True,
+        preferred_port=0,
+        auto_start_bridge=False,
+    )
+    wres = wm2.restore_from_disk()
+    assert wres["resumed"] is True
+    assert wm2.is_watching() is True
+    assert "m-s-existing" in wm2._baseline_endpoints
+    assert chrome_opens == []  # Never pops open Chrome on background reload!
+    wm2.stop_watch()
+    wm3 = WebSniperManager(
+        engine=SimpleNamespace(),
+        notify_fn=lambda _t, _b: None,
+        list_assignments_fn=lambda _a: [existing_gpu],
+        preferred_port=0,
+        auto_start_bridge=False,
+    )
+    assert wm3.restore_from_disk()["resumed"] is False
+

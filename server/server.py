@@ -1847,6 +1847,14 @@ def main() -> None:
         web_sniper_manager.ensure_bridge_running()
     except Exception as exc:
         logger.warning("Local Web Sniper bridge startup warning: %s", exc)
+    try:
+        sniper_manager.restore_from_disk()
+    except Exception as exc:
+        logger.warning("CLI Sniper state restore warning: %s", exc)
+    try:
+        web_sniper_manager.restore_from_disk()
+    except Exception as exc:
+        logger.warning("Web Sniper state restore warning: %s", exc)
     keepalive_manager.start()
     check_and_notify_on_startup()
     mcp.run(transport="stdio")

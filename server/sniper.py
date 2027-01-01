@@ -16,6 +16,7 @@ Upgraded capabilities:
 
 from __future__ import annotations
 
+import json
 import logging
 import re
 import subprocess
@@ -23,6 +24,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from colab_cli.client import shape_display_label
@@ -42,8 +44,10 @@ from keepalive import append_hub_log
 from settings import (
     MAX_SNIPER_INTERVAL_SEC,
     MIN_SNIPER_INTERVAL_SEC,
+    atomic_write_json,
     collect_preferences,
     get_active_account_id,
+    get_data_dir,
     list_registered_accounts,
     load_settings,
     resolve_account_id,
@@ -59,6 +63,11 @@ from sniper_heatmap import (
 logger = logging.getLogger("colabhub.sniper")
 
 MAX_SNIPER_LOGS = 60
+MAX_SNIPER_RESUME_AGE_SEC = 12 * 3600  # Auto-resume active queues across reloads/restarts within 12h
+
+
+def _sniper_state_path() -> Path:
+    return get_data_dir() / "sniper_state.json"
 
 
 def _iter_exception_chain(exc: Optional[BaseException]) -> list[BaseException]:
@@ -382,6 +391,210 @@ class SniperQueueManager:
         self._last_error = ""
         self._acquired_runtime: Optional[dict[str, Any]] = None
         self._logs: list[dict[str, Any]] = []
+        self._start_params: dict[str, Any] = {}
+
+    def _save_state(self) -> None:
+        """Atomically persist sniper queue state & recent logs so reloads/restarts never lose active queues."""
+        with self._lock:
+            payload: dict[str, Any] = {
+                "version": 1,
+                "running": bool(self._running),
+                "updated_at": time.time(),
+                "params": dict(self._start_params),
+                "scheduled_start_at": self._scheduled_start_at,
+                "account_id": self._account_id,
+                "account_label": self._account_label,
+                "accounts_pool": list(self._accounts_pool),
+                "target": dict(self._target) if self._target else None,
+                "targets_queue": list(self._targets_queue),
+                "min_vram_gb": self._min_vram_gb,
+                "vram_rejections": self._vram_rejections,
+                "anti_dup_recoveries": self._anti_dup_recoveries,
+                "interval": self._interval,
+                "attempts": self._attempts,
+                "consecutive_429": self._consecutive_429,
+                "active_engine": self._active_engine,
+                "status_text": self._status_text,
+                "last_error": self._last_error,
+                "acquired_runtime": dict(self._acquired_runtime) if self._acquired_runtime else None,
+                "card_miss_streak": dict(self._card_miss_streak),
+                "logs": list(self._logs[:MAX_SNIPER_LOGS]),
+            }
+        try:
+            atomic_write_json(_sniper_state_path(), payload, mode=0o600)
+        except Exception as exc:
+            logger.debug("Skipping sniper_state.json write: %s", exc)
+
+    def restore_from_disk(self, *, max_age_sec: float = MAX_SNIPER_RESUME_AGE_SEC) -> dict[str, Any]:
+        """Restore recent logs/status and auto-resume an active sniper queue after reload/restart."""
+        path = _sniper_state_path()
+        if not path.is_file():
+            return {"restored": False, "resumed": False}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            logger.debug("Ignoring unreadable sniper_state.json: %s", exc)
+            return {"restored": False, "resumed": False}
+        if not isinstance(raw, dict):
+            return {"restored": False, "resumed": False}
+
+        saved_logs = [
+            row
+            for row in (raw.get("logs") or [])
+            if isinstance(row, dict) and isinstance(row.get("message"), str)
+        ][:MAX_SNIPER_LOGS]
+        was_running = bool(raw.get("running"))
+        updated_at = float(raw.get("updated_at") or 0.0)
+        age = max(0.0, time.time() - updated_at) if updated_at > 0 else float("inf")
+
+        with self._lock:
+            if self._running:
+                return {"restored": False, "resumed": False, "reason": "already_running"}
+            self._logs = saved_logs
+            self._attempts = max(0, int(raw.get("attempts") or 0))
+            self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
+            self._anti_dup_recoveries = max(0, int(raw.get("anti_dup_recoveries") or 0))
+            self._consecutive_429 = max(0, int(raw.get("consecutive_429") or 0))
+            self._active_engine = str(raw.get("active_engine") or "")
+            self._last_error = str(raw.get("last_error") or "")
+            self._status_text = str(raw.get("status_text") or "空闲")
+            self._acquired_runtime = (
+                dict(raw["acquired_runtime"]) if isinstance(raw.get("acquired_runtime"), dict) else None
+            )
+            self._card_miss_streak = (
+                {str(k): int(v) for k, v in raw["card_miss_streak"].items()}
+                if isinstance(raw.get("card_miss_streak"), dict)
+                else {}
+            )
+            self._account_id = str(raw.get("account_id") or "")
+            self._account_label = str(raw.get("account_label") or "")
+            self._target = dict(raw["target"]) if isinstance(raw.get("target"), dict) else None
+            self._targets_queue = (
+                list(raw["targets_queue"]) if isinstance(raw.get("targets_queue"), list) else []
+            )
+            self._min_vram_gb = float(raw.get("min_vram_gb") or 0.0)
+            self._interval = max(
+                MIN_SNIPER_INTERVAL_SEC,
+                min(MAX_SNIPER_INTERVAL_SEC, int(raw.get("interval") or 30)),
+            )
+            self._start_params = dict(raw["params"]) if isinstance(raw.get("params"), dict) else {}
+
+        if not was_running:
+            return {"restored": True, "resumed": False, "reason": "idle"}
+
+        if age > float(max_age_sec):
+            with self._lock:
+                self._running = False
+                self._status_text = "上次排队已超时未自动恢复（超过 12 小时，防误扣费）"
+            self._push_log(
+                "检测到上次抢卡队列距今已超过 12 小时，为防止误扣费已暂停自动恢复；如需继续请重新点击启动",
+                "warn",
+            )
+            self._save_state()
+            return {"restored": True, "resumed": False, "reason": "stale"}
+
+        params = dict(raw.get("params") or {})
+        accel = str(params.get("accelerator") or (self._target or {}).get("accelerator") or "").strip()
+        if not accel:
+            with self._lock:
+                self._running = False
+            self._save_state()
+            return {"restored": True, "resumed": False, "reason": "missing_target"}
+
+        try:
+            targets = parse_target_chain(
+                accel,
+                high_mem=bool(params.get("high_mem", False)),
+                fallback_accelerators=params.get("fallback_accelerators", ""),
+            )
+            settings = load_settings()
+            acct_pool = self._resolve_accounts_pool(
+                settings,
+                str(params.get("account") or ""),
+                params.get("accounts", ""),
+            )
+        except Exception as exc:
+            with self._lock:
+                self._running = False
+                self._status_text = f"重启恢复排队失败：{str(exc)[:120]}"
+            self._push_log(f"重启恢复排队抢卡失败：{exc}", "warn")
+            self._save_state()
+            return {"restored": True, "resumed": False, "reason": str(exc)}
+
+        sched_dt: Optional[datetime] = None
+        raw_sched = str(raw.get("scheduled_start_at") or "").strip()
+        if raw_sched:
+            try:
+                cand_dt = datetime.fromisoformat(raw_sched.replace("Z", "+00:00"))
+                if cand_dt > datetime.now(timezone.utc):
+                    sched_dt = cand_dt
+            except ValueError:
+                sched_dt = None
+
+        clamped_interval = max(
+            MIN_SNIPER_INTERVAL_SEC,
+            min(MAX_SNIPER_INTERVAL_SEC, int(params.get("interval") or self._interval or 30)),
+        )
+        vram_floor = round(max(0.0, min(512.0, float(params.get("min_vram_gb") or 0.0))), 1)
+        clean_init = str(params.get("init_script") or "").strip()
+        session_name = str(params.get("session_name") or "").strip()
+        chain_label = " → ".join(t["accelerator"] for t in targets)
+        acct_summary = (
+            f"全部 {len(acct_pool)} 个账号轮询" if len(acct_pool) > 1 else acct_pool[0]["label"]
+        )
+
+        with self._lock:
+            self._stop_event.set()
+            self._run_id += 1
+            my_run_id = self._run_id
+            my_stop = threading.Event()
+            self._stop_event = my_stop
+            self._running = True
+            self._account_id = acct_pool[0]["id"]
+            self._account_label = acct_summary
+            self._accounts_pool = list(acct_pool)
+            self._targets_queue = list(targets)
+            self._min_vram_gb = vram_floor
+            self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._init_script = clean_init
+            self._target = {
+                **targets[0],
+                "session_name": session_name,
+                "fallback_chain": [t["accelerator"] for t in targets],
+                "min_vram_gb": vram_floor,
+            }
+            self._interval = clamped_interval
+            self._backoff_seconds = 0
+            self._next_attempt_at = sched_dt.isoformat() if sched_dt else ""
+            self._attempt_started_at = ""
+            self._attempt_started_mono = 0.0
+            prev_attempts = self._attempts
+            self._status_text = (
+                f"已自动恢复排队申请 {chain_label}（接续第 {prev_attempts + 1} 轮）"
+            )
+
+        self._push_log(
+            f"插件重载/重启后已自动恢复排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s（接续第 {prev_attempts + 1} 轮）",
+            "info",
+        )
+        self._save_state()
+        threading.Thread(
+            target=self._worker,
+            args=(
+                my_run_id,
+                my_stop,
+                acct_pool,
+                targets,
+                clamped_interval,
+                session_name,
+                vram_floor,
+                sched_dt,
+                clean_init,
+            ),
+            name=f"colabhub-sniper-{my_run_id}",
+            daemon=True,
+        ).start()
+        return {"restored": True, "resumed": True, "attempts": prev_attempts}
 
     def set_detached_jobs(self, detached_jobs: Any) -> None:
         self._detached_jobs = detached_jobs
@@ -519,6 +732,25 @@ class SniperQueueManager:
             )
             self._last_error = ""
             self._acquired_runtime = None
+            self._start_params = {
+                "accelerator": primary["accelerator"],
+                "high_mem": bool(high_mem),
+                "interval": clamped_interval,
+                "account": (account or "").strip(),
+                "session_name": (session_name or "").strip(),
+                "fallback_accelerators": (
+                    fallback_accelerators
+                    if isinstance(fallback_accelerators, str)
+                    else ",".join(str(x).strip() for x in (fallback_accelerators or []) if str(x).strip())
+                ),
+                "min_vram_gb": vram_floor,
+                "accounts": (
+                    accounts
+                    if isinstance(accounts, str)
+                    else ",".join(str(x).strip() for x in (accounts or []) if str(x).strip())
+                ),
+                "init_script": clean_init,
+            }
 
         extras: list[str] = []
         if len(targets) > 1:
@@ -533,6 +765,7 @@ class SniperQueueManager:
         self._push_log(
             f"启动排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s{extra_str}"
         )
+        self._save_state()
         threading.Thread(
             target=self._worker,
             args=(
@@ -566,6 +799,7 @@ class SniperQueueManager:
                 self._status_text = "已手动停止"
         if was_running:
             self._push_log("已停止当前排队抢卡任务")
+        self._save_state()
         return {"ok": True, **self.get_status()}
 
     def _inspect_vram_gb(self, sess: Any, account_id: str) -> Optional[float]:
@@ -866,6 +1100,7 @@ class SniperQueueManager:
                             self._acquired_runtime = acquired
                             self._status_text = f"已抢到 {acquired['hardware']}{vram_note} ({sess.name})！"
                             self._running = False
+                        self._save_state()
                         if self._on_acquired is not None:
                             try:
                                 self._on_acquired(acquired)
@@ -912,6 +1147,7 @@ class SniperQueueManager:
                     self._last_error = err_summary[:260]
                     self._status_text = f"已自动停止：目标规格均无分配资格（{inelig_list}）"
                 self._push_log(err_summary, "warn")
+                self._save_state()
                 self._notify_fn("ColabHub 抢卡已停止（无规格资格）", err_summary[:180])
                 return
 
@@ -939,6 +1175,7 @@ class SniperQueueManager:
                 f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:180]}",
                 "warn" if saw_429 else "info",
             )
+            self._save_state()
             if stop_ev.wait(float(wait_sec)):
                 return
 
