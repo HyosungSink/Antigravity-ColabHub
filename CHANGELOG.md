@@ -1,37 +1,38 @@
 # Changelog
 
 ## v1.2.0 (2027-01-01)
-- **OS Keychain Secrets Vault & Zero-Leak Scrubbing (P1-1)**:
-  - Encrypted secret storage in OS Keyring via strictly UI-only `app_secrets` (`visibility: ["app"]`, never exposed to LLM).
-  - Silent in-memory injection into new Colab runtimes and detached long jobs (never written to VM disk), with full-chain secret scrubbing across outputs, logs, and errors.
-- **Persistent CU Ledger & 14-Day Trend Analytics (P1-2)**:
+- **macOS Keychain Secrets Vault & Output Scrubbing**:
+  - Encrypted secret storage in macOS Keychain via UI-only `app_secrets` (`visibility: ["app"]`, never exposed to LLM).
+  - Silent in-memory injection with `store_history=False` (never written to VM disk or IPython `history.sqlite`), with full-chain secret scrubbing across outputs, logs, and errors.
+- **Persistent CU Ledger & 14-Day Trend Analytics**:
   - Persistent `cu_ledger.json` recording dual-rail CU spend, active vs. idle consumption breakdown, stop reasons, and today/7d/30d summaries via `colab_cu_ledger`, plus a 14-day stacked SVG chart on the Overview tab.
-- **Standalone Daemon & Zero-Restart MCP Hot-Reload Supervisor (P1-3)**:
+- **Standalone Daemon & Zero-Restart MCP Hot-Reload Supervisor**:
   - Detached local daemon (`server/daemon.py`, `colab_daemon`) with `flock` singleton lock, running keep-alive/breakers/ledger even when Antigravity is closed and exiting cleanly when 0 runtimes remain.
   - Zero-restart stdio supervisor (`server/supervisor.py`) caching MCP `initialize` handshake and hot-swapping updated worker processes without dropping IDE connections or SSH tunnels.
-- **Single-Account Proxy Failover Pool & `auto_local` Clash Discovery (P1-4)**:
-  - `proxy_fallback_urls` pool with automatic 60-second circuit-breaking cooldown and failover.
-  - Automatic ephemeral local Clash port discovery (`auto_local`) when TUN and system proxy are off, falling back seamlessly to direct when closed.
-- **Keep Plan Local Mac Pull-Back & In-Place Google Drive FUSE Self-Healing (P1-5)**:
+- **Proxy Failover Pool & `auto_local` Local Proxy Discovery**:
+  - `proxy_fallback_urls` pool with automatic 60-second cooldown and failover.
+  - Automatic ephemeral local proxy port discovery (`auto_local`) when TUN and macOS system proxy are off, falling back cleanly to direct when closed.
+- **Keep Plan Local Mac Pull-Back & In-Place Google Drive FUSE Recovery**:
   - `keep_local_dir` support to pull runtime artifacts directly to a local Mac directory before watchdog/breaker shutdown.
   - `mount_colab_drive(action="heal")` in-place FUSE recovery without losing GPU VRAM or runtime state.
-  - Fixed CPU-only VM watchdog idle detection using `/proc/stat` and Jupyter kernel busy state.
-- **Route 1 Browser Web Sniper & Local Web Adopt Bridge**:
-  - Added `server/web_sniper_bridge.py` (`127.0.0.1` authenticated loopback bridge with strict CORS allowlist and persistent token), `colab_web_sniper` MCP tool, native dashboard Route 1 mode, and built-in lightweight Chrome MV3 companion extension (`extension/`).
-  - Out-of-the-box compatible with manual browser connects, `colab-gpu-grabber` custom webhooks, and companion extension bidirectional sync; automatically adopts new browser GPUs with VRAM guard, in-memory Keychain secrets injection, Watchdog auto-deploy, and detached `init_script`, while strictly pausing on any login or CAPTCHA prompt for manual user action.
+- **Browser Web Sniper & Local Web Adopt Bridge**:
+  - Added `server/web_sniper_bridge.py` (`127.0.0.1` authenticated loopback bridge with strict CORS allowlist and persistent token), `colab_web_sniper` + UI-only `app_web_bridge`, native dashboard browser sniper mode, and lightweight Chrome MV3 companion extension (`extension/`).
+  - Compatible with manual browser connects, `colab-gpu-grabber` custom webhooks, and companion extension bidirectional sync (`POST /api/resume`); strictly pauses on any login or CAPTCHA prompt for manual user action.
+- **Security & Stability Audit Hardening (56 issues resolved)**:
+  - Fixed `daemon.py` / `ssh_bridge.py` `ColabEngine` construction and SSH WebSocket idle timeout; redacted proxy credentials and bridge tokens from all model-visible tool outputs; added fail-closed SHA-256 + redirect-hop verification and symlink/size-bomb zip guards in updater; isolated multi-account watchdog/ledger/Drive state; fixed sniper VRAM probe, proxy IPv6/HTTP-reuse/IFSCOPE handling, file-transfer root block, and dashboard CSS/polling races.
 - **Online Documentation Site**:
-  - Built complete PyTorch-style documentation site with authentic Google Colab amber palette and GitHub Pages CI/CD (`docs/`, `.github/workflows/docs.yml`).
+  - Built PyTorch-style documentation site with Google Colab amber palette and GitHub Pages CI/CD (`docs/`, `.github/workflows/docs.yml`).
 
 ## v1.1.0 (2027-01-01)
-- **Cloud Auto-Stop Watchdog & Cost Breakers (P0-1)**:
-  - In-VM self-destruct watchdog (`colab_watchdog`) surviving IDE close/Mac sleep, with `+2h` extension, Keep Plan pre-stop sync, and local Spending Cap / Balance Floor hard breakers.
-- **Detached Long Jobs & 0-Token Telemetry (P0-2)**:
-  - Cloud-side background execution bypassing the 180s MCP timeout (`colab_job_start`, `colab_job_logs`, `colab_job_stop`) with zero-token local regex parsing for `tqdm`, Epoch, Loss, Auto-ETA, SVG Loss charts, and highlighted error lines.
-- **Advanced GPU Sniper (P0-3)**:
+- **Cloud Auto-Stop Watchdog & Cost Breakers**:
+  - In-VM self-destruct watchdog (`colab_watchdog`) surviving IDE close/Mac sleep, with `+2h` extension, Keep Plan pre-stop sync, and local Spending Cap / Balance Floor hard stops.
+- **Detached Long Jobs & Local Telemetry Parsing**:
+  - Cloud-side background execution bypassing the 180s MCP timeout (`colab_job_start`, `colab_job_logs`, `colab_job_stop`) with local regex parsing for `tqdm`, Epoch, Loss, Auto-ETA, SVG Loss charts, and highlighted error lines.
+- **Advanced GPU Sniper**:
   - Min VRAM guard (rejecting A100 40GB downgrades), priority fallback queue (`H100 -> A100 -> L4 -> T4:highmem`), anti-duplicate allocation reconciliation on network timeouts, scheduled start (`start_at`), and post-acquire `init_script`.
-- **ControlMaster No-TUN SSH & Local Port Forwarding (P0-4)**:
+- **ControlMaster No-TUN SSH & Local Port Forwarding**:
   - Multi-account no-TUN OpenSSH `ProxyCommand` bridge (`colab_ssh_config`) with Ed25519 key management and multiplexed local port forwarding (`colab_port_forward`) for TensorBoard, Gradio, vLLM, and ComfyUI.
-- **Proxy Engine Deep Hardening & macOS TUN Detection**:
+- **Proxy Engine Hardening & macOS TUN Detection**:
   - Single-threaded `SSL-Safe` pump for `https://` upstream proxies, absolute-URI plain-HTTP forwarding, `agy-powertools` pipe-spec & `proxyEnabled: false` fixes, `netstat -rn -f inet` TUN route detection, and session pool rotation on proxy change.
 
 ## v1.0.0 (2027-01-01)

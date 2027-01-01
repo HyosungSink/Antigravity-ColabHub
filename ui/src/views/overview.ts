@@ -29,7 +29,7 @@ function renderRenewalBar(snap: Snapshot): string {
     const dayOpts = Array.from({ length: 31 }, (_, i) => i + 1)
       .map(
         (d) =>
-          `<option value="${d}" ${r.billing_day === d ? "selected" : ""}>每月 ${d} 日</option>`
+          `<option value="${d}" ${state.billingDayDraft === d ? "selected" : ""}>每月 ${d} 日</option>`
       )
       .join("");
     return `
@@ -49,7 +49,7 @@ function renderRenewalBar(snap: Snapshot): string {
               max="100000"
               step="10"
               list="billing-grant-presets"
-              value="${monthlyUnits}"
+              value="${state.billingGrantDraft}"
               ${state.savingBillingDay ? "disabled" : ""}
             />
             <datalist id="billing-grant-presets">
@@ -316,8 +316,8 @@ function renderRuntimeWatchdogPanel(a: AssignmentItem): string {
         </span>
         <div class="controls">
           ${
-            hasPolicy
-              ? `<button type="button" class="btn btn-secondary btn-sm" data-wd-extend="${escapeHtml(targetKey)}" data-wd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""} title="将云端定时关机截止时间一键顺延 +2 小时">
+            wd && wd.max_runtime_minutes > 0
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-wd-extend="${escapeHtml(targetKey)}" data-wd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""} title="将云端定时关机截止时间顺延 +2 小时">
                   ${isBusy ? "续期中..." : "+2h 续期"}
                 </button>`
               : ""
@@ -336,8 +336,11 @@ function renderRuntimeSshPanel(snap: Snapshot, a: AssignmentItem): string {
   const targetKey = a.name || a.endpoint;
   const isOpen = state.sshPanelEndpoint === a.endpoint;
   const isBusy = state.sshBusyEndpoint === a.endpoint;
+  const activeAcct = (snap.cloud.account_id || "").toLowerCase();
   const forwards = (snap.ssh?.forwards || []).filter(
-    (f) => f.endpoint === a.endpoint || f.session === a.name
+    (f) =>
+      (f.endpoint === a.endpoint || f.session === a.name) &&
+      (!f.account_id || !activeAcct || f.account_id.toLowerCase() === activeAcct)
   );
   const presets = snap.ssh?.presets || [
     { label: "TensorBoard", port: 6006, desc: "训练可视化" },
@@ -1059,7 +1062,15 @@ export function renderOverviewTab(snap: Snapshot): string {
             )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
           </button>
           <button id="btn-goto-sniper" class="btn btn-secondary btn-sm">
-            ${snap.sniper?.running ? `<span class="pulse-dot pulse-warn"></span>抢卡中 (${snap.sniper.attempts})` : "排队抢卡 →"}
+            ${
+              snap.web_sniper?.paused_human
+                ? `<span class="pulse-dot pulse-warn"></span>需人工验证`
+                : snap.web_sniper?.watching
+                ? `<span class="pulse-dot pulse-warn"></span>网页监听中 (${snap.web_sniper.checks})`
+                : snap.sniper?.running
+                ? `<span class="pulse-dot pulse-warn"></span>抢卡中 (${snap.sniper.attempts})`
+                : "排队抢卡 →"
+            }
           </button>
         </div>
       </div>
@@ -1193,7 +1204,7 @@ function renderCuLedgerCard(snap: Snapshot): string {
           <span class="tiny-label">近 14 天每日 CU 消耗</span>
           <span class="tiny-label"><span style="color:#3b82f6">■ 活跃计算</span> · <span style="color:#f59e0b">■ 闲置待机</span></span>
         </div>
-        <svg class="ledger-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${barsSvg}</svg>
+        <svg class="ledger-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${barsSvg}</svg>
       </div>
       ${historyHtml}
     </section>

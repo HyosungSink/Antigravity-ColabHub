@@ -1,18 +1,36 @@
-// Antigravity-ColabHub Route 1 Content Script (https://colab.research.google.com/*)
+// Antigravity-ColabHub Content Script (https://colab.research.google.com/*)
 // Safety policy:
 // - NEVER bypasses, clicks through, or solves CAPTCHAs / anti-bot challenges / login prompts.
 // - Immediately pauses and notifies the user if any login or human verification dialog appears.
 // - Operates only on Colab's standard runtime selection dialog and connect button on your logged-in tab.
 
 (function () {
+  if (window.__colabhubContentLoaded) return;
+  window.__colabhubContentLoaded = true;
+
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const escapeRe = (s) => String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 
   function isVisible(el) {
     if (!el) return false;
-    const rect = el.getBoundingClientRect();
-    if (rect.width === 0 || rect.height === 0) return false;
     const st = window.getComputedStyle(el);
-    return st.display !== "none" && st.visibility !== "hidden" && st.opacity !== "0";
+    if (st.display === "none" || st.visibility === "hidden" || st.opacity === "0") {
+      return false;
+    }
+    const rect = el.getBoundingClientRect();
+    if (rect.width > 0 && rect.height > 0) return true;
+    // Lit / Material Web 3 dialog hosts (md-dialog[open], mwc-dialog[open]) often report 0x0 on the host
+    // while their shadowRoot <dialog> / .surface carries the real geometry.
+    if (el.shadowRoot) {
+      const inner = el.shadowRoot.querySelector(
+        "dialog[open], .mdc-dialog--open, .container, .surface, [role='dialog']"
+      );
+      if (inner) {
+        const ir = inner.getBoundingClientRect();
+        if (ir.width > 0 && ir.height > 0) return true;
+      }
+    }
+    return false;
   }
 
   function queryAllDeep(selector, root = document) {
@@ -31,6 +49,39 @@
     return out;
   }
 
+  // Extract visible human text recursively across Shadow DOM while ignoring <style>/<script>/<template>
+  function getDeepText(node) {
+    if (!node) return "";
+    if (node.nodeType === Node.TEXT_NODE) {
+      return node.nodeValue || "";
+    }
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      const tag = node.tagName.toUpperCase();
+      if (tag === "STYLE" || tag === "SCRIPT" || tag === "TEMPLATE" || tag === "NOSCRIPT") {
+        return "";
+      }
+      try {
+        const st = window.getComputedStyle(node);
+        if (st.display === "none" || st.visibility === "hidden") return "";
+      } catch {}
+    }
+    const parts = [];
+    if (node.shadowRoot) {
+      parts.push(getDeepText(node.shadowRoot));
+    }
+    for (const child of node.childNodes || []) {
+      parts.push(getDeepText(child));
+    }
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
+  function getOpenDialogs() {
+    const dialogs = queryAllDeep(
+      'mwc-dialog[open], md-dialog[open], dialog[open], [role="dialog"], [role="alertdialog"]'
+    );
+    return dialogs.filter((dlg) => isVisible(dlg));
+  }
+
   function detectHumanGate() {
     if (location.hostname.includes("accounts.google.com")) {
       return { reason: "login_required", message: "Google 登录已过期，请在浏览器重新登录" };
@@ -45,10 +96,8 @@
         return { reason: "captcha_detected", message: "检测到 Google 人机验证（reCAPTCHA），已安全暂停" };
       }
     }
-    const dialogs = queryAllDeep('mwc-dialog[open], md-dialog[open], [role="dialog"], [role="alertdialog"]');
-    for (const dlg of dialogs) {
-      if (!isVisible(dlg)) continue;
-      const txt = (dlg.innerText || dlg.textContent || "").toLowerCase();
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
       if (
         txt.includes("recaptcha") ||
         txt.includes("captcha") ||
@@ -59,7 +108,11 @@
       ) {
         return { reason: "captcha_dialog", message: "弹窗要求进行人机验证，已立即暂停等待人工处理" };
       }
-      if (txt.includes("sign in") && txt.includes("google")) {
+      const hasLoginWord =
+        txt.includes("sign in") || txt.includes("登录") || txt.includes("登入");
+      const hasAcctContext =
+        txt.includes("google") || txt.includes("colab") || txt.includes("账号") || txt.includes("账户");
+      if (hasLoginWord && hasAcctContext) {
         return { reason: "login_dialog", message: "Colab 提示需要登录 Google 账号，已暂停" };
       }
     }
@@ -67,10 +120,8 @@
   }
 
   function detectBackendErrorDialog() {
-    const dialogs = queryAllDeep('mwc-dialog[open], md-dialog[open], [role="dialog"], [role="alertdialog"]');
-    for (const dlg of dialogs) {
-      if (!isVisible(dlg)) continue;
-      const txt = (dlg.innerText || dlg.textContent || "").toLowerCase();
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
       if (
         txt.includes("cannot connect to gpu backend") ||
         txt.includes("unable to connect") ||
@@ -90,7 +141,7 @@
     if (!dlg) return;
     const buttons = queryAllDeep("button, md-text-button, md-filled-button, mwc-button", dlg);
     for (const btn of buttons) {
-      const t = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+      const t = getDeepText(btn).trim().toLowerCase();
       if (["ok", "close", "dismiss", "cancel", "关闭", "确定", "取消", "知道了"].includes(t)) {
         btn.click();
         return;
@@ -103,16 +154,12 @@
       document.querySelector("colab-connect-button") ||
       document.querySelector("#top-toolbar colab-connect-button");
     if (!host) return "";
-    const parts = [host.innerText || ""];
-    if (host.shadowRoot) {
-      parts.push(host.shadowRoot.textContent || "");
-    }
-    return parts.join(" ").replace(/\s+/g, " ").trim();
+    return getDeepText(host);
   }
 
   function isRuntimeConnected() {
     const txt = getConnectWidgetText();
-    if (!txt) return { connected: false, gpuHint: "" };
+    if (!txt) return { connected: false, isCpu: false, gpuHint: "" };
     const lower = txt.toLowerCase();
     const isBusy =
       lower.includes("connecting") ||
@@ -121,22 +168,33 @@
       lower.includes("正在连接") ||
       lower.includes("正在初始化") ||
       lower.includes("正在分配");
-    if (isBusy) return { connected: false, connecting: true, gpuHint: "" };
+    if (isBusy) return { connected: false, connecting: true, isCpu: false, gpuHint: "" };
 
-    const hasMeters =
-      (lower.includes("ram") && lower.includes("disk")) ||
-      (txt.includes("内存") && txt.includes("磁盘")) ||
+    const hasSystemMeters =
+      (lower.includes("ram") && (lower.includes("disk") || txt.includes("磁盘"))) ||
+      (txt.includes("内存") && txt.includes("磁盘"));
+    const hasAccelMeters =
       lower.includes("vram") ||
-      lower.includes("gpu ram");
-    if (hasMeters) {
+      lower.includes("gpu ram") ||
+      txt.includes("gpu 内存") ||
+      txt.includes("显存") ||
+      lower.includes("tpu");
+
+    if (hasSystemMeters || hasAccelMeters) {
       const m = txt.match(/\b(H100|G4|A100|L4|T4|V5e|V6e|TPU)\b/i);
-      return { connected: true, gpuHint: m ? m[1].toUpperCase() : "GPU" };
+      if (m) {
+        return { connected: true, isCpu: false, gpuHint: m[1].toUpperCase() };
+      }
+      if (hasAccelMeters) {
+        return { connected: true, isCpu: false, gpuHint: "GPU" };
+      }
+      // Only system RAM + Disk without any GPU/TPU indicator => plain CPU runtime
+      return { connected: true, isCpu: true, gpuHint: "CPU" };
     }
-    return { connected: false, gpuHint: "" };
+    return { connected: false, isCpu: false, gpuHint: "" };
   }
 
   async function openChangeRuntimeDialog() {
-    // 1. Language-agnostic native Colab Runtime menu (#runtime-menu-button)
     const runtimeMenu = document.querySelector("#runtime-menu-button");
     if (runtimeMenu && isVisible(runtimeMenu)) {
       runtimeMenu.click();
@@ -144,7 +202,7 @@
       const menuItems = queryAllDeep('[role="menuitem"], .goog-menuitem');
       for (const item of menuItems) {
         if (!isVisible(item)) continue;
-        const txt = (item.innerText || item.textContent || "").toLowerCase();
+        const txt = getDeepText(item).toLowerCase();
         if (
           txt.includes("change runtime type") ||
           txt.includes("更改运行时类型") ||
@@ -156,17 +214,14 @@
           return true;
         }
       }
-      // Close stray menu
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     }
     return false;
   }
 
   function findActiveRuntimeDialog() {
-    const dialogs = queryAllDeep('mwc-dialog[open], md-dialog[open], [role="dialog"]');
-    for (const dlg of dialogs) {
-      if (!isVisible(dlg)) continue;
-      const txt = (dlg.innerText || dlg.textContent || "").toLowerCase();
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
       if (
         txt.includes("hardware accelerator") ||
         txt.includes("硬件加速器") ||
@@ -192,62 +247,79 @@
       V6E1: /\bv6e\b|\bv6e-?1\b/i,
       CPU: /\bcpu\b/i,
     };
-    const re = matchers[targetUpper] || new RegExp(`\\b${targetUpper}\\b`, "i");
+    const re = matchers[targetUpper] || new RegExp(`\\b${escapeRe(targetUpper)}\\b`, "i");
 
-    // Strictly isolated inside the open runtime dialog subtree
-    const labels = queryAllDeep("label, .hardware-option, md-radio, mwc-radio", dlg);
+    // Inspect each individual radio control directly so we never click a group container's first radio (CPU)
+    const radios = queryAllDeep('md-radio, mwc-radio, input[type="radio"], [role="radio"]', dlg);
     let selected = false;
-    for (const el of labels) {
-      if (!isVisible(el)) continue;
-      const container = el.closest("label") || el.parentElement || el;
-      const txt = (container.innerText || container.textContent || "").trim();
-      if (!re.test(txt)) continue;
-      const radio =
-        container.querySelector('md-radio, mwc-radio, input[type="radio"]') ||
-        (el.tagName.toLowerCase().includes("radio") ? el : null);
-      if (radio) {
-        if (radio.disabled || radio.getAttribute("aria-disabled") === "true") {
-          return { ok: false, reason: `目标规格 ${targetUpper} 当前在网页弹窗中不可选` };
+    for (const radio of radios) {
+      if (!isVisible(radio)) continue;
+      const ariaLbl = String(radio.getAttribute("aria-label") || "").trim();
+      const radioId = radio.getAttribute("id") || "";
+      let labelEl = radio.closest("label");
+      if (!labelEl && radioId) {
+        const rootNode = radio.getRootNode();
+        if (rootNode && rootNode.querySelector) {
+          labelEl = rootNode.querySelector(`label[for="${CSS.escape(radioId)}"]`);
         }
-        radio.click();
-        await sleep(220);
-        const isChecked =
-          radio.checked === true ||
-          radio.getAttribute("aria-checked") === "true" ||
-          radio.hasAttribute("checked");
-        if (!isChecked) {
-          container.click();
-          await sleep(200);
-        }
-        selected = true;
-        break;
       }
+      // Only inspect parent container if it contains a single radio button (avoid radio-group container)
+      const parent = radio.parentElement;
+      const singleParent =
+        parent && queryAllDeep('md-radio, mwc-radio, input[type="radio"], [role="radio"]', parent).length === 1
+          ? parent
+          : null;
+      const candidateText = [
+        ariaLbl,
+        labelEl ? getDeepText(labelEl) : "",
+        singleParent ? getDeepText(singleParent) : "",
+      ]
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+
+      if (!candidateText || !re.test(candidateText)) continue;
+
+      if (radio.disabled || radio.getAttribute("aria-disabled") === "true") {
+        return { ok: false, reason: `目标规格 ${targetUpper} 当前在网页弹窗中不可选` };
+      }
+      radio.click();
+      await sleep(220);
+      const isChecked =
+        radio.checked === true ||
+        radio.getAttribute("aria-checked") === "true" ||
+        radio.hasAttribute("checked");
+      if (!isChecked && (labelEl || singleParent)) {
+        (labelEl || singleParent).click();
+        await sleep(200);
+      }
+      selected = true;
+      break;
     }
 
     if (!selected) {
       return { ok: false, reason: `未在弹窗中找到 ${targetUpper} 单选项` };
     }
 
-    if (highMem) {
-      const switches = queryAllDeep('md-switch, mwc-switch, input[type="checkbox"]', dlg);
-      for (const sw of switches) {
-        const ctx = (sw.parentElement?.innerText || "").toLowerCase();
-        if (ctx.includes("high-ram") || ctx.includes("高 ram") || ctx.includes("高内存")) {
-          const on = sw.selected === true || sw.checked === true || sw.getAttribute("aria-checked") === "true";
-          if (!on && !sw.disabled) {
-            sw.click();
-            await sleep(150);
-          }
-          break;
+    // Sync High-RAM toggle cleanly (turn ON when highMem=true, turn OFF when highMem=false)
+    const switches = queryAllDeep('md-switch, mwc-switch, input[type="checkbox"]', dlg);
+    for (const sw of switches) {
+      const ctx = getDeepText(sw.closest("label") || sw.parentElement).toLowerCase();
+      if (ctx.includes("high-ram") || ctx.includes("高 ram") || ctx.includes("高内存")) {
+        const isOn =
+          sw.selected === true || sw.checked === true || sw.getAttribute("aria-checked") === "true";
+        if (Boolean(highMem) !== isOn && !sw.disabled && sw.getAttribute("aria-disabled") !== "true") {
+          sw.click();
+          await sleep(150);
         }
+        break;
       }
     }
 
-    // Click Save button inside the dialog
     const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
     for (const btn of buttons) {
       if (!isVisible(btn)) continue;
-      const txt = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+      const txt = getDeepText(btn).trim().toLowerCase();
       if (["save", "保存", "儲存", "保存する"].includes(txt)) {
         btn.click();
         await sleep(400);
@@ -263,13 +335,28 @@
     const candidates = queryAllDeep("button, colab-toolbar-button", host);
     for (const btn of candidates) {
       if (!isVisible(btn)) continue;
-      const txt = (btn.innerText || btn.textContent || "").trim().toLowerCase();
+      const txt = getDeepText(btn).trim().toLowerCase();
+      if (!txt) continue;
+      // Never click Disconnect / Manage sessions buttons
       if (
-        txt.includes("connect") ||
-        txt.includes("reconnect") ||
-        txt.includes("连接") ||
-        txt.includes("重新连接") ||
-        txt.includes("連線")
+        txt.includes("disconnect") ||
+        txt.includes("断开") ||
+        txt.includes("中斷") ||
+        txt.includes("manage") ||
+        txt.includes("管理会话") ||
+        txt.includes("terminate")
+      ) {
+        continue;
+      }
+      if (
+        txt === "connect" ||
+        txt === "reconnect" ||
+        txt.startsWith("connect ") ||
+        txt.startsWith("reconnect ") ||
+        txt === "连接" ||
+        txt === "重新连接" ||
+        txt === "連線" ||
+        txt === "重新連線"
       ) {
         btn.click();
         return true;
@@ -278,14 +365,26 @@
     return false;
   }
 
+  function matchesTarget(conn, targetHw) {
+    if (!conn.connected) return false;
+    const targetUpper = String(targetHw || "A100").toUpperCase();
+    if (targetUpper === "CPU") return true;
+    // Never classify a plain CPU runtime as a successfully acquired GPU/TPU
+    if (conn.isCpu) return false;
+    if (conn.gpuHint && conn.gpuHint !== "GPU") {
+      return conn.gpuHint.toUpperCase() === targetUpper || targetUpper.startsWith(conn.gpuHint.toUpperCase());
+    }
+    return true;
+  }
+
   async function runAttempt(targetHw, highMem) {
     // 1. Strict Human Safety Gate first (NEVER touch login/CAPTCHA)
     const gate = detectHumanGate();
     if (gate) return { status: "paused_human", ...gate };
 
-    // 2. Check if already connected
+    // 2. Check if already connected to target hardware
     const conn = isRuntimeConnected();
-    if (conn.connected) {
+    if (matchesTarget(conn, targetHw)) {
       return {
         status: "connected",
         gpuHint: conn.gpuHint || targetHw,
@@ -303,26 +402,32 @@
       await sleep(300);
     }
 
-    // 4. Open Change Runtime Type dialog & select target hardware
+    // 4. Open Change Runtime Type dialog & select target hardware (do NOT blind-connect if dialog fails)
     const opened = await openChangeRuntimeDialog();
-    if (opened) {
-      const dlg = findActiveRuntimeDialog();
-      if (dlg) {
-        const sel = await selectHardwareInDialog(dlg, targetHw, highMem);
-        if (!sel.ok) {
-          dismissInformationalDialog(dlg);
-          return { status: "retry", message: sel.reason };
-        }
-      }
+    const dlg = opened ? findActiveRuntimeDialog() : null;
+    if (!opened || !dlg) {
+      return {
+        status: "retry",
+        message: "未能打开「更改运行时类型」弹窗（请确认 Colab 笔记本已加载完成），跳过盲点连接",
+      };
+    }
+    const sel = await selectHardwareInDialog(dlg, targetHw, highMem);
+    if (!sel.ok) {
+      dismissInformationalDialog(dlg);
+      return { status: "retry", message: sel.reason };
     }
 
     // 5. Re-check Human Gate before clicking Connect
     const gate2 = detectHumanGate();
     if (gate2) return { status: "paused_human", ...gate2 };
 
-    const clicked = await triggerConnectButton();
-    if (!clicked) {
-      return { status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" };
+    // Saving a new runtime type may already trigger auto-connect; click Connect only if not already connecting/connected
+    const midConn = isRuntimeConnected();
+    if (!midConn.connecting && !matchesTarget(midConn, targetHw)) {
+      const clicked = await triggerConnectButton();
+      if (!clicked && !isRuntimeConnected().connecting) {
+        return { status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" };
+      }
     }
 
     // 6. Wait briefly to catch instant connection, backend error, or human challenge
@@ -332,7 +437,7 @@
     if (gate3) return { status: "paused_human", ...gate3 };
 
     const afterConn = isRuntimeConnected();
-    if (afterConn.connected) {
+    if (matchesTarget(afterConn, targetHw)) {
       return {
         status: "connected",
         gpuHint: afterConn.gpuHint || targetHw,

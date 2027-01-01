@@ -10,7 +10,7 @@ import {
 } from "../store.js";
 import type { Snapshot } from "../types.js";
 
-function renderRoute1WebSniper(snap: Snapshot): string {
+function renderWebSniper(snap: Snapshot): string {
   const ws = snap.web_sniper;
   const isWatching = Boolean(ws?.watching);
   const extConnected = Boolean(ws?.extension_connected);
@@ -74,15 +74,17 @@ function renderRoute1WebSniper(snap: Snapshot): string {
     : "";
 
   const bridgeRunning = Boolean(ws?.bridge_running);
-  const webhookUrl = ws?.webhook_url || "";
-  const webhookDisplay = webhookUrl
-    ? state.webSniperShowBridgeToken
-      ? webhookUrl
-      : `${ws?.bridge_url || ""}/webhook/${ws?.bridge_token_masked || "****"}`
+  const rawWebhook = state.webBridgeSecrets?.webhook_url || "";
+  const rawToken = state.webBridgeSecrets?.bridge_token || "";
+  const maskedWebhook = ws?.webhook_url || (ws?.bridge_url && ws?.bridge_token_masked ? `${ws.bridge_url}/webhook/${ws.bridge_token_masked}` : "");
+  const webhookDisplay = maskedWebhook
+    ? state.webSniperShowBridgeToken && rawWebhook
+      ? rawWebhook
+      : maskedWebhook
     : "启动监听或刷新后自动就绪";
-  const tokenDisplay = ws?.bridge_token
-    ? state.webSniperShowBridgeToken
-      ? ws.bridge_token
+  const tokenDisplay = ws?.bridge_token_masked
+    ? state.webSniperShowBridgeToken && rawToken
+      ? rawToken
       : ws.bridge_token_masked
     : "—";
 
@@ -98,14 +100,14 @@ function renderRoute1WebSniper(snap: Snapshot): string {
           </div>`
           )
           .join("")
-      : `<div class="tiny-label">暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可享受网页端最高抢卡权重。</div>`;
+      : `<div class="tiny-label">暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可使用浏览器原生分配通道。</div>`;
 
   return `
     <section class="card">
       <div class="card-head">
         <div class="item-top">
           ${ICONS.chip}
-          <span class="card-title">路线 1 · 网页端抢卡与自动接管（最高权重）</span>
+          <span class="card-title">网页端抢卡与自动接管（推荐）</span>
         </div>
         ${statusPill}
       </div>
@@ -119,14 +121,14 @@ function renderRoute1WebSniper(snap: Snapshot): string {
           ${extPill}
         </div>
         <div class="tiny-label">
-          走真实浏览器 Colab Web 原生分配通道（规避旧 CLI 30s 503 截断），抢到瞬间由 ColabHub 自动 <code>_adopt_assignment()</code> 接管并完成显存验收、密钥内存注入、挂看门狗与初始化。
+          走浏览器 Colab Web 原生分配通道（规避旧 CLI 30s 503 截断），抢到后由 ColabHub 自动接管并完成显存验收、密钥内存注入、挂看门狗与初始化。
           ${ws?.webhook_hits ? ` · 已收到 Webhook ${ws.webhook_hits} 次` : ""}
         </div>
       </div>
 
       <div class="web-bridge-box">
         <div class="web-bridge-head">
-          <strong>本地回环桥接（127.0.0.1 · 零 Cookie 窃取）</strong>
+          <strong>本地回环桥接（127.0.0.1 · 零 Cookie 权限）</strong>
           <div class="controls">
             <button type="button" id="btn-web-open-colab" class="btn btn-secondary btn-sm">打开 Colab 网页端</button>
             <button type="button" id="btn-web-adopt-now" class="btn btn-secondary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>
@@ -139,7 +141,7 @@ function renderRoute1WebSniper(snap: Snapshot): string {
           <span class="web-bridge-label">Webhook URL</span>
           <code class="web-bridge-code" title="可直接填入 colab-gpu-grabber 自定义 Webhook 推送地址">${escapeHtml(webhookDisplay)}</code>
           <div class="controls">
-            <button type="button" id="btn-copy-webhook" class="btn btn-secondary btn-xs" ${!webhookUrl ? "disabled" : ""}>
+            <button type="button" id="btn-copy-webhook" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
               ${state.copiedKey === "web_webhook" ? "已复制" : "复制 Webhook"}
             </button>
             <button type="button" id="btn-toggle-bridge-token" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
@@ -152,7 +154,7 @@ function renderRoute1WebSniper(snap: Snapshot): string {
         </div>
 
         <div class="web-bridge-row">
-          <span class="web-bridge-label">伴生 Chrome 扩展</span>
+          <span class="web-bridge-label">Chrome 伴生扩展</span>
           <code class="web-bridge-code" title="Chrome -> chrome://extensions -> 开发者模式 -> 加载已解压的扩展程序">${escapeHtml(ws?.extension_dir || "~/.gemini/config/plugins/colabhub/extension")}</code>
           <div class="controls">
             <button type="button" id="btn-copy-ext-dir" class="btn btn-secondary btn-xs">
@@ -161,7 +163,7 @@ function renderRoute1WebSniper(snap: Snapshot): string {
             <button type="button" id="btn-copy-bridge-url" class="btn btn-secondary btn-xs" ${!ws?.bridge_url ? "disabled" : ""}>
               ${state.copiedKey === "web_bridge_url" ? "已复制" : "复制地址"}
             </button>
-            <button type="button" id="btn-copy-bridge-token" class="btn btn-secondary btn-xs" ${!ws?.bridge_token ? "disabled" : ""}>
+            <button type="button" id="btn-copy-bridge-token" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
               ${state.copiedKey === "web_bridge_token" ? "已复制" : `Token: ${escapeHtml(tokenDisplay)}`}
             </button>
           </div>
@@ -284,8 +286,46 @@ function renderRoute1WebSniper(snap: Snapshot): string {
         </div>
       </div>
 
+      <div class="settings-grid settings-grid-3 sniper-form-grid">
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-wd-spend">接管后消费上限 (CU，0=不限)</label>
+          <input
+            id="web-sniper-wd-spend"
+            class="code-input"
+            type="number"
+            min="0"
+            max="100000"
+            step="5"
+            value="${state.webSniperWdSpendCapDraft}"
+            ${isWatching || state.webSniperBusy ? "disabled" : ""}
+          />
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-keep-paths">停前备份路径（逗号分隔，可选）</label>
+          <input
+            id="web-sniper-keep-paths"
+            class="code-input"
+            type="text"
+            placeholder="如 /content/checkpoints"
+            value="${escapeHtml(state.webSniperKeepPathsDraft)}"
+            ${isWatching || state.webSniperBusy ? "disabled" : ""}
+          />
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-keep-local">停前拉回本机目录（可选）</label>
+          <input
+            id="web-sniper-keep-local"
+            class="code-input"
+            type="text"
+            placeholder="如 ~/Downloads/colabhub_keep"
+            value="${escapeHtml(state.webSniperKeepLocalDraft)}"
+            ${isWatching || state.webSniperBusy ? "disabled" : ""}
+          />
+        </div>
+      </div>
+
       <div class="field-col sniper-init-col">
-        <label class="field-label" for="sniper-init-script-input">接管并验收通过后自动执行初始化脚本（可选，后台脱钩运行）</label>
+        <label class="field-label" for="sniper-init-script-input">接管并验收通过后自动执行初始化脚本（可选，后台运行）</label>
         <input
           id="sniper-init-script-input"
           class="code-input"
@@ -431,7 +471,7 @@ function renderCliSniper(snap: Snapshot): string {
         <div class="tiny-label">${
           guardBadges.length > 0
             ? escapeHtml(guardBadges.join(" · "))
-            : "内置防重复开卡对账 · 遇 429 自动退避 · 关窗不中断（高峰期稀缺卡建议切换「网页抢卡 · 路线 1」）"
+            : "内置防重复开卡对账 · 遇 429 自动退避 · 关窗不中断（高峰期稀缺卡建议切换「网页抢卡」）"
         }</div>
       </div>
 
@@ -594,6 +634,7 @@ function renderCliSniper(snap: Snapshot): string {
 
 export function renderSniperTab(snap: Snapshot): string {
   const webActive = Boolean(snap.web_sniper?.watching);
+  const webPaused = Boolean(snap.web_sniper?.paused_human);
   const cliActive = Boolean(snap.sniper?.running);
   const mode = state.sniperMode;
 
@@ -604,8 +645,8 @@ export function renderSniperTab(snap: Snapshot): string {
         id="btn-sniper-mode-web"
         class="sniper-mode-btn ${mode === "web" ? "sniper-mode-active" : ""}"
       >
-        <span>网页抢卡 · 路线 1（推荐）</span>
-        ${webActive ? `<span class="pulse-dot pulse-warn"></span>` : ""}
+        <span>网页抢卡（推荐）</span>
+        ${webActive || webPaused ? `<span class="pulse-dot pulse-warn"></span>` : ""}
       </button>
       <button
         type="button"
@@ -618,5 +659,5 @@ export function renderSniperTab(snap: Snapshot): string {
     </div>
   `;
 
-  return `${modeBar}${mode === "web" ? renderRoute1WebSniper(snap) : renderCliSniper(snap)}`;
+  return `${modeBar}${mode === "web" ? renderWebSniper(snap) : renderCliSniper(snap)}`;
 }

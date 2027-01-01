@@ -212,7 +212,7 @@ export function renderAccountDrawer(snap: Snapshot | null): string {
             <div class="tiny-label">若浏览器未自动打开，可复制下方链接：</div>
             <div class="auth-row">
               <input class="code-input url-readonly" type="text" readonly value="${escapeHtml(state.authUrl)}" />
-              <button id="btn-copy-auth-url" class="btn btn-secondary btn-sm">
+              <button data-copy-auth-url="1" class="btn btn-secondary btn-sm">
                 ${state.copiedKey === "auth_url" ? "已复制" : "复制"}
               </button>
             </div>

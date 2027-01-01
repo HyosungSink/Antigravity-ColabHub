@@ -18,11 +18,11 @@ outline: [2, 3]
 
 Antigravity-ColabHub 是一个运行在 Google Antigravity 中的 MCP 插件，提供一组工具和一个内置界面，用来管理 Google Colab 运行时、查看计算单元用量、运行远程代码或后台训练任务，以及通过 SSH 转发端口。
 
-它复用官方 `google-colab-cli` 的 OAuth 授权流程，不需要自己建 GCP 项目；OAuth 凭据和用户环境变量存在系统钥匙串（macOS Keychain / Windows 凭据管理器 / Linux Secret Service）中。
+它专为 **macOS** 打造，复用官方 `google-colab-cli` 的 OAuth 授权流程，不需要自己建 GCP 项目；OAuth 凭据和用户环境变量存在 macOS Keychain 中。
 
 ## 安装
 
-需要本地已安装 [Antigravity](https://antigravity.google/) 和 [`uv`](https://docs.astral.sh/uv/getting-started/installation/)。前端页面已经提前编译好放在仓库里，使用时不需要安装 Node.js。
+需要 macOS 上已安装 [Antigravity](https://antigravity.google/) 和 [`uv`](https://docs.astral.sh/uv/getting-started/installation/)。前端页面已经提前编译好放在仓库里，使用时不需要安装 Node.js。
 
 ```bash
 git clone https://github.com/HyosungSink/Antigravity-ColabHub.git ~/.gemini/config/plugins/colabhub
@@ -82,7 +82,7 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
   <a class="doc-card" href="/Antigravity-ColabHub/reference/mcp-tools">
     <span class="doc-card-kicker">Reference</span>
     <span class="doc-card-title">MCP 工具参考</span>
-    <p class="doc-card-desc">全部 38 个 MCP 工具的签名、参数表与权限范围说明。</p>
+    <p class="doc-card-desc">全部 39 个 MCP 工具的签名、参数表与权限范围说明。</p>
   </a>
 </div>
 

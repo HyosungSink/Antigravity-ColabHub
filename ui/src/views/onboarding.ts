@@ -41,7 +41,7 @@ export function renderOnboarding(snap?: Snapshot | null): string {
             <div class="tiny-label">若浏览器未自动打开，可复制下方链接：</div>
             <div class="auth-row">
               <input class="code-input url-readonly" type="text" readonly value="${escapeHtml(state.authUrl)}" id="auth-url-input" />
-              <button id="btn-copy-auth-url" class="btn btn-secondary btn-sm">
+              <button data-copy-auth-url="1" class="btn btn-secondary btn-sm">
                 ${state.copiedKey === "auth_url" ? "已复制" : "复制"}
               </button>
             </div>
@@ -52,6 +52,7 @@ export function renderOnboarding(snap?: Snapshot | null): string {
               class="code-input"
               type="text"
               placeholder="2. 粘贴 Google 页面返回的授权码"
+              value="${escapeHtml(state.authCodeDraft)}"
               autocomplete="off"
             />
             <button id="btn-complete-auth" class="btn btn-accent" ${state.authBusy ? "disabled" : ""}>

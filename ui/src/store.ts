@@ -15,6 +15,11 @@ export const state: AppState = {
   pollIntervalSeconds: 15,
   pollTimer: null,
   sniperPollTimer: null,
+  sniperPollBusy: false,
+  refreshEpoch: 0,
+  sniperPollEpoch: 0,
+  filesLoadEpoch: 0,
+  consolePollErrorStreak: 0,
   prefsInitialized: false,
 
   showSettings: false,
@@ -63,6 +68,7 @@ export const state: AppState = {
   detachedJobBusy: false,
   selectedDetachedJobId: null,
   detachedJobLogText: "",
+  detachedJobLineOffset: 0,
   detachedJobDetail: null,
   detachedHighlightLine: null,
   detachedAutoStopDraft: false,
@@ -98,8 +104,10 @@ export const state: AppState = {
   webSniperKeepPathsDraft: "",
   webSniperKeepLocalDraft: "",
   webSniperShowBridgeToken: false,
+  webBridgeSecrets: null,
 
   authUrl: null,
+  authCodeDraft: "",
   authBusy: false,
   authError: null,
 
@@ -140,6 +148,8 @@ export const state: AppState = {
 
   showBillingEditor: false,
   savingBillingDay: false,
+  billingDayDraft: 1,
+  billingGrantDraft: 200,
 
   consoleTarget: "auto:CPU",
   consoleCode:
@@ -185,13 +195,21 @@ export function isUserTyping(): boolean {
   const el = document.activeElement;
   if (!el) return false;
   const tag = el.tagName.toUpperCase();
-  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+  if (tag === "TEXTAREA" || tag === "SELECT") return true;
+  if (tag === "INPUT") {
+    const inp = el as HTMLInputElement;
+    if (inp.readOnly || inp.disabled) return false;
+    const t = (inp.type || "text").toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "reset", "file", "range"].includes(t);
+  }
+  return false;
 }
 
 export function formatLocalTime(iso: string | undefined | null): string {
   if (!iso) return "--:--:--";
   try {
     const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return iso;
     return d.toLocaleTimeString([], {
       hour: "2-digit",
       minute: "2-digit",
@@ -220,16 +238,6 @@ export function formatBytes(bytes: number | null | undefined): string {
 }
 
 export function getUpdateCommand(): string {
-  const ua = (navigator.userAgent || "").toLowerCase();
-  const plat = (
-    ((navigator as unknown as { userAgentData?: { platform?: string } }).userAgentData?.platform) ||
-    navigator.platform ||
-    ""
-  ).toLowerCase();
-  const isWin = plat.includes("win") || ua.includes("windows");
-  if (isWin) {
-    return 'git -C "$HOME\\.gemini\\config\\plugins\\colabhub" pull';
-  }
   return "git -C ~/.gemini/config/plugins/colabhub pull";
 }
 

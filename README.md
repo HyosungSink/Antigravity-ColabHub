@@ -10,7 +10,7 @@
 
 ## 主要功能
 
-- **官方 OAuth 与多账号管理**：复用 `google-colab-cli` 官方授权流程（不需要自建 GCP 项目），OAuth 凭据和用户环境变量加密存在系统钥匙串（macOS Keychain / Windows 凭据管理器 / Linux Secret Service），不暴露给模型。
+- **官方 OAuth 与多账号管理**：复用 `google-colab-cli` 官方授权流程（不需要自建 GCP 项目），OAuth 凭据和用户环境变量加密存在 macOS Keychain，不暴露给模型。
 - **用量监控与历史账单**：实时查看 CU 余额、每小时消耗速率、90 天滚动过期估算、GPU 显存/温度/利用率、GCP 机房区域与 90 分钟空闲倒计时，并持久化记录近 14 天活跃/闲置消耗趋势。
 - **自动关机与费用上限**：可在 Colab 虚拟机内运行自动关机脚本（定时、闲置、支持 `+2h` 续期，关电脑依然生效），搭配单次消费上限、余额下限与停机前自动备份到 Drive 或本机目录。
 - **交互控制台、后台任务与文件管理**：支持短脚本实时输出/中断/图表预览、`.ipynb` 逐格运行写回、文件与整目录上传下载、Google Drive 挂载及 FUSE 假死重挂；长时间训练支持后台运行并在本地解析 tqdm 进度、ETA、Loss 曲线和报错行。
@@ -18,9 +18,9 @@
 - **SSH 与本地端口转发**：基于 OpenSSH `ControlMaster` 单连接复用，转发 TensorBoard (`6006`)、Gradio (`7860`)、vLLM (`8000`)、ComfyUI (`8188`) 等端口或直接 `ssh` 登录，自动管理 Ed25519 密钥。
 - **代理、保活与热重载**：纯 Python 标准库实现 HTTP/HTTPS/SOCKS5/WebSocket 代理转发（自动识别 TUN、系统代理和本机常见代理端口，支持备用代理切换）；支持 4 分钟静默保活、关闭 IDE 后继续运行的独立后台进程，以及 SHA-256 校验更新与热重载。
 
-## 安装
+## 安装（macOS）
 
-需要提前安装 [Antigravity](https://antigravity.google/) 和 [`uv`](https://docs.astral.sh/uv/getting-started/installation/)。前端面板已经预编译在 `ui/dist/dashboard.html`，普通使用无需 Node.js。
+仅支持 **macOS**，需要提前安装 [Antigravity](https://antigravity.google/) 和 [`uv`](https://docs.astral.sh/uv/getting-started/installation/)。前端面板已经预编译在 `ui/dist/dashboard.html`，普通使用无需 Node.js。
 
 ```bash
 git clone https://github.com/HyosungSink/Antigravity-ColabHub.git ~/.gemini/config/plugins/colabhub
@@ -29,7 +29,7 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 
 安装后在 Antigravity 侧边栏或右侧栏打开 **ColabHub**，点击「打开 Google 授权页」勾选「全选」完成登录即可使用。
 
-## MCP 工具（32 个 Agent 工具 + 6 个仅面板工具）
+## MCP 工具（32 个 Agent 工具 + 7 个仅面板工具）
 
 | 分类 | 工具 |
 | :--- | :--- |
@@ -41,7 +41,7 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 | 代码执行与安装 | `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages` |
 | 文件与 Google Drive | `mount_colab_drive`, `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file` |
 | 实例管理 | `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url` |
-| 仅面板内部工具（`app`） | `app_auth`, `app_secrets`, `app_settings`, `app_proxy`, `app_console_job`, `app_upload_file` |
+| 仅面板内部工具（`app`） | `app_auth`, `app_secrets`, `app_settings`, `app_proxy`, `app_web_bridge`, `app_console_job`, `app_upload_file` |
 
 详细参数说明见 [MCP 工具参考](https://hyosungsink.github.io/Antigravity-ColabHub/reference/mcp-tools)。
 

@@ -4,6 +4,7 @@
 
 | 组件 | 要求 | 说明 |
 | :--- | :--- | :--- |
+| 系统 | macOS | 凭据存储在 macOS Keychain，代理与通知直接调用系统能力 |
 | Antigravity | 支持 MCP App | 在侧边栏或右侧辅助栏加载插件面板 |
 | `uv` | >= 0.4 | 用来创建和管理 Python 3.12+ 虚拟环境，[安装说明](https://docs.astral.sh/uv/getting-started/installation/) |
 | OpenSSH | 系统自带 | 仅在使用 SSH 登录或端口转发时需要 |
@@ -13,19 +14,10 @@
 
 ## 1. 下载插件并安装依赖
 
-::: code-group
-
-```bash [macOS / Linux]
+```bash
 git clone https://github.com/HyosungSink/Antigravity-ColabHub.git ~/.gemini/config/plugins/colabhub
 uv --directory ~/.gemini/config/plugins/colabhub/server sync
 ```
-
-```powershell [Windows (PowerShell)]
-git clone https://github.com/HyosungSink/Antigravity-ColabHub.git "$env:USERPROFILE\.gemini\config\plugins\colabhub"
-uv --directory "$env:USERPROFILE\.gemini\config\plugins\colabhub\server" sync
-```
-
-:::
 
 Antigravity 会读取 `~/.gemini/config/plugins/colabhub/plugin.json` 并自动加载 `colabhub_hub` 服务。
 
@@ -36,7 +28,7 @@ Antigravity 会读取 `~/.gemini/config/plugins/colabhub/plugin.json` 并自动�
 3. 在权限确认页面勾选 **全选**，继续后复制页面给出的授权码。
 4. 回到面板，把授权码粘贴进输入框并点击 **完成授权**。
 
-OAuth 凭据保存在系统钥匙串（macOS Keychain / Windows 凭据管理器 / Linux Secret Service）中，不会以明文写进配置文件，也不会传给 AI 模型。
+OAuth 凭据保存在 macOS Keychain 中，不会以明文写进配置文件，也不会传给 AI 模型。
 
 ## 3. 检查代理（如有需要）
 

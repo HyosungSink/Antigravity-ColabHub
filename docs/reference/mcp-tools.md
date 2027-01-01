@@ -1,6 +1,6 @@
 # MCP 工具参考
 
-`colabhub_hub` 服务共注册了 **38 个 MCP 工具**：32 个供 Agent 和面板共同使用（`["model", "app"]`），6 个仅限面板内部使用（`["app"]`）。
+`colabhub_hub` 服务共注册了 **39 个 MCP 工具**：32 个供 Agent 和面板共同使用（`["model", "app"]`），7 个仅限面板内部使用（`["app"]`）。
 
 ::: info 工具前缀
 在 Antigravity 中调用时，工具名会自动加上服务前缀 `colabhub_hub_`（最长 36 字符，满足 64 字符限制）。下面统一列出注册时的短名称。
@@ -91,7 +91,7 @@
 ## 自动抢卡
 
 ### `colab_web_sniper` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">colab_web_sniper(action="status", accelerator="A100", fallback_accelerators="", high_mem=False, min_vram_gb=0.0, auto_reject_low_vram=False, poll_interval=8, extension_interval=30, account="", session_name="", start_at="", init_script="", max_runtime_minutes=None, idle_stop_minutes=None, spending_cap_cu=None, keep_paths="", keep_local_dir="")</div>
+<div class="api-sig">colab_web_sniper(action="status", accelerator="A100", fallback_accelerators="", high_mem=False, min_vram_gb=0.0, auto_reject_low_vram=False, poll_interval=8, extension_interval=30, account="", session_name="", start_at="", init_script="", max_runtime_minutes=None, idle_stop_minutes=None, spending_cap_cu=None, keep_paths="", keep_dest_dir="", keep_local_dir="")</div>
 
 管理浏览器抢卡监听和本地 `127.0.0.1` Webhook / Chrome 扩展桥接。
 
@@ -137,7 +137,7 @@
 
 | 工具名 | 主要参数 | 说明 |
 | :--- | :--- | :--- |
-| `create_colab_runtime` | `accelerator="CPU", high_mem=False, name="", work_dir="/content", packages=None, env=None, startup_code="", probe_specs=True` | 申请新实例、初始化内核并探测硬件信息 |
+| `create_colab_runtime` | `accelerator="CPU", name="", high_mem=False, init_kernel=True, work_dir="", packages=None, env=None, startup_code="", account=""` | 申请新实例、初始化内核并探测硬件信息 |
 | `inspect_colab_runtime` | `session="", account=""` | 探测 GPU 型号/显存/温度/利用率、内存、磁盘、GCP 区域和 CUDA/PyTorch 版本 |
 | `stop_colab_runtime` | `endpoint_or_name, account=""` | 停止并释放实例，同步结算账单并清理关联看门狗和 SSH 隧道 |
 | `restart_colab_kernel` | `session="", account=""` | 重启远端 Python 内核（保留虚拟机和磁盘文件） |
@@ -146,22 +146,23 @@
 | `run_colab_code` | `code="", file_path="", session="", accelerator="", auto_create=True, auto_stop=False, timeout=180, save_images_dir="", env=None` | 同步执行 Python/IPython 代码或本地 `.py` 文件 |
 | `run_colab_shell` | `command, session="", accelerator="", auto_create=True, auto_stop=False, timeout=180, cwd=""` | 同步执行远端 Bash 命令 |
 | `run_colab_notebook` | `notebook_path, in_place=True, output_path="", cell_indices=None, stop_on_error=True, auto_stop=False` | 逐格运行本地 `.ipynb` 并写回输出 |
-| `install_colab_packages` | `packages, requirements_file="", session="", timeout=300` | 安装 Python 包（优先使用 `uv pip`） |
-| `colab_list_files` | `remote_path="/content", session=""` | 列出远端目录内容 |
-| `colab_upload_file` | `local_path, remote_dir="/content", session=""` | 上传本地文件或目录 |
-| `colab_download_file` | `remote_path, local_path="", session=""` | 下载远端文件或目录（目录自动打包） |
-| `colab_delete_file` | `remote_path, session=""` | 删除远端文件 |
+| `install_colab_packages` | `packages=None, requirements_file="", session="", timeout=300` | 安装 Python 包（优先使用 `uv pip`） |
+| `colab_list_files` | `path="/content", session="", account=""` | 列出远端目录内容 |
+| `colab_upload_file` | `local_path, remote_path="", session="", account=""` | 上传本地文件或目录 |
+| `colab_download_file` | `remote_path, local_path="", session="", account=""` | 下载远端文件或目录（目录自动打包） |
+| `colab_delete_file` | `remote_path, session="", account=""` | 删除远端文件 |
 | `mount_colab_drive` | `action="start"\|"confirm"\|"status"\|"cancel"\|"heal", session="", job_id="", mount_path="/content/drive"` | 挂载 Google Drive，或用 `action="heal"` 修复失效的 FUSE 挂载 |
 
 ## 仅面板可用工具（App Only）
 
-以下 6 个工具只暴露给面板前端，不会出现在模型的工具列表中：
+以下 7 个工具只暴露给面板前端，不会出现在模型的工具列表中：
 
 | 工具名 | 说明 |
 | :--- | :--- |
 | `app_auth` <span class="api-badge api-badge-app">App Only</span> | OAuth 授权流程、账号重命名与退出登录 |
 | `app_secrets` <span class="api-badge api-badge-app">App Only</span> | 读写系统钥匙串里的用户环境变量 |
 | `app_settings` <span class="api-badge api-badge-app">App Only</span> | 修改偏好设置、费用默认值、检查与安装插件更新 |
-| `app_proxy` <span class="api-badge api-badge-app">App Only</span> | 扫描本地代理、测试连通、保存代理配置 |
+| `app_proxy` <span class="api-badge api-badge-app">App Only</span> | 扫描本地代理、读取带认证代理原值、测试连通、保存代理配置 |
+| `app_web_bridge` <span class="api-badge api-badge-app">App Only</span> | 获取或轮换本地 Web Bridge 完整鉴权 Token 与 Webhook URL |
 | `app_console_job` <span class="api-badge api-badge-app">App Only</span> | 面板控制台流式输出的启动、轮询和中断 |
 | `app_upload_file` <span class="api-badge api-badge-app">App Only</span> | 面板文件选择器上传小文件（20MB 以内） |

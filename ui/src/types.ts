@@ -351,7 +351,7 @@ export interface WebSniperInfo {
   bridge_port: number;
   bridge_url: string;
   webhook_url: string;
-  bridge_token: string;
+  bridge_token?: string;
   bridge_token_masked: string;
   extension_dir: string;
   extension_connected: boolean;
@@ -433,6 +433,7 @@ export interface ProxyStateInfo {
   proxy_display_url: string;
   proxy_fallback_urls?: string;
   proxy_fallback_display_urls?: string[];
+  has_proxy_credentials?: boolean;
   unhealthy_proxies?: Array<{ display_url: string; cooldown_remaining_sec: number }>;
   proxy_bypass: string;
   proxy_auto_discover?: boolean;
@@ -609,6 +610,11 @@ export interface AppState {
   pollIntervalSeconds: number;
   pollTimer: number | null;
   sniperPollTimer: number | null;
+  sniperPollBusy: boolean;
+  refreshEpoch: number;
+  sniperPollEpoch: number;
+  filesLoadEpoch: number;
+  consolePollErrorStreak: number;
   prefsInitialized: boolean;
 
   showSettings: boolean;
@@ -660,6 +666,7 @@ export interface AppState {
   detachedJobBusy: boolean;
   selectedDetachedJobId: string | null;
   detachedJobLogText: string;
+  detachedJobLineOffset: number;
   detachedJobDetail: DetachedJobItem | null;
   detachedHighlightLine: number | null;
   detachedAutoStopDraft: boolean;
@@ -697,8 +704,14 @@ export interface AppState {
   webSniperKeepPathsDraft: string;
   webSniperKeepLocalDraft: string;
   webSniperShowBridgeToken: boolean;
+  webBridgeSecrets: {
+    bridge_url: string;
+    bridge_token: string;
+    webhook_url: string;
+  } | null;
 
   authUrl: string | null;
+  authCodeDraft: string;
   authBusy: boolean;
   authError: string | null;
 
@@ -739,6 +752,8 @@ export interface AppState {
 
   showBillingEditor: boolean;
   savingBillingDay: boolean;
+  billingDayDraft: number;
+  billingGrantDraft: number;
 
   consoleTarget: string;
   consoleCode: string;

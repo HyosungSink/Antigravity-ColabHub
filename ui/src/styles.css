@@ -132,7 +132,7 @@ html, body {
 /* Segmented Tabs */
 .tab-bar {
   display: grid;
-  grid-template-columns: 1fr 1fr;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 4px;
   padding: 3px;
   border-radius: 10px;
@@ -1850,7 +1850,7 @@ html, body {
 
 .account-drawer {
   margin-bottom: 10px;
-  border-color: var(--accent-border);
+  border-color: var(--accent);
 }
 
 .account-list {
@@ -1873,7 +1873,7 @@ html, body {
 }
 
 .account-row-active {
-  border-color: var(--accent-border);
+  border-color: var(--accent);
   background: var(--accent-soft);
 }
 
@@ -1964,7 +1964,7 @@ html, body {
   margin-top: 8px;
   border-radius: 9px;
   background: var(--accent-soft);
-  border: 1px solid var(--accent-border);
+  border: 1px solid var(--accent);
 }
 
 .drive-mount-text {
@@ -1994,7 +1994,7 @@ html, body {
   gap: 8px;
   padding: 8px 10px;
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   background: var(--surface-2, rgba(128, 128, 128, 0.06));
 }
 
@@ -2012,7 +2012,7 @@ html, body {
   gap: 6px;
   padding: 4px 10px;
   border-radius: 999px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   font: inherit;
   font-size: 11.5px;
   font-weight: 600;
@@ -2028,19 +2028,19 @@ html, body {
 
 .ka-capsule.ka-off {
   background: transparent;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .meta-chip-btn {
   cursor: pointer;
   background: transparent;
   font: inherit;
-  color: var(--muted);
+  color: var(--text-secondary);
 }
 
 .meta-chip-btn:hover {
   border-color: var(--accent, #3b82f6);
-  color: var(--text);
+  color: var(--text-primary);
 }
 
 .meta-chip-ka {
@@ -2067,7 +2067,7 @@ html, body {
   gap: 8px;
   padding: 10px 12px;
   border-radius: 10px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   background: var(--surface-2, rgba(128, 128, 128, 0.06));
 }
 
@@ -2101,7 +2101,7 @@ html, body {
   padding: 10px;
   border-radius: 8px;
   background: var(--code-bg, rgba(0, 0, 0, 0.25));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
   font-size: 11.5px;
   line-height: 1.45;
@@ -2113,7 +2113,7 @@ html, body {
 }
 
 .sniper-log-time {
-  color: var(--muted);
+  color: var(--text-secondary);
   flex-shrink: 0;
 }
 
@@ -2131,7 +2131,7 @@ html, body {
   padding: 6px 10px;
   border-radius: 8px;
   background: var(--surface-2, rgba(128, 128, 128, 0.07));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
 }
 
 .proxy-cands {
@@ -2159,7 +2159,7 @@ html, body {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--surface-2, rgba(128, 128, 128, 0.06));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2175,7 +2175,7 @@ html, body {
 
 .p0-drawer {
   padding-top: 8px;
-  border-top: 1px dashed var(--border);
+  border-top: 1px dashed var(--border-primary);
   display: flex;
   flex-direction: column;
   gap: 8px;
@@ -2211,12 +2211,12 @@ html, body {
 }
 
 .ssh-cmd-pre {
-  font-family: var(--font-mono);
+  font-family: var(--mono);
   font-size: 11px;
   padding: 8px 10px;
   border-radius: 6px;
   background: var(--bg-tertiary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   overflow-x: auto;
   white-space: pre-wrap;
   word-break: break-all;
@@ -2236,7 +2236,7 @@ html, body {
 .djob-row {
   padding: 10px 12px;
   border-radius: 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   background: var(--surface-2, rgba(128, 128, 128, 0.05));
   display: flex;
   flex-direction: column;
@@ -2250,7 +2250,7 @@ html, body {
 .djob-detail-panel {
   margin-top: 10px;
   padding-top: 10px;
-  border-top: 1px solid var(--border);
+  border-top: 1px solid var(--border-primary);
   display: flex;
   flex-direction: column;
   gap: 10px;
@@ -2260,7 +2260,7 @@ html, body {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-tertiary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
 }
 
 .loss-chart-svg {
@@ -2277,7 +2277,7 @@ html, body {
 
 .djob-err-btn {
   text-align: left;
-  font-family: var(--font-mono);
+  font-family: var(--mono);
   font-size: 11px;
   padding: 4px 8px;
   border-radius: 6px;
@@ -2291,9 +2291,9 @@ html, body {
   max-height: 260px;
   overflow: auto;
   border-radius: 8px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   background: var(--bg-tertiary);
-  font-family: var(--font-mono);
+  font-family: var(--mono);
   font-size: 11px;
   line-height: 1.45;
   padding: 6px 0;
@@ -2338,7 +2338,7 @@ html, body {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--surface-2, rgba(128, 128, 128, 0.06));
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
 }
 
 .ledger-kpi-val {
@@ -2351,7 +2351,7 @@ html, body {
   padding: 8px 10px;
   border-radius: 8px;
   background: var(--bg-tertiary);
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   margin-bottom: 8px;
 }
 
@@ -2376,7 +2376,7 @@ html, body {
   gap: 6px;
   padding: 6px 10px;
   border-radius: 7px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   font-size: 12px;
 }
 
@@ -2394,7 +2394,7 @@ html, body {
   gap: 8px;
   padding: 6px 10px;
   border-radius: 7px;
-  border: 1px solid var(--border);
+  border: 1px solid var(--border-primary);
   background: var(--surface-2, rgba(128, 128, 128, 0.05));
 }
 
@@ -2405,7 +2405,7 @@ html, body {
   padding: 4px;
   margin-bottom: 12px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle, var(--border));
+  border: 1px solid var(--border-subtle);
   background: var(--bg-secondary);
 }
 
@@ -2425,7 +2425,7 @@ html, body {
 
 .sniper-mode-btn.sniper-mode-active {
   background: var(--bg-primary);
-  border-color: var(--border-subtle, var(--border));
+  border-color: var(--border-subtle);
   color: var(--text-primary);
   font-weight: 600;
 }
@@ -2437,7 +2437,7 @@ html, body {
   padding: 10px 12px;
   margin: 10px 0 12px;
   border-radius: 8px;
-  border: 1px solid var(--border-subtle, var(--border));
+  border: 1px solid var(--border-subtle);
   background: var(--bg-secondary);
 }
 
@@ -2472,7 +2472,7 @@ html, body {
   font-size: 11.5px;
   padding: 4px 8px;
   border-radius: 5px;
-  border: 1px solid var(--border-subtle, var(--border));
+  border: 1px solid var(--border-subtle);
   background: var(--bg-primary);
   color: var(--text-primary);
   overflow: hidden;

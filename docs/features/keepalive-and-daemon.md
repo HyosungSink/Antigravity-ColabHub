@@ -22,8 +22,8 @@ colab_daemon(action="start")
 
 说明：
 
-- 以独立会话启动（macOS / Linux 使用 `start_new_session=True`，Windows 使用 `DETACHED_PROCESS`），不受 Antigravity 关闭影响；
-- 通过 `<data_dir>/daemon.lock` 文件锁（POSIX `flock` / Windows `msvcrt.locking`）保证同一时间只跑一个实例；
+- 通过双重 fork 以独立会话启动（`start_new_session=True`），不受 Antigravity 关闭影响且不会残留僵尸进程；
+- 通过 `<data_dir>/daemon.lock` 文件锁（`flock`）保证同一时间只跑一个实例；
 - 独立后台进程运行期间，MCP 进程内的定时器会自动跳过重复巡检，避免重复发请求（手动点击「立即保活」不受影响）；
 - 连续 3 轮（约 12 分钟）检测到 0 台活跃实例时会自动退出并清理 PID 文件，不会一直留在后台占内存。
 

@@ -13,7 +13,7 @@ ColabHub 内部启动一个只监听 `127.0.0.1` 的本地回环代理（带随�
 | 1 | `powertools` | 检测到 `agy-powertools` 启用了免 TUN 代理（同时读取其配置和环境变量） | 沿用其配置（如果 `proxyEnabled: false`，会忽略残留环境变量） |
 | 2 | `env` | 进程启动前已设置 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 沿用环境变量 |
 | 3 | `self` | 在设置页手动开启了独立代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`） | 尝试备用代理列表；全部不可用时报错（HTTP 502），不会偷偷切直连 |
-| 4 | `system` | 读取到系统代理（macOS `scutil --proxy` / Windows 注册表 / Linux `gsettings` / WSL） | 代理退出后清除缓存并回退直连 |
+| 4 | `system` | 读取到 macOS 系统代理（`scutil --proxy`） | 代理退出后清除缓存并回退直连 |
 | 5 | `auto_local` | 既没开 TUN 也没开系统代理，且开启了「自动发现本机代理端口」：扫描 `7897 / 7890 / 10808 / 10809 / 1080 / 20171` 并测试连通性 | 仅在内存中生效，代理关闭后自动回退直连 |
 | 6 | `direct` | 检测到系统 TUN 路由（如 macOS `utun5`），或手动关闭了自动发现 | 直接由系统网络栈发包 |
 

@@ -258,7 +258,7 @@ function renderFileBrowserCard(snap: Snapshot): string {
               id="files-local-path-input"
               class="code-input"
               type="text"
-              placeholder="输入本机文件或文件夹绝对路径，如 D:\\data\\train.csv"
+              placeholder="输入本机文件或文件夹绝对路径，如 /Users/you/data/train.csv"
               value="${escapeHtml(state.filesLocalUploadDraft)}"
               ${state.filesUploading ? "disabled" : ""}
             />
@@ -471,7 +471,9 @@ function renderDetachedJobsCard(snap: Snapshot): string {
   if (selected) {
     const tel = selected.telemetry;
     const errSet = new Set((tel?.error_lines || []).map((e) => e.line));
-    const lines = (state.detachedJobLogText || "").split("\n");
+    const normLog = (state.detachedJobLogText || "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+    const lines = normLog.split("\n");
+    const baseOffset = state.detachedJobLineOffset || 0;
     const errJumpHtml =
       tel?.error_lines && tel.error_lines.length > 0
         ? `
@@ -488,11 +490,11 @@ function renderDetachedJobsCard(snap: Snapshot): string {
         `
         : "";
     const logLinesHtml =
-      lines.length > 0 && state.detachedJobLogText
+      lines.length > 0 && normLog
         ? `<div id="djob-log-box" class="djob-log-box">
             ${lines
               .map((ln, idx) => {
-                const lno = idx + 1;
+                const lno = baseOffset + idx + 1;
                 const isErr = errSet.has(lno);
                 const isJump = state.detachedHighlightLine === lno;
                 return `<div id="djob-ln-${lno}" class="djob-log-line ${isErr ? "is-error-line" : ""} ${isJump ? "is-jump-target" : ""}"><span class="djob-ln">${lno}</span><span>${escapeHtml(ln)}</span></div>`;

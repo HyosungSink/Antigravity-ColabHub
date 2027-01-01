@@ -28,7 +28,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.0.0" }, {});
+const app = new App({ name: "ColabHub", version: "1.2.0" }, {});
 
 function showToast(msg: string, type: "info" | "error" | "success" = "info") {
   state.toastMessage = msg;
@@ -36,9 +36,78 @@ function showToast(msg: string, type: "info" | "error" | "success" = "info") {
   if (state.toastTimer !== null) window.clearTimeout(state.toastTimer);
   state.toastTimer = window.setTimeout(() => {
     state.toastMessage = null;
-    render();
+    state.toastTimer = null;
+    if (isUserTyping()) {
+      document.querySelector(".toast")?.remove();
+    } else {
+      render();
+    }
   }, 5500);
-  render();
+  if (isUserTyping()) {
+    const existing = document.querySelector(".toast");
+    if (existing) {
+      existing.className = `toast toast-${type}`;
+      existing.textContent = msg;
+    } else {
+      const shell = document.querySelector(".shell");
+      if (shell) {
+        const div = document.createElement("div");
+        div.className = `toast toast-${type}`;
+        div.textContent = msg;
+        shell.insertBefore(div, shell.children[1] || null);
+      }
+    }
+  } else {
+    render();
+  }
+}
+
+async function openExternalLink(url: string, copyFallbackKey?: string) {
+  if (!url) return;
+  try {
+    const caps = app.getHostCapabilities();
+    if (caps?.openLinks !== false) {
+      await app.openLink({ url });
+      return;
+    }
+  } catch {
+    // Fall through to clipboard copy fallback (common for 127.0.0.1 forwarded ports)
+  }
+  await copyText(url, copyFallbackKey || `link:${url}`);
+  showToast(`未能直接拉起浏览器，已复制链接：${url}`, "info");
+}
+
+async function ensureWebBridgeSecrets(forceRotate = false): Promise<{
+  bridge_url: string;
+  bridge_token: string;
+  webhook_url: string;
+} | null> {
+  if (!forceRotate && state.webBridgeSecrets?.bridge_token) {
+    return state.webBridgeSecrets;
+  }
+  try {
+    const res = await app.callServerTool({
+      name: "app_web_bridge",
+      arguments: { action: forceRotate ? "rotate_token" : "credentials" },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false || !sc?.credentials) {
+      showToast(sc?.error || "获取本地桥接凭据失败", "error");
+      return null;
+    }
+    state.webBridgeSecrets = {
+      bridge_url: String(sc.credentials.bridge_url || ""),
+      bridge_token: String(sc.credentials.bridge_token || ""),
+      webhook_url: String(sc.credentials.webhook_url || ""),
+    };
+    if (sc.snapshot) {
+      applySnapshotFromResult(res);
+    }
+    return state.webBridgeSecrets;
+  } catch (err: any) {
+    showToast(`获取本地桥接凭据失败: ${err?.message || err}`, "error");
+    return null;
+  }
 }
 
 async function copyText(text: string, key: string) {
@@ -112,9 +181,12 @@ function syncSniperPolling() {
 }
 
 async function pollSniperStatus() {
+  if (state.sniperPollBusy) return;
+  const snap = state.currentSnapshot;
+  if (!snap) return;
+  const myEpoch = ++state.sniperPollEpoch;
+  state.sniperPollBusy = true;
   try {
-    const snap = state.currentSnapshot;
-    if (!snap) return;
     let shouldRender = false;
 
     if (snap.sniper?.running) {
@@ -122,6 +194,7 @@ async function pollSniperStatus() {
         name: "colab_sniper_status",
         arguments: {},
       });
+      if (myEpoch !== state.sniperPollEpoch) return;
       const sc: any = res.structuredContent;
       if (sc?.sniper && state.currentSnapshot) {
         const wasRunning = Boolean(state.currentSnapshot.sniper?.running);
@@ -144,10 +217,15 @@ async function pollSniperStatus() {
         name: "colab_web_sniper",
         arguments: { action: "status" },
       });
+      if (myEpoch !== state.sniperPollEpoch) return;
       const wsc: any = wres.structuredContent;
       if (wsc?.web_sniper && state.currentSnapshot) {
         const wasWatching = Boolean(state.currentSnapshot.web_sniper?.watching);
+        const wasPaused = Boolean(state.currentSnapshot.web_sniper?.paused_human);
         state.currentSnapshot.web_sniper = wsc.web_sniper;
+        if (!wasPaused && wsc.web_sniper.paused_human) {
+          showToast("Colab 网页端需要人工验证，请切换到 Chrome 处理后继续", "error");
+        }
         if (wasWatching && !wsc.web_sniper.watching && wsc.web_sniper.adopted_runtime) {
           showToast(
             `网页抢卡已自动接管：${wsc.web_sniper.adopted_runtime.hardware} (${wsc.web_sniper.adopted_runtime.session})`,
@@ -167,6 +245,8 @@ async function pollSniperStatus() {
     }
   } catch {
     // ignore transient poll errors
+  } finally {
+    state.sniperPollBusy = false;
   }
 }
 
@@ -204,7 +284,7 @@ function openSettingsDrawer() {
   state.settingsPricingUrlDraft = prefs?.pricing_url || "";
   state.settingsIdleAlertDraft = prefs?.idle_alert_minutes ?? 20;
   state.settingsLowBalanceDraft = prefs?.low_balance_threshold ?? 20;
-  state.settingsBalanceFloorDraft = prefs?.balance_floor_cu ?? 0;
+  state.settingsBalanceFloorDraft = snap?.watchdog?.balance_floor_cu ?? prefs?.balance_floor_cu ?? 0;
   state.settingsSpendingCapDraft = prefs?.default_spending_cap_cu ?? 0;
   state.settingsKeepPathsDraft = prefs?.default_keep_paths ?? "";
   state.settingsKeepDestDraft =
@@ -212,8 +292,8 @@ function openSettingsDrawer() {
   state.settingsKeepLocalDirDraft = prefs?.default_keep_local_dir ?? "";
   state.settingsHistoryLimitDraft = prefs?.console_history_limit ?? 10;
   state.proxyEnabledDraft = proxy?.proxy_enabled ?? prefs?.proxy_enabled ?? false;
-  state.proxyUrlDraft = proxy?.proxy_url ?? prefs?.proxy_url ?? "";
-  state.proxyFallbackDraft = proxy?.proxy_fallback_urls ?? prefs?.proxy_fallback_urls ?? "";
+  state.proxyUrlDraft = proxy?.proxy_url ?? "";
+  state.proxyFallbackDraft = proxy?.proxy_fallback_urls ?? "";
   state.proxyBypassDraft = proxy?.proxy_bypass ?? prefs?.proxy_bypass ?? "localhost,127.0.0.1,::1";
   state.proxyAutoDiscoverDraft = proxy?.proxy_auto_discover ?? prefs?.proxy_auto_discover ?? true;
   state.proxyTestMessage = null;
@@ -221,14 +301,39 @@ function openSettingsDrawer() {
   state.confirmingSignOut = false;
   state.showSettings = true;
   render();
+
+  // If proxy credentials exist, load raw URLs via App-Only tool so the user can edit without seeing ***@
+  if (proxy?.has_proxy_credentials) {
+    void app
+      .callServerTool({ name: "app_proxy", arguments: { action: "get_raw" } })
+      .then((res) => {
+        const rawProxy = (res.structuredContent as any)?.proxy;
+        if (rawProxy && state.showSettings && !isUserTyping()) {
+          state.proxyUrlDraft = rawProxy.proxy_url ?? state.proxyUrlDraft;
+          state.proxyFallbackDraft = rawProxy.proxy_fallback_urls ?? state.proxyFallbackDraft;
+          render();
+        }
+      })
+      .catch(() => {});
+  }
+}
+
+function closeSettingsDrawer() {
+  state.showSettings = false;
+  state.secretValueDraft = "";
+  render();
 }
 
 function shouldSkipSilentRender(): boolean {
-  if (!state.currentSnapshot?.cloud.authenticated) return false;
+  // Always respect active user typing (including unauthenticated OAuth code input & billing editor!)
+  if (isUserTyping()) return true;
+  if (!state.currentSnapshot?.cloud.authenticated) {
+    return Boolean(state.authCodeDraft.trim());
+  }
   return (
-    isUserTyping() ||
     state.showSettings ||
     state.showAccountDrawer ||
+    state.showBillingEditor ||
     (state.activeTab === "console" && !state.toastMessage)
   );
 }
@@ -251,6 +356,11 @@ function applySnapshotFromResult(result: any, silent = false) {
   const snap = sc?.snapshot || (sc?.cloud ? sc : null);
   if (!snap) return;
 
+  // Invalidate any stale in-flight silent refresh / sniper poll
+  if (!silent) {
+    state.refreshEpoch++;
+    state.sniperPollEpoch++;
+  }
   state.currentSnapshot = snap as Snapshot;
   syncPreferencesFromSnapshot(state.currentSnapshot);
   if (state.currentSnapshot.notice) {
@@ -259,6 +369,7 @@ function applySnapshotFromResult(result: any, silent = false) {
   }
   if (state.currentSnapshot.cloud.authenticated && !state.showAddAccountForm) {
     state.authUrl = null;
+    state.authCodeDraft = "";
     state.authError = null;
   }
   syncConsoleTarget(state.currentSnapshot);
@@ -290,28 +401,35 @@ function applySnapshotFromResult(result: any, silent = false) {
 
 async function refreshNow(silent = false) {
   if (state.isRefreshing) return;
+  const myEpoch = ++state.refreshEpoch;
   state.isRefreshing = true;
   if (!silent) render();
+  let rendered = false;
   try {
     const res = await app.callServerTool({
       name: "get_colab_status",
       arguments: silent ? {} : { all_accounts: true },
     });
+    if (myEpoch !== state.refreshEpoch) return;
     if (res.isError) {
       if (!silent) showToast("刷新失败，请稍后重试", "error");
     } else {
+      state.isRefreshing = false;
       applySnapshotFromResult(res, silent);
+      rendered = true;
     }
   } catch (err: any) {
-    if (!silent) {
+    if (myEpoch === state.refreshEpoch && !silent) {
       showToast(`刷新失败: ${err?.message || err}`, "error");
     }
   } finally {
     state.isRefreshing = false;
-    if (silent && shouldSkipSilentRender()) {
-      updateSyncTimeLabel();
-    } else {
-      render();
+    if (!rendered) {
+      if (silent && shouldSkipSilentRender()) {
+        updateSyncTimeLabel();
+      } else {
+        render();
+      }
     }
   }
 }
@@ -421,6 +539,7 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
     return;
   }
   const nextPath = path || state.filesPath || "/content";
+  const myEpoch = ++state.filesLoadEpoch;
   state.filesLoading = true;
   state.filesError = null;
   state.confirmingDeleteFile = null;
@@ -432,6 +551,7 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
       name: "colab_list_files",
       arguments: { path: nextPath, session: targetSession },
     });
+    if (myEpoch !== state.filesLoadEpoch) return;
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       state.filesError = sc?.error || "读取云端文件列表失败";
@@ -441,11 +561,14 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
       state.filesEntries = Array.isArray(sc?.entries) ? sc.entries : [];
     }
   } catch (err: any) {
+    if (myEpoch !== state.filesLoadEpoch) return;
     state.filesError = `读取云端文件列表失败: ${err?.message || err}`;
     state.filesEntries = [];
   } finally {
-    state.filesLoading = false;
-    render();
+    if (myEpoch === state.filesLoadEpoch) {
+      state.filesLoading = false;
+      render();
+    }
   }
 }
 
@@ -645,9 +768,9 @@ async function handleWatchdogAction(
 
 async function handleStartDetachedJob() {
   if (state.detachedJobBusy) return;
-  const code = state.consoleCode.trim();
-  if (!code) {
-    showToast("请先输入要在后台脱钩运行的代码", "error");
+  const raw = state.consoleCode.trim();
+  if (!raw) {
+    showToast("请先输入要在后台运行的代码或 Shell 命令", "error");
     return;
   }
   state.detachedJobBusy = true;
@@ -655,9 +778,26 @@ async function handleStartDetachedJob() {
   try {
     const isSession = state.consoleTarget.startsWith("session:");
     const args: Record<string, unknown> = {
-      code,
       auto_stop_on_complete: state.detachedAutoStopDraft,
     };
+    // Detect %%bash / %%sh magic or all-`!cmd` lines and route to Bash `command` instead of Python `code`
+    const lines = raw.split(/\r?\n/);
+    if (/^%%(?:bash|sh)\b/i.test(lines[0].trim())) {
+      args.command = lines.slice(1).join("\n").trim();
+    } else if (
+      lines.every((ln) => {
+        const t = ln.trim();
+        return !t || t.startsWith("!");
+      }) &&
+      lines.some((ln) => ln.trim().startsWith("!"))
+    ) {
+      args.command = lines
+        .map((ln) => (ln.trim().startsWith("!") ? ln.trim().slice(1).trim() : ""))
+        .filter(Boolean)
+        .join("\n");
+    } else {
+      args.code = raw;
+    }
     if (isSession) {
       args.session = state.consoleTarget.slice("session:".length);
       args.auto_create = false;
@@ -675,6 +815,7 @@ async function handleStartDetachedJob() {
         state.selectedDetachedJobId = sc.job.job_id;
         state.detachedJobDetail = sc.job;
         state.detachedJobLogText = "";
+        state.detachedJobLineOffset = 0;
       }
     }
   } catch (err: any) {
@@ -702,6 +843,7 @@ async function handlePollDetachedJob(jobId: string) {
     } else {
       state.detachedJobDetail = sc;
       state.detachedJobLogText = String(sc?.log_text || "");
+      state.detachedJobLineOffset = Number(sc?.line_offset || 0);
     }
   } catch (err: any) {
     showToast(`拉取任务日志失败: ${err?.message || err}`, "error");
@@ -852,6 +994,11 @@ async function handleWebSniperAction(
   state.webSniperBusy = true;
   render();
   try {
+    if (action === "rotate_token") {
+      await ensureWebBridgeSecrets(true);
+      syncSniperPolling();
+      return;
+    }
     const args: Record<string, unknown> = { action };
     if (action === "start" || action === "adopt_now") {
       const acct = state.sniperAccountDraft === "all" ? "" : state.sniperAccountDraft;
@@ -868,6 +1015,12 @@ async function handleWebSniperAction(
       if (state.webSniperWdSpendCapDraft > 0) {
         args.spending_cap_cu = Number(state.webSniperWdSpendCapDraft);
       }
+      if (state.webSniperKeepPathsDraft.trim()) {
+        args.keep_paths = state.webSniperKeepPathsDraft.trim();
+      }
+      if (state.webSniperKeepLocalDraft.trim()) {
+        args.keep_local_dir = state.webSniperKeepLocalDraft.trim();
+      }
     }
     if (action === "start") {
       args.accelerator = state.sniperHwDraft;
@@ -879,14 +1032,15 @@ async function handleWebSniperAction(
       arguments: args,
     });
     const sc: any = res.structuredContent;
+    if (sc?.snapshot) {
+      applySnapshotFromResult(res);
+      syncSniperPolling();
+    }
     if (res.isError || sc?.ok === false) {
       const msg =
         sc?.error ||
         (res.content?.[0] && "text" in res.content[0] ? res.content[0].text : "网页抢卡操作失败");
       showToast(msg, "error");
-    } else {
-      applySnapshotFromResult(res);
-      syncSniperPolling();
     }
   } catch (err: any) {
     showToast(`网页抢卡操作失败: ${err?.message || err}`, "error");
@@ -904,15 +1058,21 @@ async function handleSecretAction(
   state.secretsBusy = true;
   render();
   try {
+    const args: Record<string, unknown> = {
+      action,
+      name: opts.name ?? state.secretNameDraft.trim(),
+    };
+    // Only send secret value & note on "set" — never transmit unsaved draft value on toggle/delete
+    if (action === "set") {
+      args.value = opts.value ?? state.secretValueDraft;
+      args.enabled = opts.enabled ?? true;
+      args.note = opts.note ?? state.secretNoteDraft.trim();
+    } else if (action === "toggle") {
+      args.enabled = opts.enabled ?? true;
+    }
     const res = await app.callServerTool({
       name: "app_secrets",
-      arguments: {
-        action,
-        name: opts.name ?? state.secretNameDraft.trim(),
-        value: opts.value ?? state.secretValueDraft,
-        enabled: opts.enabled ?? true,
-        note: opts.note ?? state.secretNoteDraft.trim(),
-      },
+      arguments: args,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1079,15 +1239,27 @@ async function handleProxySave() {
 
 function resetAccountTransientState() {
   stopConsolePolling();
+  state.refreshEpoch++;
+  state.sniperPollEpoch++;
+  state.filesLoadEpoch++;
   state.driveMountBusyEndpoint = null;
   state.driveMountJobs = {};
   state.consoleRunning = false;
   state.consoleJobId = null;
   state.consoleJobStatus = "idle";
   state.consoleInterrupting = false;
+  state.consolePollErrorStreak = 0;
   state.lastExecResult = null;
   state.lastExecError = null;
   state.consoleTarget = "auto:CPU";
+  state.selectedDetachedJobId = null;
+  state.detachedJobDetail = null;
+  state.detachedJobLogText = "";
+  state.detachedJobLineOffset = 0;
+  state.detachedHighlightLine = null;
+  state.sshConfigCache = {};
+  state.sshPanelEndpoint = null;
+  state.watchdogEditEndpoint = null;
   state.filesEntries = [];
   state.filesSession = null;
   state.filesPath = "/content";
@@ -1096,6 +1268,10 @@ function resetAccountTransientState() {
   state.confirmingDeleteFile = null;
   state.showCreateForm = false;
   state.showBillingEditor = false;
+  state.showSettings = false;
+  state.secretValueDraft = "";
+  state.webBridgeSecrets = null;
+  state.webSniperShowBridgeToken = false;
 }
 
 async function handleBeginAuth(fromAddPanel = false) {
@@ -1134,7 +1310,9 @@ async function handleBeginAuth(fromAddPanel = false) {
 async function handleCompleteAuth(fromAddPanel = false) {
   const inputId = fromAddPanel ? "add-auth-code-input" : "auth-code-input";
   const input = document.getElementById(inputId) as HTMLInputElement | null;
-  const code = (input ? input.value : fromAddPanel ? state.addAccountCodeDraft : "").trim();
+  const code = (
+    input ? input.value : fromAddPanel ? state.addAccountCodeDraft : state.authCodeDraft
+  ).trim();
   if (!code) {
     state.authError = "请先粘贴浏览器中 Google 返回的授权码";
     render();
@@ -1155,6 +1333,7 @@ async function handleCompleteAuth(fromAddPanel = false) {
     } else {
       resetAccountTransientState();
       state.authUrl = null;
+      state.authCodeDraft = "";
       state.authError = null;
       state.addAccountLabelDraft = "";
       state.addAccountCodeDraft = "";
@@ -1341,7 +1520,7 @@ async function handleStartDriveMount(sessionKey: string, endpoint: string) {
       if (job && !job.finished) {
         state.driveMountJobs[endpoint] = job;
         if (job.status === "awaiting_auth" && job.auth_url) {
-          void app.openLink({ url: job.auth_url });
+          void openExternalLink(job.auth_url, `drive_auth:${endpoint}`);
           showToast("已打开 Google 授权页，点「Continue / 允许」后回面板点确认即可", "info");
         }
       } else {
@@ -1473,6 +1652,13 @@ async function pollConsoleJob(jobId: string) {
     if (state.consoleJobId !== jobId) return;
     const sc: any = res.structuredContent;
     if (res.isError || !sc) {
+      state.consolePollErrorStreak += 1;
+      if (state.consolePollErrorStreak < 3) {
+        state.consolePollTimer = window.setTimeout(() => {
+          void pollConsoleJob(jobId);
+        }, 1200);
+        return;
+      }
       stopConsolePolling();
       state.consoleRunning = false;
       state.consoleInterrupting = false;
@@ -1483,6 +1669,7 @@ async function pollConsoleJob(jobId: string) {
       return;
     }
 
+    state.consolePollErrorStreak = 0;
     const prevStatus = state.consoleJobStatus;
     state.consoleJobStatus = sc.status || "running";
     state.consoleJobElapsed = Number(sc.elapsed_seconds ?? 0);
@@ -1500,7 +1687,7 @@ async function pollConsoleJob(jobId: string) {
         showToast(sc.error, "error");
       }
       if (sc.snapshot) {
-        state.currentSnapshot = sc.snapshot as Snapshot;
+        applySnapshotFromResult({ structuredContent: { snapshot: sc.snapshot } }, false);
         if (state.lastExecResult?.session) {
           state.consoleTarget = `session:${state.lastExecResult.session}`;
         }
@@ -1538,6 +1725,13 @@ async function pollConsoleJob(jobId: string) {
       void pollConsoleJob(jobId);
     }, 600);
   } catch (err: any) {
+    state.consolePollErrorStreak += 1;
+    if (state.consolePollErrorStreak < 3 && state.consoleJobId === jobId) {
+      state.consolePollTimer = window.setTimeout(() => {
+        void pollConsoleJob(jobId);
+      }, 1200);
+      return;
+    }
     stopConsolePolling();
     state.consoleRunning = false;
     state.consoleInterrupting = false;
@@ -1576,6 +1770,7 @@ async function handleRunConsoleCode() {
   stopConsolePolling();
   state.consoleRunning = true;
   state.consoleInterrupting = false;
+  state.consolePollErrorStreak = 0;
   state.consoleJobStatus = "starting";
   state.consoleJobElapsed = 0;
   state.lastExecError = null;
@@ -1877,7 +2072,11 @@ function render() {
         >
           ${ICONS.chip}
           <span>排队抢卡</span>
-          ${snap?.sniper?.running ? `<span class="pulse-dot pulse-warn"></span>` : ""}
+          ${
+            snap?.sniper?.running || snap?.web_sniper?.watching || snap?.web_sniper?.paused_human
+              ? `<span class="pulse-dot pulse-warn"></span>`
+              : ""
+          }
         </button>
         <button
           id="tab-console"
@@ -2019,7 +2218,7 @@ function bindEvents() {
     void handleBeginAuth(true);
   });
   document.getElementById("btn-add-reopen-auth")?.addEventListener("click", () => {
-    if (state.authUrl) void app.openLink({ url: state.authUrl });
+    if (state.authUrl) void openExternalLink(state.authUrl, "auth_url");
   });
   document.getElementById("btn-add-complete-auth")?.addEventListener("click", () => {
     void handleCompleteAuth(true);
@@ -2087,19 +2286,16 @@ function bindEvents() {
   });
   document.getElementById("btn-settings")?.addEventListener("click", () => {
     if (state.showSettings) {
-      state.showSettings = false;
-      render();
+      closeSettingsDrawer();
     } else {
       openSettingsDrawer();
     }
   });
   document.getElementById("btn-close-settings")?.addEventListener("click", () => {
-    state.showSettings = false;
-    render();
+    closeSettingsDrawer();
   });
   document.getElementById("btn-cancel-settings")?.addEventListener("click", () => {
-    state.showSettings = false;
-    render();
+    closeSettingsDrawer();
   });
   document.getElementById("btn-save-settings")?.addEventListener("click", () => {
     void handleSaveSettings();
@@ -2211,7 +2407,7 @@ function bindEvents() {
     void handleStopSniper();
   });
 
-  // Route 1 Web Sniper handlers
+  // Web Sniper handlers
   document.getElementById("btn-sniper-mode-web")?.addEventListener("click", () => {
     state.sniperMode = "web";
     render();
@@ -2221,7 +2417,7 @@ function bindEvents() {
     render();
   });
   document.getElementById("btn-web-open-colab")?.addEventListener("click", () => {
-    void app.openLink({ url: "https://colab.research.google.com/" });
+    void openExternalLink("https://colab.research.google.com/", "colab_web");
   });
   document.getElementById("btn-web-sniper-start")?.addEventListener("click", () => {
     void handleWebSniperAction("start");
@@ -2238,13 +2434,17 @@ function bindEvents() {
   document.getElementById("btn-rotate-bridge-token")?.addEventListener("click", () => {
     void handleWebSniperAction("rotate_token");
   });
-  document.getElementById("btn-toggle-bridge-token")?.addEventListener("click", () => {
+  document.getElementById("btn-toggle-bridge-token")?.addEventListener("click", async () => {
+    if (!state.webSniperShowBridgeToken) {
+      const creds = await ensureWebBridgeSecrets(false);
+      if (!creds) return;
+    }
     state.webSniperShowBridgeToken = !state.webSniperShowBridgeToken;
     render();
   });
-  document.getElementById("btn-copy-webhook")?.addEventListener("click", () => {
-    const url = state.currentSnapshot?.web_sniper?.webhook_url;
-    if (url) void copyText(url, "web_webhook");
+  document.getElementById("btn-copy-webhook")?.addEventListener("click", async () => {
+    const creds = await ensureWebBridgeSecrets(false);
+    if (creds?.webhook_url) void copyText(creds.webhook_url, "web_webhook");
   });
   document.getElementById("btn-copy-ext-dir")?.addEventListener("click", () => {
     const dir = state.currentSnapshot?.web_sniper?.extension_dir;
@@ -2254,9 +2454,9 @@ function bindEvents() {
     const url = state.currentSnapshot?.web_sniper?.bridge_url;
     if (url) void copyText(url, "web_bridge_url");
   });
-  document.getElementById("btn-copy-bridge-token")?.addEventListener("click", () => {
-    const tok = state.currentSnapshot?.web_sniper?.bridge_token;
-    if (tok) void copyText(tok, "web_bridge_token");
+  document.getElementById("btn-copy-bridge-token")?.addEventListener("click", async () => {
+    const creds = await ensureWebBridgeSecrets(false);
+    if (creds?.bridge_token) void copyText(creds.bridge_token, "web_bridge_token");
   });
   document.getElementById("web-sniper-auto-reject")?.addEventListener("change", (e) => {
     state.webSniperAutoRejectDraft = (e.target as HTMLInputElement).checked;
@@ -2266,6 +2466,15 @@ function bindEvents() {
   });
   document.getElementById("web-sniper-wd-idle")?.addEventListener("input", (e) => {
     state.webSniperWdIdleMinDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("web-sniper-wd-spend")?.addEventListener("input", (e) => {
+    state.webSniperWdSpendCapDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("web-sniper-keep-paths")?.addEventListener("input", (e) => {
+    state.webSniperKeepPathsDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("web-sniper-keep-local")?.addEventListener("input", (e) => {
+    state.webSniperKeepLocalDraft = (e.target as HTMLInputElement).value;
   });
 
   // P0-1 Watchdog handlers
@@ -2368,6 +2577,9 @@ function bindEvents() {
       const lno = Number(btn.dataset.djobJumpLine || 0);
       if (lno > 0) {
         state.detachedHighlightLine = lno;
+        root.querySelectorAll(".djob-log-line.is-jump-target").forEach((prev) => {
+          prev.classList.remove("is-jump-target");
+        });
         const el = document.getElementById(`djob-ln-${lno}`);
         if (el) {
           el.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -2528,7 +2740,7 @@ function bindEvents() {
   });
   document.getElementById("btn-settings-open-release")?.addEventListener("click", () => {
     const url = state.currentSnapshot?.update?.release_url;
-    if (url) void app.openLink({ url });
+    if (url) void openExternalLink(url, "release_url");
   });
   document.getElementById("set-poll-select")?.addEventListener("change", (e) => {
     state.settingsPollDraft = Number((e.target as HTMLSelectElement).value);
@@ -2598,7 +2810,7 @@ function bindEvents() {
 
   document.getElementById("btn-popup-open")?.addEventListener("click", (e) => {
     const url = (e.currentTarget as HTMLButtonElement).dataset.releaseUrl;
-    if (url) void app.openLink({ url });
+    if (url) void openExternalLink(url, "release_url");
   });
   document.getElementById("btn-popup-copy-cmd")?.addEventListener("click", () => {
     void copyText(getUpdateCommand(), "update_cmd");
@@ -2635,10 +2847,15 @@ function bindEvents() {
     void handleBeginAuth();
   });
   document.getElementById("btn-reopen-auth")?.addEventListener("click", () => {
-    if (state.authUrl) void app.openLink({ url: state.authUrl });
+    if (state.authUrl) void openExternalLink(state.authUrl, "auth_url");
   });
-  document.getElementById("btn-copy-auth-url")?.addEventListener("click", () => {
-    if (state.authUrl) void copyText(state.authUrl, "auth_url");
+  root.querySelectorAll<HTMLButtonElement>("[data-copy-auth-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.authUrl) void copyText(state.authUrl, "auth_url");
+    });
+  });
+  document.getElementById("auth-code-input")?.addEventListener("input", (e) => {
+    state.authCodeDraft = (e.target as HTMLInputElement).value;
   });
   document.getElementById("btn-complete-auth")?.addEventListener("click", () => {
     void handleCompleteAuth();
@@ -2647,9 +2864,6 @@ function bindEvents() {
     if ((e as KeyboardEvent).key === "Enter") {
       void handleCompleteAuth();
     }
-  });
-  document.getElementById("btn-sign-out")?.addEventListener("click", () => {
-    void handleSignOut();
   });
 
   document.getElementById("btn-toggle-create")?.addEventListener("click", () => {
@@ -2718,31 +2932,33 @@ function bindEvents() {
   });
 
   document.getElementById("btn-open-billing")?.addEventListener("click", () => {
-    void app.openLink({
-      url: "https://pay.google.com/gp/w/u/0/home/subscriptionsandservices",
-    });
+    void openExternalLink(
+      "https://pay.google.com/gp/w/u/0/home/subscriptionsandservices",
+      "google_billing"
+    );
   });
-  document.getElementById("btn-edit-billing")?.addEventListener("click", () => {
+  const openInlineBilling = () => {
+    const ren = state.currentSnapshot?.cloud.renewal;
+    state.billingDayDraft = ren?.billing_day || 1;
+    state.billingGrantDraft = ren?.monthly_grant_units || 200;
     state.showBillingEditor = true;
     render();
+  };
+  document.getElementById("btn-edit-billing")?.addEventListener("click", openInlineBilling);
+  document.getElementById("btn-inline-set-billing")?.addEventListener("click", openInlineBilling);
+  document.getElementById("billing-day-select")?.addEventListener("change", (e) => {
+    state.billingDayDraft = Number((e.target as HTMLSelectElement).value || 1);
   });
-  document.getElementById("btn-inline-set-billing")?.addEventListener("click", () => {
-    state.showBillingEditor = true;
-    render();
+  document.getElementById("billing-grant-input")?.addEventListener("input", (e) => {
+    state.billingGrantDraft = Number((e.target as HTMLInputElement).value || 0);
   });
   document.getElementById("btn-cancel-billing")?.addEventListener("click", () => {
     state.showBillingEditor = false;
     render();
   });
   document.getElementById("btn-save-billing")?.addEventListener("click", () => {
-    const sel = document.getElementById(
-      "billing-day-select"
-    ) as HTMLSelectElement | null;
-    const grantInp = document.getElementById(
-      "billing-grant-input"
-    ) as HTMLInputElement | null;
-    const val = Number(sel?.value || 0);
-    const grantVal = Math.round(Number(grantInp?.value || 0));
+    const val = Math.round(Number(state.billingDayDraft || 0));
+    const grantVal = Math.round(Number(state.billingGrantDraft || 0));
     if (!Number.isFinite(grantVal) || grantVal < 1 || grantVal > 100000) {
       showToast("每月发放额度需为 1 ~ 100000 之间的正整数", "error");
       return;
@@ -3011,7 +3227,7 @@ function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>("[data-reopen-drive-auth]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const url = btn.dataset.reopenDriveAuth;
-      if (url) void app.openLink({ url });
+      if (url) void openExternalLink(url, "drive_auth");
     });
   });
 
@@ -3033,7 +3249,7 @@ function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>("[data-open-web]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const url = btn.dataset.openWeb;
-      if (url) void app.openLink({ url });
+      if (url) void openExternalLink(url);
     });
   });
 
@@ -3059,7 +3275,7 @@ function bindEvents() {
 
 // Register handlers BEFORE connecting so no notification is missed.
 app.ontoolinput = () => {
-  render();
+  if (!isUserTyping()) render();
 };
 
 app.ontoolresult = (result) => {
@@ -3069,6 +3285,27 @@ app.ontoolresult = (result) => {
 app.onhostcontextchanged = (ctx) => {
   if (ctx.theme) applyDocumentTheme(ctx.theme);
   if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+};
+
+app.onteardown = async () => {
+  if (state.pollTimer !== null) {
+    window.clearInterval(state.pollTimer);
+    state.pollTimer = null;
+  }
+  if (state.sniperPollTimer !== null) {
+    window.clearInterval(state.sniperPollTimer);
+    state.sniperPollTimer = null;
+  }
+  stopConsolePolling();
+  if (state.toastTimer !== null) {
+    window.clearTimeout(state.toastTimer);
+    state.toastTimer = null;
+  }
+  if (state.copyTimer !== null) {
+    window.clearTimeout(state.copyTimer);
+    state.copyTimer = null;
+  }
+  return {};
 };
 
 async function init() {

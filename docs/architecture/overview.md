@@ -4,7 +4,7 @@
 
 ```text
 Antigravity Host
- ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 38 个工具)
+ ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 39 个工具)
  └── AI Agent (32 个模型可见工具，无法访问 app_* 内部工具)
         │ MCP JSON-RPC (stdio)
         ▼

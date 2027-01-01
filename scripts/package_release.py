@@ -6,6 +6,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import sys
 import zipfile
 from pathlib import Path
@@ -13,12 +14,57 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE_DIRS = ("assets", "extension", "rules", "server", "skills", "ui/dist")
 INCLUDE_FILES = ("plugin.json", "mcp_config.json", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE")
-EXCLUDE_NAMES = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", ".DS_Store", "client_secret.json"}
+REQUIRED_ARTIFACTS = (
+    "plugin.json",
+    "mcp_config.json",
+    "server/supervisor.py",
+    "server/server.py",
+    "ui/dist/dashboard.html",
+    "extension/manifest.json",
+)
+EXCLUDE_NAMES = {
+    ".git",
+    ".venv",
+    "__pycache__",
+    ".pytest_cache",
+    "node_modules",
+    ".DS_Store",
+    "client_secret.json",
+    ".env",
+}
+EXCLUDE_SUFFIXES = (".pyc", ".pyo", ".log", ".tmp", ".bak", ".swp")
+
+
+def _check_versions(expected_version: str) -> None:
+    ext_manifest = json.loads((ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
+    if ext_manifest.get("version") != expected_version:
+        raise RuntimeError(
+            f"Version mismatch: plugin.json={expected_version} vs extension/manifest.json={ext_manifest.get('version')}"
+        )
+    ui_pkg = json.loads((ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
+    if ui_pkg.get("version") != expected_version:
+        raise RuntimeError(
+            f"Version mismatch: plugin.json={expected_version} vs ui/package.json={ui_pkg.get('version')}"
+        )
+    pyproj_txt = (ROOT / "server" / "pyproject.toml").read_text(encoding="utf-8")
+    m = re.search(r'^version\s*=\s*"([^"]+)"', pyproj_txt, flags=re.M)
+    if not m or m.group(1) != expected_version:
+        raise RuntimeError(
+            f"Version mismatch: plugin.json={expected_version} vs server/pyproject.toml={m.group(1) if m else 'missing'}"
+        )
 
 
 def main() -> int:
+    for req in REQUIRED_ARTIFACTS:
+        p = ROOT / req
+        if not p.is_file() or p.is_symlink():
+            sys.stderr.write(f"ERROR: Missing required build artifact: {req}\n")
+            return 1
+
     manifest = json.loads((ROOT / "plugin.json").read_text(encoding="utf-8"))
-    version = manifest["version"]
+    version = str(manifest["version"]).strip()
+    _check_versions(version)
+
     out_dir = ROOT / "dist-release"
     out_dir.mkdir(parents=True, exist_ok=True)
     zip_path = out_dir / "antigravity-colabhub.zip"
@@ -27,19 +73,32 @@ def main() -> int:
     files_to_pack: list[tuple[Path, str]] = []
     for rel in INCLUDE_FILES:
         p = ROOT / rel
+        if p.is_symlink():
+            sys.stderr.write(f"ERROR: Refusing to package symlink: {rel}\n")
+            return 1
         if p.is_file():
             files_to_pack.append((p, f"colabhub/{rel}"))
 
     for rel_dir in INCLUDE_DIRS:
         base = ROOT / rel_dir
         if not base.exists():
-            continue
-        for dirpath, dirnames, filenames in os.walk(base):
-            dirnames[:] = [d for d in dirnames if d not in EXCLUDE_NAMES and d != "tests"]
+            sys.stderr.write(f"ERROR: Missing required directory: {rel_dir}\n")
+            return 1
+        for dirpath, dirnames, filenames in os.walk(base, followlinks=False):
+            dirnames[:] = sorted(
+                d
+                for d in dirnames
+                if d not in EXCLUDE_NAMES
+                and d != "tests"
+                and not (Path(dirpath) / d).is_symlink()
+            )
             for fn in sorted(filenames):
-                if fn in EXCLUDE_NAMES or fn.endswith((".pyc", ".pyo")):
+                if fn in EXCLUDE_NAMES or fn.startswith(".env.") or fn.endswith(EXCLUDE_SUFFIXES):
                     continue
                 full = Path(dirpath) / fn
+                if full.is_symlink():
+                    sys.stderr.write(f"ERROR: Refusing to package symlink: {full.relative_to(ROOT)}\n")
+                    return 1
                 arc = "colabhub/" + full.relative_to(ROOT).as_posix()
                 files_to_pack.append((full, arc))
 
