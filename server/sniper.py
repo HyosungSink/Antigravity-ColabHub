@@ -322,7 +322,11 @@ def vram_meets_minimum(actual_vram_gb: Optional[float], min_vram_gb: float) -> b
 
 
 def _send_macos_notification(title: str, body: str) -> None:
-    if sys.platform != "darwin":
+    if (
+        sys.platform != "darwin"
+        or os.environ.get("PYTEST_CURRENT_TEST")
+        or os.environ.get("COLABHUB_DISABLE_NOTIFICATIONS") == "1"
+    ):
         return
     try:
         safe_title = title.replace("\\", "\\\\").replace('"', '\\"')

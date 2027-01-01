@@ -85,6 +85,7 @@ def test_auto_release_newly_downgraded_gpu_protects_baseline_managed_and_leased(
 
     mgr = web_sniper_bridge.WebSniperManager(
         engine=engine,
+        notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
         auto_start_bridge=False,
@@ -146,6 +147,7 @@ def test_allowed_fallback_card_is_not_released_as_downgrade(tmp_path: Path):
 
     mgr = web_sniper_bridge.WebSniperManager(
         engine=engine,
+        notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
         auto_start_bridge=False,
@@ -174,6 +176,7 @@ def test_extension_too_many_sessions_heartbeat_triggers_immediate_recovery(tmp_p
 
     mgr = web_sniper_bridge.WebSniperManager(
         engine=engine,
+        notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
         auto_start_bridge=False,
@@ -219,6 +222,7 @@ def test_extension_state_exposes_backend_downgraded_hardwares(tmp_path: Path):
 
     mgr = web_sniper_bridge.WebSniperManager(
         engine=MagicMock(),
+        notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda _a, _e, _r: True,
         auto_start_bridge=False,

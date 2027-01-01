@@ -185,7 +185,9 @@ def test_sniper_and_web_sniper_archive_beyond_60_and_survive_chip_switch(isolate
     assert sniper_logs.query_sniper_logs(hardware="L4")["total_matched"] == 5
 
     # WebSniperManager explicit extension miss is archived under mode="web"
-    wmgr = web_sniper_bridge.WebSniperManager(engine=MagicMock())
+    wmgr = web_sniper_bridge.WebSniperManager(
+        engine=MagicMock(), notify_fn=lambda _t, _b: None, auto_start_bridge=False
+    )
     wmgr.on_extension_heartbeat(
         {
             "state": "miss",
@@ -230,7 +232,9 @@ def test_web_sniper_delayed_previous_miss_and_per_round_logging(isolated_data_di
     import sniper_logs
     import web_sniper_bridge
 
-    wmgr = web_sniper_bridge.WebSniperManager(engine=MagicMock(), auto_start_bridge=False)
+    wmgr = web_sniper_bridge.WebSniperManager(
+        engine=MagicMock(), notify_fn=lambda _t, _b: None, auto_start_bridge=False
+    )
 
     # Round 1 initiates H100 attempt (async 15-30s allocation pending)
     wmgr.on_extension_heartbeat(
