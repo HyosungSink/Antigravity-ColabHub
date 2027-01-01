@@ -6,8 +6,11 @@ __pycache__/
 server/.venv/
 .venv/
 
-# Node / UI build
+# Node / UI & Docs build
 ui/node_modules/
+docs/node_modules/
+docs/.vitepress/dist/
+docs/.vitepress/cache/
 npm-debug.log*
 
 # Local runtime & OS artifacts

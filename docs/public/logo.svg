@@ -1,0 +1,19 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" fill="none">
+  <defs>
+    <linearGradient id="hubBg" x1="12" y1="12" x2="116" y2="116" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#1E293B"/>
+      <stop offset="100%" stop-color="#0F172A"/>
+    </linearGradient>
+    <linearGradient id="hubAmber" x1="20" y1="30" x2="108" y2="98" gradientUnits="userSpaceOnUse">
+      <stop offset="0%" stop-color="#FBBF24"/>
+      <stop offset="52%" stop-color="#F97316"/>
+      <stop offset="100%" stop-color="#38BDF8"/>
+    </linearGradient>
+  </defs>
+  <rect x="10" y="10" width="108" height="108" rx="28" fill="url(#hubBg)"/>
+  <rect x="11.5" y="11.5" width="105" height="105" rx="26.5" stroke="rgba(255,255,255,0.14)" stroke-width="2"/>
+  <path d="M51 44C39.954 44 31 52.954 31 64C31 75.046 39.954 84 51 84C58.8 84 65.5 79.5 68.7 73L60.2 69.2C58.4 72.6 54.9 74.8 51 74.8C45.035 74.8 40.2 69.965 40.2 64C40.2 58.035 45.035 53.2 51 53.2C54.9 53.2 58.4 55.4 60.2 58.8L68.7 55C65.5 48.5 58.8 44 51 44Z" fill="url(#hubAmber)"/>
+  <path d="M77 44C69.2 44 62.5 48.5 59.3 55L67.8 58.8C69.6 55.4 73.1 53.2 77 53.2C82.965 53.2 87.8 58.035 87.8 64C87.8 69.965 82.965 74.8 77 74.8C73.1 74.8 69.6 72.6 67.8 69.2L59.3 73C62.5 79.5 69.2 84 77 84C88.046 84 97 75.046 97 64C97 52.954 88.046 44 77 44Z" fill="url(#hubAmber)"/>
+  <circle cx="94" cy="34" r="7" fill="#22C55E"/>
+  <circle cx="94" cy="34" r="11" stroke="#22C55E" stroke-opacity="0.35" stroke-width="2.5"/>
+</svg>

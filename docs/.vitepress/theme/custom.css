@@ -1,0 +1,109 @@
+/* PyTorch-inspired crisp flame-orange documentation theme for Antigravity-ColabHub */
+
+:root {
+  --vp-c-brand-1: #ee4c2c;
+  --vp-c-brand-2: #d93f20;
+  --vp-c-brand-3: #f97316;
+  --vp-c-brand-soft: rgba(238, 76, 44, 0.12);
+
+  --vp-home-hero-name-color: transparent;
+  --vp-home-hero-name-background: linear-gradient(120deg, #ee4c2c 20%, #f97316 80%);
+  --vp-home-hero-image-background-image: radial-gradient(
+    circle at center,
+    rgba(238, 76, 44, 0.24) 0%,
+    rgba(249, 115, 22, 0.08) 55%,
+    transparent 75%
+  );
+  --vp-home-hero-image-filter: blur(44px);
+
+  --vp-button-brand-border: transparent;
+  --vp-button-brand-text: #ffffff;
+  --vp-button-brand-bg: #ee4c2c;
+  --vp-button-brand-hover-border: transparent;
+  --vp-button-brand-hover-text: #ffffff;
+  --vp-button-brand-hover-bg: #d93f20;
+  --vp-button-brand-active-bg: #bf3419;
+
+  --vp-code-tab-active-bar-color: #ee4c2c;
+}
+
+.dark {
+  --vp-c-brand-1: #ff6b4a;
+  --vp-c-brand-2: #ee4c2c;
+  --vp-c-brand-3: #fb923c;
+  --vp-c-brand-soft: rgba(255, 107, 74, 0.16);
+}
+
+/* PyTorch-style clean API signature boxes */
+.api-sig {
+  margin: 18px 0 12px;
+  padding: 12px 16px;
+  border-radius: 8px;
+  border-left: 4px solid var(--vp-c-brand-1);
+  background: var(--vp-c-bg-soft);
+  font-family: var(--vp-font-family-mono);
+  font-size: 13.5px;
+  line-height: 1.6;
+  overflow-x: auto;
+}
+
+.api-badge {
+  display: inline-block;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  vertical-align: middle;
+  margin-left: 8px;
+  letter-spacing: 0.02em;
+}
+
+.api-badge-agent {
+  background: rgba(238, 76, 44, 0.14);
+  color: var(--vp-c-brand-1);
+}
+
+.api-badge-app {
+  background: rgba(59, 130, 246, 0.14);
+  color: #3b82f6;
+}
+
+/* Architecture diagram card */
+.arch-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 14px;
+  margin: 20px 0;
+}
+
+.arch-card {
+  padding: 16px;
+  border-radius: 10px;
+  border: 1px solid var(--vp-c-divider);
+  background: var(--vp-c-bg-soft);
+}
+
+.arch-card h4 {
+  margin: 0 0 6px !important;
+  font-size: 15px;
+  color: var(--vp-c-brand-1);
+}
+
+.arch-card p {
+  margin: 0 !important;
+  font-size: 13.5px;
+  color: var(--vp-c-text-2);
+  line-height: 1.55;
+}
+
+/* Crisp tables */
+.vp-doc table {
+  display: table;
+  width: 100%;
+  font-size: 14px;
+}
+
+.vp-doc th {
+  font-weight: 650;
+  background: var(--vp-c-bg-soft);
+}

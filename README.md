@@ -1,28 +1,44 @@
 # Antigravity-ColabHub
 
-> 面向 **Google Antigravity**（100% 原生 macOS 体验）的一体化 **Google Colab 官方 MCP App 工作台**：融合零 GCP 官方 OAuth、系统 Keychain 多账号管理、实时显存/机房/闲置倒计时监控、直连代码/文件/Drive 挂载、**4 分钟跨账号后台静默保活**、**15–300s 排队抢卡（含 429 退避）**、**零依赖免 TUN 代理隧道**与 **SHA-256 校验一键热更新**。
+[![Online Docs](https://img.shields.io/badge/docs-GitHub%20Pages-ee4c2c?style=flat-square&logo=vitepress)](https://hyosungsink.github.io/Antigravity-ColabHub/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
+[![Version](https://img.shields.io/badge/version-v1.2.0-f97316?style=flat-square)](CHANGELOG.md)
+
+> 面向 **Google Antigravity**（100% 原生 macOS 体验）的一体化 **Google Colab 官方 MCP App 工作台**：融合零 GCP 官方 OAuth、OS Keychain 多账号与零泄漏密钥库、持久化 CU 消费账单与 14 天趋势、云端自动停机看门狗与成本硬熔断、脱钩后台长任务与 0-Token 进度遥测、显存验收抢卡队列、ControlMaster 免 TUN SSH 端口转发、脱离 IDE 独立守护进程、零重启 MCP 热重载与 SHA-256 校验热更新。
+
+📖 **完整在线文档（PyTorch 风格三栏文档 · 支持本地全文检索）**：  
+👉 **[https://hyosungsink.github.io/Antigravity-ColabHub/](https://hyosungsink.github.io/Antigravity-ColabHub/)**
+
+- [快速开始](https://hyosungsink.github.io/Antigravity-ColabHub/guide/getting-started) · [原生面板指南](https://hyosungsink.github.io/Antigravity-ColabHub/guide/dashboard) · [典型工作流](https://hyosungsink.github.io/Antigravity-ColabHub/guide/workflows)
+- [云端看门狗与成本账单](https://hyosungsink.github.io/Antigravity-ColabHub/features/watchdog-and-cost) · [脱钩长任务与 0-Token 遥测](https://hyosungsink.github.io/Antigravity-ColabHub/features/detached-jobs) · [进阶抢卡队列](https://hyosungsink.github.io/Antigravity-ColabHub/features/gpu-sniper)
+- [ControlMaster SSH 与端口转发](https://hyosungsink.github.io/Antigravity-ColabHub/features/ssh-and-ports) · [免 TUN 代理与故障转移](https://hyosungsink.github.io/Antigravity-ColabHub/features/proxy-engine) · [独立守护与热重载](https://hyosungsink.github.io/Antigravity-ColabHub/features/keepalive-and-daemon) · [Drive 自愈与密钥库](https://hyosungsink.github.io/Antigravity-ColabHub/features/drive-and-secrets)
+- [MCP 工具 API 全参考（37 个工具）](https://hyosungsink.github.io/Antigravity-ColabHub/reference/mcp-tools) · [系统架构与安全模型](https://hyosungsink.github.io/Antigravity-ColabHub/architecture/overview)
+
+---
 
 ## 核心特性
 
-1. **复用官方 `google-colab-cli` OAuth，免自建 GCP 项目**
-   - 直接复用 Google 官方 `google-colab-cli` 客户端配置与标准权限集，无需去 Google Cloud Console 建项目、配置同意屏幕或手动下载 `client_secret.json`。
-2. **macOS Keychain / 系统凭据库加密存储 + 官方 MCP App**
-   - 多账号 OAuth Token 分槽安全存入操作系统凭据管理器（macOS Keychain / Windows 凭据管理器 / Linux Secret Service），按账号隔离会话状态，杜绝明文落盘。
-   - 基于 Antigravity 官方 MCP App（`ui://colabhub/dashboard.html`）规范构建，原生支持右侧辅助栏（`aux_pane`）与左侧边栏（`global`）入口及深浅主题同步，无需修改启动参数或开启 `DevToolsActivePort`。
-3. **全方位算力与硬件监控 + 三层动态费率表**
-   - 实时展示可用 CU 余额、每小时消耗速率、90 天 FIFO 滚动过期估算、RAM / GPU 显存 / 磁盘进度条、**云端机房地区（GCP Zone / Region）**与 **90 分钟闲置回收倒计时**。
-   - 三层动态费率（单实例实测自动校准 > 远端 JSON > 内置目录）+ 真实硬件探针（GPU 型号、显存、利用率、温度、vCPU、Python / CUDA / PyTorch 版本）。
-4. **直连控制台、云端文件浏览器、Notebook 与官方 Drive 挂载**
-   - 内置流式代码控制台（Python / `!shell` / `%%bash`、`Cmd/Ctrl+Enter` 运行、运行中一键中断、Matplotlib 图表内联预览、持久化执行历史一键回填）。
-   - 云端文件浏览器（浏览/上传/下载/删除，支持单文件直传及整目录打包同步）、本地 `.ipynb` 逐 Cell 跑完写回、Google 官方 `credentials-propagation` 协议一键挂载 `/content/drive/MyDrive`。
-5. **关窗仍运行的 4 分钟跨账号静默保活 + 15–300s 排队抢卡**
-   - 默认开启「防断连模式」（面板随时可一键切换）：MCP 服务端后台每 4 分钟错峰巡检所有已登录账号活跃实例；对 `idle` 内核经纯 Python RFC 6455 WebSocket 静默发送 `_agy_keepalive = 1`（`store_history=False`）重置 90 分钟闲置回收计时，对 `busy` 内核仅发送 `kernel_info_request` 不干扰训练。
-   - 独立「排队抢卡（Sniper）」面板支持指定任意账号、`A100 / H100 / G4 / L4 / T4 / V5E1 / V6E1 / CPU` 及 15–300s 轮询间隔，遇 HTTP 429 自动按 `Retry-After` / 指数退避，抢到后自动预热探测并发送 macOS 原生系统通知。
-6. **零依赖纯 Python 免 TUN 代理引擎（含 `agy-powertools` 智能退让）**
-   - 100% Python 标准库实现 HTTP / HTTPS / SOCKS5 / SOCKS5h 与 RFC 6455 WebSocket 代理隧道及进程内鉴权回环中继，无需额外安装 `PySocks`/`socksio`，也不必开启系统全局 TUN。
-   - 5 级智能路由：`agy-powertools` 免 TUN 智能退让 → 外部进程代理环境变量 → ColabHub 独立代理（保存即时生效）→ 系统代理（macOS `scutil` / Win Registry / Linux `gsettings` / WSL）→ 直连；支持一键扫描常见本地端口（`7897 / 7890 / 10808 / 10809 / 1080 / 20171`）与直连延迟测试。
-7. **面板内一键热更新（安全四重门禁）**
-   - 支持 GitHub Release 自动/手动检测与面板内一键热更新：严格校验 GitHub 白名单域名与重定向目标、校验 SHA-256 摘要、拦截 Zip Slip 路径穿越，并在检测到未提交 Git 修改时自动跳过覆盖保护开发工作区。
+1. **官方 `google-colab-cli` OAuth + OS Keychain 多账号与零泄漏密钥保险库**
+   - 免自建 GCP 项目，直接复用官方权限集；多账号 OAuth Token 与用户自定义密钥（API Keys / Tokens）均加密存入 macOS Keychain / 系统凭据库。
+   - `app_secrets` 严格限定 `visibility: ["app"]`（LLM 不可见），建机与脱钩长任务自动内存静默注入环境变量（绝不落云端磁盘），全链路输出与日志自动脱敏。
+2. **全方位算力监控、三层动态费率与持久化 CU 消费账单**
+   - 实时展示可用 CU 余额、每小时消耗速率、90 天 FIFO 滚动过期估算、RAM / GPU 显存 / 磁盘、GCP 机房地区与 90 分钟闲置倒计时；三层动态费率（单实例实测 > 远端 > 内置）+ 实时硬件探针。
+   - `cu_ledger.json` 持久化记录每次实例会话的双轨 CU 消费、活跃计算 vs 闲置待机拆分与停机原因，概览页内置 14 天堆叠 SVG 消费趋势图。
+3. **云端自动停机看门狗 + 成本硬熔断 + Keep Plan 产物保护**
+   - 部署于 Colab VM 自身的自毁看门狗（支持最长运行时限、闲置自动停机、`+2h` 一键续期；兼容无 GPU 的纯 CPU 实例），关闭 IDE 或合盖休眠后依然在云端触发停机止损。
+   - 停机前自动执行 Keep Plan 同步产物至 Google Drive 或拉回本机 Mac 目录；叠加本地单实例消费上限（Spending Cap）与账户余额底线（Balance Floor）硬熔断。
+4. **脱钩后台长任务 + 0-Token 遥测 + 直连控制台与 Drive FUSE 原地自愈**
+   - 突破 180s MCP 工具超时限制：VM 内脱钩运行长时间训练/微调，`colab_job_logs` 零 LLM Token 解析 `tqdm`/Epoch/Loss/Auto-ETA，面板实时绘制 SVG Loss 曲线并高亮报错行。
+   - 内置流式代码控制台、云端文件浏览器、`.ipynb` 逐 Cell 跑完写回、官方协议挂载 Google Drive，以及不丢 GPU 显存的 **Drive FUSE 原地自愈**（`mount_colab_drive(action="heal")`）。
+5. **进阶排队抢卡队列（GPU Sniper）**
+   - 支持指定账号与 `H100 / A100 / G4 / L4 / T4 / V5E1 / V6E1 / CPU`、**最低显存验收（防 A100 40G 降级）**、**多规格优先级回退队列**、**超时防重复开卡对账**、**定时预约开抢**、**抢后自动执行初始化脚本**及 HTTP 429 指数退避。
+6. **ControlMaster 免 TUN SSH 与本地端口转发**
+   - 自动生成多账号 OpenSSH `ProxyCommand` 配置与 Ed25519 密钥，支持 VS Code / Cursor / Antigravity Remote-SSH 直连；单连接多路复用一键转发 TensorBoard、Gradio、vLLM、ComfyUI 到本机端口。
+7. **脱离 IDE 独立守护进程 + 零重启 MCP 热重载 + 四重门禁热更新**
+   - 默认开启 4 分钟跨账号静默 WebSocket 保活；支持脱离 Antigravity 独立驻留后台（`flock` 单实例锁、0 活跃实例自动退出）。
+   - 内置 `supervisor.py` 零重启热重载进程，热更新（GitHub 白名单域名 + SHA-256 校验 + Zip Slip 防护 + 脏 Git 保护）后无需重启 Antigravity 且不中断 SSH 隧道。
+8. **6 级智能免 TUN 代理引擎 + 故障转移池**
+   - 纯 Python 标准库实现 HTTP / HTTPS (`SSL-Safe`) / SOCKS5 / WebSocket 代理隧道与进程内鉴权中继，自动检测 macOS TUN 路由、兼容 `agy-powertools` 智能退让、无 TUN 时自动发现本机 Clash 端口，并支持多节点 60 秒熔断故障转移。
 
 ---
 
@@ -35,32 +51,40 @@ git clone https://github.com/HyosungSink/Antigravity-ColabHub.git ~/.gemini/conf
 uv --directory ~/.gemini/config/plugins/colabhub/server sync
 ```
 
-安装完成后，在 Antigravity 右侧辅助栏 **+** 菜单或左侧边栏即可直接打开 **ColabHub**，点击 **「1. 打开 Google 授权页」** 勾选「全选」完成授权即可使用。
+安装完成后，在 Antigravity 右侧辅助栏 **+** 菜单或左侧边栏打开 **ColabHub**，点击 **「1. 打开 Google 授权页」** 勾选「全选」完成授权即可使用。
 
 ---
 
-## 内置 MCP 工具一览（23 个 Agent 工具）
+## 内置 MCP 工具一览（31 个 Agent 工具 + 6 个仅面板 App 工具）
 
 | 分类 | 工具名 | 说明 |
 | :--- | :--- | :--- |
-| **面板与账号** | `open_colabhub`, `get_colab_status`, `colab_accounts_switch`, `set_billing_day` | 打开原生面板、多账号概览与切号、CU 余额/过期/显存/机房/保活/代理状态 |
-| **后台保活** | `colab_runtime_keepalive` | 开关 4 分钟跨账号静默 WebSocket 保活或立即触发一次全账号保活心跳 |
-| **排队抢卡** | `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | 启动/查看/停止 15–300s 后台抢卡队列（自动 429 退避、支持指定目标账号） |
+| **面板与账单** | `open_colabhub`, `get_colab_status`, `colab_accounts_switch`, `set_billing_day`, `colab_cu_ledger` | 打开原生面板、多账号状态与切号、计费日校准、持久化 CU 账单与 14 天趋势 |
+| **看门狗与守护** | `colab_watchdog`, `colab_runtime_keepalive`, `colab_daemon` | 云端自毁看门狗/续期/成本硬熔断/Keep Plan、4 分钟静默保活、独立后台守护进程 |
+| **脱钩长任务** | `colab_job_start`, `colab_job_logs`, `colab_job_stop` | 启动脱钩长训练、0-Token 解析 tqdm/Loss/Auto-ETA/报错行、终止后台任务 |
+| **进阶抢卡** | `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | 显存验收、多卡回退队列、防重复开卡、定时预约与初始化脚本抢卡 |
+| **SSH 与端口** | `colab_ssh_config`, `colab_port_forward` | 生成免 TUN OpenSSH 配置、ControlMaster 多路复用本地端口转发 |
 | **直接执行** | `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages` | 免 VS Code 云端运行 Python / Bash / `.ipynb` 及安装依赖 |
-| **文件与云盘** | `mount_colab_drive`, `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file` | 官方协议挂载 Google Drive、云端文件与整目录上传下载 |
-| **实例控制** | `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url` | 建机、实时硬件与机房探针、重启/中断内核、释放实例、获取网页直连地址 |
+| **文件与云盘** | `mount_colab_drive`, `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file` | 官方协议挂载与 **Drive FUSE 原地自愈**、云端文件与整目录同步 |
+| **实例控制** | `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url` | 建机、硬件与机房探针、重启/中断内核、停机释放、获取网页地址 |
+| **仅面板 App 工具** | `app_auth`, `app_proxy`, `app_updater`, `app_catalog`, `app_history`, `app_secrets` | 严格 `visibility: ["app"]`，仅供原生面板调用，密钥与凭据操作对 LLM 不可见 |
+
+完整参数与返回结构见在线文档：[MCP 工具 API 参考](https://hyosungsink.github.io/Antigravity-ColabHub/reference/mcp-tools)。
 
 ---
 
-## 开发与测试
+## 开发、测试与本地预览文档
 
 ```bash
-# 运行服务端单元测试
+# 运行服务端单元测试（36 项覆盖核心、代理、热更新、P0 与 P1）
 uv --directory server sync --extra dev
 uv --directory server run pytest -v
 
 # 重新编译单文件 MCP App 前端
 cd ui && npm install && npm run build
+
+# 本地实时预览在线文档站点（VitePress）
+cd docs && npm install && npm run docs:dev
 
 # 打包发布 ZIP 与 SHA256SUMS
 python3 scripts/package_release.py
