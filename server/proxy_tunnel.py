@@ -1,0 +1,1463 @@
+"""Zero-dependency pure-Python HTTP/HTTPS/SOCKS5 + RFC 6455 WebSocket proxy engine.
+
+Features:
+- Pure Python stdlib sockets + TLS (no PySocks / socksio / extra packages required).
+- Supports http://, https://, socks5://, socks5h:// upstream proxies with optional Basic/RFC1929 auth.
+- Smart routing priority with external no-TUN smart backoff:
+    1. agy-powertools no-TUN (reads plugin_data/agy-powertools/settings.json + env marker)
+    2. External process proxy env vars (HTTPS_PROXY / HTTP_PROXY / ALL_PROXY)
+    3. User-configured standalone ColabHub proxy (takes effect live without restart)
+    4. OS system proxy fallback (macOS scutil / Windows Registry / Linux gsettings / WSL)
+    5. Direct connection
+- Authenticated loopback HTTP CONNECT bridge (127.0.0.1:0 with per-process random Basic token)
+  so requests, AuthorizedSession, google-colab-cli, ContentsClient, and websocket-client all
+  traverse HTTP/HTTPS/SOCKS5/SOCKS5h transparently without extra dependencies.
+- Pure-Python RFC 6455 WebSocket client for silent 4-minute keep-alive heartbeats over any proxy.
+"""
+
+from __future__ import annotations
+
+import base64
+import hashlib
+import ipaddress
+import json
+import logging
+import os
+import re
+import secrets
+import select
+import socket
+import ssl
+import struct
+import threading
+import time
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any, Callable, Mapping, Optional
+from urllib.parse import unquote, urljoin, urlparse
+
+logger = logging.getLogger("colabhub.proxy")
+
+DEFAULT_PROXY_BYPASS = "localhost,127.0.0.1,::1"
+ALLOWED_PROTOCOLS = frozenset({"http", "https", "socks5", "socks5h"})
+PROXY_ENV_KEYS = ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy")
+REQUIRED_LOOPBACK = ("localhost", "127.0.0.1", "::1")
+UNSAFE_URL_RE = re.compile(r"[\x00-\x1f\x7f\s'\"`\\;$|&<>]")
+UNSAFE_BYPASS_RE = re.compile(r"[\x00-\x1f\x7f'\"`\\$|&<>]")
+CROSS_ORIGIN_STRIP_HEADERS = frozenset(
+    {
+        "authorization",
+        "x-goog-api-key",
+        "ocp-apim-subscription-key",
+        "ocp-apim-subscription-region",
+        "x-api-key",
+        "api-key",
+        "cookie",
+        "proxy-authorization",
+    }
+)
+WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+RELAY_USERNAME = "colabhub-relay"
+
+# Capture external environment at import time before ColabHub manages process proxy env.
+_INITIAL_ENV: dict[str, str] = dict(os.environ)
+
+_SYSTEM_PROXY_TTL_SEC = 30.0
+_sys_cache_lock = threading.Lock()
+_sys_cache_expires: float = 0.0
+_sys_cache_urls: list[str] = []
+
+
+class ProxyAuthRequiredError(RuntimeError):
+    """Raised when an upstream HTTP (407) or SOCKS5 proxy demands authentication."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.needs_auth = True
+
+
+def _create_ssl_context(verify: bool = True) -> ssl.SSLContext:
+    if not verify:
+        ctx = ssl.create_default_context()
+        ctx.check_hostname = False
+        ctx.verify_mode = ssl.CERT_NONE
+        return ctx
+    try:
+        import certifi  # bundled transitively with requests
+
+        return ssl.create_default_context(cafile=certifi.where())
+    except Exception:
+        return ssl.create_default_context()
+
+
+def default_port_for_scheme(scheme: str) -> int:
+    s = (scheme or "").lower().rstrip(":")
+    if s in ("https", "wss"):
+        return 443
+    if s in ("socks5", "socks5h"):
+        return 1080
+    return 80
+
+
+def normalize_proxy_url(raw: str = "") -> Optional[str]:
+    """Validate and normalize a proxy URL. Returns '' for empty, None for invalid."""
+    if not isinstance(raw, str):
+        return ""
+    trimmed = raw.strip()
+    if not trimmed:
+        return ""
+    if len(trimmed) > 256 or UNSAFE_URL_RE.search(trimmed):
+        return None
+    try:
+        parsed = urlparse(trimmed)
+    except ValueError:
+        return None
+    scheme = (parsed.scheme or "").lower()
+    if scheme not in ALLOWED_PROTOCOLS:
+        return None
+    host = parsed.hostname
+    if not host:
+        return None
+    if (parsed.path and parsed.path != "/") or parsed.params or parsed.query or parsed.fragment:
+        return None
+    try:
+        port = parsed.port
+    except ValueError:
+        return None
+    if port is not None and (port < 1 or port > 65535):
+        return None
+    auth = ""
+    if parsed.username is not None or parsed.password is not None:
+        user = parsed.username or ""
+        pwd = parsed.password or ""
+        auth = f"{user}:{pwd}@" if pwd else f"{user}@"
+    formatted_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+    port_part = f":{port}" if port is not None else ""
+    return f"{scheme}://{auth}{formatted_host}{port_part}"
+
+
+def is_valid_proxy_url(raw: str = "") -> bool:
+    if not isinstance(raw, str):
+        return False
+    if not raw.strip():
+        return True
+    return normalize_proxy_url(raw) is not None
+
+
+def mask_proxy_url(raw: str = "") -> str:
+    trimmed = str(raw or "").strip()
+    if not trimmed:
+        return ""
+    normalized = normalize_proxy_url(trimmed)
+    candidate = normalized or trimmed
+    try:
+        parsed = urlparse(candidate)
+        if parsed.username is None and parsed.password is None:
+            return normalized or trimmed
+        host = parsed.hostname or ""
+        fmt_host = f"[{host}]" if ":" in host and not host.startswith("[") else host
+        port_part = f":{parsed.port}" if parsed.port else ""
+        return f"{parsed.scheme}://***@{fmt_host}{port_part}"
+    except ValueError:
+        return re.sub(r"([a-z][a-z0-9+.-]*://)[^/?#]+@", r"\1***@", trimmed, flags=re.I)
+
+
+def normalize_proxy_bypass(raw: str = "") -> Optional[str]:
+    if not isinstance(raw, str):
+        return None
+    if len(raw) > 512 or UNSAFE_BYPASS_RE.search(raw):
+        return None
+    seen: set[str] = set()
+    ordered: list[str] = []
+
+    def _push(item: str) -> None:
+        clean = "::1" if item == "[::1]" else item.strip()
+        key = clean.lower()
+        if not clean or key in seen:
+            return
+        seen.add(key)
+        ordered.append(clean)
+
+    for req in REQUIRED_LOOPBACK:
+        _push(req)
+    for part in re.split(r"[,;\s]+", raw):
+        if part.strip():
+            _push(part)
+    combined = ",".join(ordered)
+    if len(combined) > 480:
+        return None
+    return combined
+
+
+def is_valid_proxy_bypass(raw: str = "") -> bool:
+    return normalize_proxy_bypass(raw) is not None
+
+
+def _combine_bypass(*lists: Optional[str]) -> str:
+    joined = ",".join(v.strip() for v in lists if isinstance(v, str) and v.strip())
+    return normalize_proxy_bypass(joined) or DEFAULT_PROXY_BYPASS
+
+
+def _is_loopback_or_private_host(host: str, scheme: str) -> bool:
+    if host in ("localhost", "::1") or host.endswith(".localhost"):
+        return True
+    try:
+        ip = ipaddress.ip_address(host.split("%", 1)[0])
+        if ip.is_loopback:
+            return True
+        if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped and ip.ipv4_mapped.is_loopback:
+            return True
+        if scheme in ("http", "ws") and (ip.is_private or ip.is_link_local):
+            return True
+    except ValueError:
+        if scheme in ("http", "ws") and host.endswith(".local"):
+            return True
+    return False
+
+
+def should_bypass_proxy(url_or_host: str, bypass_csv: str = DEFAULT_PROXY_BYPASS) -> bool:
+    """Return True if the target URL or host:port should bypass the proxy."""
+    if "://" in url_or_host:
+        parsed = urlparse(url_or_host)
+        scheme = (parsed.scheme or "https").lower()
+        host = (parsed.hostname or "").strip("[]").rstrip(".").lower()
+        try:
+            port = parsed.port or default_port_for_scheme(scheme)
+        except ValueError:
+            port = default_port_for_scheme(scheme)
+    else:
+        scheme = "https"
+        if url_or_host.startswith("["):
+            m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", url_or_host)
+            host = (m.group(1) if m else url_or_host).lower()
+            port = int(m.group(2)) if (m and m.group(2)) else 443
+        elif ":" in url_or_host:
+            h, p = url_or_host.rsplit(":", 1)
+            host = h.rstrip(".").lower()
+            port = int(p) if p.isdigit() else 443
+        else:
+            host = url_or_host.rstrip(".").lower()
+            port = 443
+
+    if not host:
+        return False
+    if _is_loopback_or_private_host(host, scheme):
+        return True
+
+    target_ip = None
+    try:
+        target_ip = ipaddress.ip_address(host.split("%", 1)[0])
+    except ValueError:
+        pass
+
+    port_str = str(port)
+    for raw_rule in re.split(r"[,;\s]+", bypass_csv or ""):
+        rule = raw_rule.strip().lower()
+        if not rule:
+            continue
+        if rule == "*":
+            return True
+        rule_host = rule
+        rule_port = ""
+        if "/" not in rule_host:
+            m = re.match(r"^(\[[^\]]+\]|[^:]+):(\d{1,5})$", rule_host)
+            if m:
+                rule_host, rule_port = m.group(1), m.group(2)
+        rule_host = rule_host.strip("[]")
+        if not rule_host:
+            continue
+        if rule_port and rule_port != port_str:
+            continue
+        if "/" in rule_host:
+            if target_ip is not None:
+                try:
+                    net = ipaddress.ip_network(rule_host, strict=False)
+                    if target_ip in net:
+                        return True
+                except ValueError:
+                    pass
+            continue
+        if rule_host.startswith("*."):
+            suffix = rule_host[2:]
+            if suffix and host.endswith(f".{suffix}"):
+                return True
+            continue
+        if rule_host.startswith("."):
+            suffix = rule_host[1:]
+            if suffix and (host == suffix or host.endswith(f".{suffix}")):
+                return True
+            continue
+        if "*" in rule_host:
+            pattern = "^" + re.escape(rule_host).replace(r"\*", ".*") + "$"
+            if re.match(pattern, host, flags=re.I):
+                return True
+            continue
+        if host == rule_host:
+            return True
+    return False
+
+
+def _is_own_relay_url(raw: str) -> bool:
+    try:
+        parsed = urlparse(raw)
+        return parsed.username == RELAY_USERNAME
+    except ValueError:
+        return False
+
+
+def _read_env_proxy_url(env: Mapping[str, str], protocol: str = "https") -> str:
+    keys = (
+        ("HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy", "HTTPS_PROXY", "https_proxy")
+        if protocol == "http"
+        else PROXY_ENV_KEYS
+    )
+    for key in keys:
+        val = env.get(key)
+        if isinstance(val, str) and val.strip() and not _is_own_relay_url(val):
+            norm = normalize_proxy_url(val)
+            if norm:
+                return norm
+    return ""
+
+
+def detect_powertools_proxy(
+    *, home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None
+) -> dict[str, Any]:
+    """Detect whether agy-powertools no-TUN proxy is active."""
+    base_home = Path(home) if home is not None else Path.home()
+    use_env = _INITIAL_ENV if env is None else env
+    env_bypass = use_env.get("NO_PROXY") or use_env.get("no_proxy") or ""
+    managed_spec = str(use_env.get("AGY_POWERTOOLS_PROXY_SPEC") or "").strip()
+
+    settings_path = (
+        base_home
+        / ".gemini"
+        / "antigravity"
+        / "plugin_data"
+        / "agy-powertools"
+        / "settings.json"
+    )
+    try:
+        if settings_path.exists():
+            saved = json.loads(settings_path.read_text(encoding="utf-8"))
+            if isinstance(saved, dict):
+                if saved.get("proxyEnabled") is True and saved.get("proxyUrl"):
+                    norm = normalize_proxy_url(str(saved["proxyUrl"]))
+                    if norm:
+                        return {
+                            "detected": True,
+                            "source": "powertools",
+                            "reason": "env+settings" if managed_spec else "settings",
+                            "active_in_env": bool(managed_spec),
+                            "proxy_url": norm,
+                            "display_url": mask_proxy_url(norm),
+                            "bypass": _combine_bypass(saved.get("proxyBypass"), env_bypass),
+                        }
+                elif saved.get("proxyEnabled") is False:
+                    return {
+                        "detected": False,
+                        "source": "",
+                        "reason": "",
+                        "active_in_env": bool(managed_spec),
+                        "proxy_url": "",
+                        "display_url": "",
+                        "bypass": _combine_bypass(env_bypass),
+                    }
+    except Exception:
+        pass
+
+    if managed_spec:
+        spec_url = normalize_proxy_url(managed_spec) or _read_env_proxy_url(use_env)
+        if spec_url:
+            return {
+                "detected": True,
+                "source": "powertools",
+                "reason": "env",
+                "active_in_env": True,
+                "proxy_url": spec_url,
+                "display_url": mask_proxy_url(spec_url),
+                "bypass": _combine_bypass(env_bypass),
+            }
+
+    return {
+        "detected": False,
+        "source": "",
+        "reason": "",
+        "active_in_env": False,
+        "proxy_url": "",
+        "display_url": "",
+        "bypass": _combine_bypass(env_bypass),
+    }
+
+
+def detect_external_notun_proxy(
+    *, home: Optional[Path] = None, env: Optional[Mapping[str, str]] = None, protocol: str = "https"
+) -> dict[str, Any]:
+    """Detect agy-powertools or externally injected proxy environment variables."""
+    use_env = _INITIAL_ENV if env is None else env
+    pt = detect_powertools_proxy(home=home, env=use_env)
+    if pt["detected"]:
+        return {
+            "detected": True,
+            "source": "powertools",
+            "reason": pt["reason"],
+            "proxy_url": pt["proxy_url"],
+            "display_url": pt["display_url"],
+            "bypass": pt["bypass"],
+            "powertools": pt,
+        }
+
+    env_url = _read_env_proxy_url(use_env, protocol=protocol)
+    if env_url:
+        env_bypass = use_env.get("NO_PROXY") or use_env.get("no_proxy") or ""
+        return {
+            "detected": True,
+            "source": "env",
+            "reason": "process_env",
+            "proxy_url": env_url,
+            "display_url": mask_proxy_url(env_url),
+            "bypass": _combine_bypass(env_bypass),
+            "powertools": pt,
+        }
+
+    return {
+        "detected": False,
+        "source": "",
+        "reason": "",
+        "proxy_url": "",
+        "display_url": "",
+        "bypass": DEFAULT_PROXY_BYPASS,
+        "powertools": pt,
+    }
+
+
+def _get_cached_system_proxy_urls(
+    reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
+) -> list[str]:
+    global _sys_cache_expires, _sys_cache_urls
+    if reader is not None:
+        try:
+            cands = reader() or []
+            return list(
+                dict.fromkeys(
+                    u for c in cands if (u := normalize_proxy_url(str(c.get("url") or "")))
+                )
+            )
+        except Exception:
+            return []
+
+    now = time.monotonic()
+    with _sys_cache_lock:
+        if now < _sys_cache_expires:
+            return list(_sys_cache_urls)
+
+    urls: list[str] = []
+    try:
+        from proxy_detect import read_system_proxy_candidates
+
+        cands = read_system_proxy_candidates(timeout_sec=0.8)
+        urls = list(
+            dict.fromkeys(
+                u for c in cands if (u := normalize_proxy_url(str(c.get("url") or "")))
+            )
+        )
+    except Exception:
+        urls = []
+
+    with _sys_cache_lock:
+        _sys_cache_urls = urls
+        _sys_cache_expires = time.monotonic() + _SYSTEM_PROXY_TTL_SEC
+    return list(urls)
+
+
+def invalidate_system_proxy_cache() -> None:
+    global _sys_cache_expires, _sys_cache_urls
+    with _sys_cache_lock:
+        _sys_cache_expires = 0.0
+        _sys_cache_urls = []
+
+
+def resolve_effective_proxy(
+    config: Optional[Mapping[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    allow_system_fallback: bool = True,
+) -> dict[str, Any]:
+    """Resolve active proxy route according to 5-tier priority with smart backoff."""
+    cfg = dict(config or {})
+    external = detect_external_notun_proxy(home=home, env=env)
+    self_enabled = bool(cfg.get("proxy_enabled", False))
+    self_url = normalize_proxy_url(str(cfg.get("proxy_url") or "")) or ""
+    self_bypass = normalize_proxy_bypass(str(cfg.get("proxy_bypass") or "")) or DEFAULT_PROXY_BYPASS
+
+    if external["detected"]:
+        return {
+            "mode": external["source"],  # "powertools" | "env"
+            "proxy_url": external["proxy_url"],
+            "display_url": external["display_url"],
+            "bypass": external["bypass"],
+            "backed_off": True,
+            "backoff_source": external["source"],
+            "self_enabled": self_enabled,
+            "self_url": self_url,
+            "self_display_url": mask_proxy_url(self_url),
+            "self_bypass": self_bypass,
+            "powertools": external["powertools"],
+        }
+
+    if self_enabled and self_url:
+        return {
+            "mode": "self",
+            "proxy_url": self_url,
+            "display_url": mask_proxy_url(self_url),
+            "bypass": self_bypass,
+            "backed_off": False,
+            "backoff_source": "",
+            "self_enabled": self_enabled,
+            "self_url": self_url,
+            "self_display_url": mask_proxy_url(self_url),
+            "self_bypass": self_bypass,
+            "powertools": external["powertools"],
+        }
+
+    if allow_system_fallback:
+        sys_urls = _get_cached_system_proxy_urls(reader=system_reader)
+        if sys_urls:
+            first = sys_urls[0]
+            return {
+                "mode": "system",
+                "proxy_url": first,
+                "display_url": mask_proxy_url(first),
+                "bypass": self_bypass,
+                "backed_off": False,
+                "backoff_source": "",
+                "self_enabled": self_enabled,
+                "self_url": self_url,
+                "self_display_url": mask_proxy_url(self_url),
+                "self_bypass": self_bypass,
+                "powertools": external["powertools"],
+            }
+
+    return {
+        "mode": "direct",
+        "proxy_url": "",
+        "display_url": "",
+        "bypass": self_bypass,
+        "backed_off": False,
+        "backoff_source": "",
+        "self_enabled": self_enabled,
+        "self_url": self_url,
+        "self_display_url": mask_proxy_url(self_url),
+        "self_bypass": self_bypass,
+        "powertools": external["powertools"],
+    }
+
+
+def inspect_proxy_state(
+    config: Optional[Mapping[str, Any]] = None,
+    *,
+    home: Optional[Path] = None,
+    env: Optional[Mapping[str, str]] = None,
+    system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
+) -> dict[str, Any]:
+    eff = resolve_effective_proxy(
+        config=config, home=home, env=env, system_reader=system_reader
+    )
+    mode_labels = {
+        "powertools": "已自动退让并复用 Agy Powertools 免 TUN 代理",
+        "env": "已自动退让并复用外部进程代理环境变量",
+        "self": "使用 ColabHub 独立免 TUN 代理",
+        "system": "自动回退至操作系统代理",
+        "direct": "直连（未检测到外部代理且未开启独立代理）",
+    }
+    return {
+        "effective_mode": eff["mode"],
+        "mode_label": mode_labels.get(eff["mode"], eff["mode"]),
+        "effective_display_url": eff["display_url"],
+        "backed_off": eff["backed_off"],
+        "backoff_source": eff["backoff_source"],
+        "proxy_enabled": eff["self_enabled"],
+        "proxy_url": eff["self_url"],
+        "proxy_display_url": eff["self_display_url"],
+        "proxy_bypass": eff["self_bypass"],
+        "powertools_detected": eff["powertools"]["detected"],
+        "powertools_display_url": eff["powertools"]["display_url"],
+    }
+
+
+# ==================== Pure-Python Socket Tunneling Primitives ====================
+
+
+def _recv_exact(sock: socket.socket, n: int) -> bytes:
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = sock.recv(n - len(buf))
+        if not chunk:
+            raise ConnectionError("Unexpected EOF while reading from proxy socket")
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_http_header_block(sock: socket.socket, max_bytes: int = 65536) -> tuple[bytes, bytes]:
+    buf = bytearray()
+    while True:
+        idx = buf.find(b"\r\n\r\n")
+        if idx != -1:
+            return bytes(buf[:idx]), bytes(buf[idx + 4 :])
+        if len(buf) >= max_bytes:
+            raise ValueError("HTTP header block exceeded limit")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("Unexpected EOF before end of HTTP headers")
+        buf.extend(chunk)
+
+
+def dial_socks5(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    *,
+    username: str = "",
+    password: str = "",
+    timeout: float = 8.0,
+    resolve_local: bool = False,
+) -> socket.socket:
+    """Establish a raw TCP tunnel through a SOCKS5/SOCKS5h proxy using pure stdlib sockets."""
+    sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    try:
+        sock.settimeout(timeout)
+        has_auth = bool(username or password)
+        methods = bytes([0x05, 0x02, 0x00, 0x02]) if has_auth else bytes([0x05, 0x01, 0x00])
+        sock.sendall(methods)
+        ver, chosen = _recv_exact(sock, 2)
+        if ver != 0x05:
+            raise ConnectionError(f"Invalid SOCKS5 version: {ver}")
+        if chosen == 0xFF:
+            raise ProxyAuthRequiredError("SOCKS5 代理需要认证或拒绝了认证方式")
+        if chosen == 0x02:
+            if not has_auth:
+                raise ProxyAuthRequiredError("SOCKS5 代理要求用户名/密码认证")
+            ub = username.encode("utf-8")
+            pb = password.encode("utf-8")
+            if len(ub) > 255 or len(pb) > 255:
+                raise ValueError("SOCKS5 credentials exceed 255 bytes")
+            sock.sendall(bytes([0x01, len(ub)]) + ub + bytes([len(pb)]) + pb)
+            aver, astatus = _recv_exact(sock, 2)
+            if aver != 0x01 or astatus != 0x00:
+                raise ProxyAuthRequiredError("SOCKS5 代理用户名或密码认证失败")
+        elif chosen != 0x00:
+            raise ConnectionError(f"Unsupported SOCKS5 auth method: {chosen}")
+
+        clean_target = target_host.strip("[]")
+        if resolve_local:
+            try:
+                ipaddress.ip_address(clean_target)
+            except ValueError:
+                clean_target = socket.gethostbyname(clean_target)
+
+        addr_payload: bytes
+        try:
+            ip = ipaddress.ip_address(clean_target)
+            if isinstance(ip, ipaddress.IPv4Address):
+                addr_payload = bytes([0x01]) + ip.packed
+            else:
+                addr_payload = bytes([0x04]) + ip.packed
+        except ValueError:
+            host_bytes = clean_target.encode("idna")
+            if len(host_bytes) > 255:
+                raise ValueError("Target hostname too long for SOCKS5")
+            addr_payload = bytes([0x03, len(host_bytes)]) + host_bytes
+
+        req = bytes([0x05, 0x01, 0x00]) + addr_payload + struct.pack("!H", target_port)
+        sock.sendall(req)
+
+        rver, rep, _rsv, atyp = _recv_exact(sock, 4)
+        if rver != 0x05:
+            raise ConnectionError(f"Invalid SOCKS5 reply version: {rver}")
+        if atyp == 0x01:
+            _recv_exact(sock, 4 + 2)
+        elif atyp == 0x04:
+            _recv_exact(sock, 16 + 2)
+        elif atyp == 0x03:
+            dlen = _recv_exact(sock, 1)[0]
+            _recv_exact(sock, dlen + 2)
+        else:
+            raise ConnectionError(f"Unknown SOCKS5 reply ATYP: {atyp}")
+
+        if rep != 0x00:
+            raise ConnectionError(f"SOCKS5 CONNECT failed with code 0x{rep:02x}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def dial_http_connect(
+    proxy_host: str,
+    proxy_port: int,
+    target_host: str,
+    target_port: int,
+    *,
+    username: str = "",
+    password: str = "",
+    use_tls_proxy: bool = False,
+    timeout: float = 8.0,
+) -> socket.socket:
+    """Establish a TCP tunnel via HTTP or HTTPS CONNECT proxy."""
+    raw_sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
+    sock: socket.socket = raw_sock
+    try:
+        sock.settimeout(timeout)
+        if use_tls_proxy:
+            ctx = _create_ssl_context(verify=True)
+            sock = ctx.wrap_socket(raw_sock, server_hostname=proxy_host)
+
+        clean = target_host.strip("[]")
+        host_port = f"[{clean}]:{target_port}" if ":" in clean else f"{clean}:{target_port}"
+        lines = [
+            f"CONNECT {host_port} HTTP/1.1",
+            f"Host: {host_port}",
+            "Proxy-Connection: Keep-Alive",
+        ]
+        if username or password:
+            token = base64.b64encode(f"{username}:{password}".encode("utf-8")).decode("ascii")
+            lines.append(f"Proxy-Authorization: Basic {token}")
+        payload = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        sock.sendall(payload)
+
+        header_bytes, _rest = _read_http_header_block(sock)
+        status_line = header_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
+        m = re.match(r"^HTTP/\d\.\d\s+(\d{3})", status_line)
+        status = int(m.group(1)) if m else 0
+        if status == 407:
+            raise ProxyAuthRequiredError("HTTP 代理需要认证 (HTTP 407)", status_code=407)
+        if not (200 <= status < 300):
+            raise ConnectionError(f"HTTP CONNECT failed: {status_line}")
+        return sock
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+def dial_via_proxy(
+    target_host: str,
+    target_port: int,
+    *,
+    proxy_url: Optional[str] = None,
+    timeout: float = 8.0,
+    wrap_tls: bool = False,
+    tls_verify: bool = True,
+) -> socket.socket:
+    """Connect TCP (and optionally TLS) to target_host:target_port directly or via proxy_url."""
+    clean_target = target_host.strip("[]")
+    if proxy_url:
+        parsed = urlparse(proxy_url)
+        scheme = (parsed.scheme or "http").lower()
+        phost = parsed.hostname or ""
+        pport = parsed.port or default_port_for_scheme(scheme)
+        user = unquote(parsed.username or "")
+        pwd = unquote(parsed.password or "")
+        if scheme in ("socks5", "socks5h"):
+            sock = dial_socks5(
+                phost,
+                pport,
+                clean_target,
+                target_port,
+                username=user,
+                password=pwd,
+                timeout=timeout,
+                resolve_local=False,
+            )
+        elif scheme in ("http", "https"):
+            sock = dial_http_connect(
+                phost,
+                pport,
+                clean_target,
+                target_port,
+                username=user,
+                password=pwd,
+                use_tls_proxy=(scheme == "https"),
+                timeout=timeout,
+            )
+        else:
+            raise ValueError(f"Unsupported proxy scheme: {scheme}")
+    else:
+        sock = socket.create_connection((clean_target, target_port), timeout=timeout)
+        sock.settimeout(timeout)
+
+    if wrap_tls:
+        try:
+            ctx = _create_ssl_context(verify=tls_verify)
+            return ctx.wrap_socket(sock, server_hostname=clean_target)
+        except Exception:
+            try:
+                sock.close()
+            except OSError:
+                pass
+            raise
+    return sock
+
+
+@dataclass
+class SimpleHttpResponse:
+    status: int
+    reason: str
+    headers: dict[str, str]
+    body: bytes
+    url: str
+
+
+def _read_chunked_body(sock: socket.socket, initial: bytes, max_bytes: int) -> bytes:
+    buf = bytearray(initial)
+    out = bytearray()
+
+    def _ensure_line() -> bytes:
+        while True:
+            idx = buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(buf[:idx])
+                del buf[: idx + 2]
+                return line
+            chunk = sock.recv(4096)
+            if not chunk:
+                raise ConnectionError("EOF while reading chunked size")
+            buf.extend(chunk)
+
+    def _ensure_bytes(n: int) -> bytes:
+        while len(buf) < n:
+            chunk = sock.recv(max(4096, n - len(buf)))
+            if not chunk:
+                raise ConnectionError("EOF while reading chunked payload")
+            buf.extend(chunk)
+        data = bytes(buf[:n])
+        del buf[:n]
+        return data
+
+    while True:
+        size_line = _ensure_line().split(b";", 1)[0].strip()
+        size = int(size_line, 16)
+        if size == 0:
+            break
+        if len(out) + size > max_bytes:
+            raise ValueError("HTTP response exceeded max_bytes")
+        out.extend(_ensure_bytes(size))
+        _ensure_bytes(2)  # CRLF
+    return bytes(out)
+
+
+def https_request_via_proxy(
+    url: str,
+    proxy_url: Optional[str] = None,
+    *,
+    method: str = "GET",
+    headers: Optional[Mapping[str, str]] = None,
+    body: Optional[bytes] = None,
+    timeout: float = 8.0,
+    follow_redirects: bool = False,
+    max_redirects: int = 5,
+    max_bytes: int = 32 * 1024 * 1024,
+) -> SimpleHttpResponse:
+    """Zero-dependency HTTP/HTTPS request through HTTP/HTTPS/SOCKS5/SOCKS5h proxy."""
+    current_url = url
+    req_method = method.upper()
+    req_headers = dict(headers or {})
+    req_body = body
+
+    for _ in range(max_redirects + 1):
+        parsed = urlparse(current_url)
+        scheme = (parsed.scheme or "https").lower()
+        host = parsed.hostname or ""
+        port = parsed.port or default_port_for_scheme(scheme)
+        path_q = parsed.path or "/"
+        if parsed.query:
+            path_q += f"?{parsed.query}"
+
+        use_proxy = proxy_url if (proxy_url and not should_bypass_proxy(current_url)) else None
+        is_plain_http_over_http_proxy = (
+            scheme == "http"
+            and use_proxy is not None
+            and urlparse(use_proxy).scheme.lower() in ("http", "https")
+        )
+
+        if is_plain_http_over_http_proxy:
+            p = urlparse(use_proxy or "")
+            phost = p.hostname or ""
+            pport = p.port or default_port_for_scheme(p.scheme)
+            raw = socket.create_connection((phost, pport), timeout=timeout)
+            sock: socket.socket = (
+                _create_ssl_context().wrap_socket(raw, server_hostname=phost)
+                if p.scheme.lower() == "https"
+                else raw
+            )
+            req_target = current_url
+        else:
+            sock = dial_via_proxy(
+                host,
+                port,
+                proxy_url=use_proxy,
+                timeout=timeout,
+                wrap_tls=(scheme == "https"),
+            )
+            req_target = path_q
+
+        try:
+            sock.settimeout(timeout)
+            host_hdr = f"{host}:{port}" if parsed.port else host
+            hdrs = {
+                "Host": host_hdr,
+                "Connection": "close",
+                "User-Agent": "Antigravity-ColabHub/1.0",
+                **req_headers,
+            }
+            if is_plain_http_over_http_proxy and use_proxy:
+                p = urlparse(use_proxy)
+                if p.username or p.password:
+                    tok = base64.b64encode(
+                        f"{unquote(p.username or '')}:{unquote(p.password or '')}".encode("utf-8")
+                    ).decode("ascii")
+                    hdrs["Proxy-Authorization"] = f"Basic {tok}"
+            if req_body is not None:
+                hdrs["Content-Length"] = str(len(req_body))
+
+            head = f"{req_method} {req_target} HTTP/1.1\r\n" + "".join(
+                f"{k}: {v}\r\n" for k, v in hdrs.items()
+            ) + "\r\n"
+            sock.sendall(head.encode("latin-1"))
+            if req_body:
+                sock.sendall(req_body)
+
+            header_bytes, rest = _read_http_header_block(sock)
+            lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
+            status_parts = lines[0].split(" ", 2)
+            status = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+            reason = status_parts[2] if len(status_parts) >= 3 else ""
+            resp_headers: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    resp_headers[k.strip().lower()] = v.strip()
+
+            if req_method == "HEAD" or status in (204, 304) or (100 <= status < 200):
+                resp_body = b""
+            elif "chunked" in resp_headers.get("transfer-encoding", "").lower():
+                resp_body = _read_chunked_body(sock, rest, max_bytes=max_bytes)
+            elif "content-length" in resp_headers and resp_headers["content-length"].isdigit():
+                cl = int(resp_headers["content-length"])
+                if cl > max_bytes:
+                    raise ValueError("HTTP response Content-Length exceeded max_bytes")
+                buf = bytearray(rest)
+                while len(buf) < cl:
+                    chunk = sock.recv(min(65536, cl - len(buf)))
+                    if not chunk:
+                        break
+                    buf.extend(chunk)
+                resp_body = bytes(buf[:cl])
+            else:
+                buf = bytearray(rest)
+                while True:
+                    chunk = sock.recv(65536)
+                    if not chunk:
+                        break
+                    if len(buf) + len(chunk) > max_bytes:
+                        raise ValueError("HTTP response exceeded max_bytes")
+                    buf.extend(chunk)
+                resp_body = bytes(buf)
+        finally:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+        if follow_redirects and status in (301, 302, 303, 307, 308) and "location" in resp_headers:
+            next_url = urljoin(current_url, resp_headers["location"])
+            prev_origin = (parsed.scheme, parsed.hostname, parsed.port)
+            np = urlparse(next_url)
+            next_origin = (np.scheme, np.hostname, np.port)
+            if prev_origin != next_origin:
+                req_headers = {
+                    k: v for k, v in req_headers.items() if k.lower() not in CROSS_ORIGIN_STRIP_HEADERS
+                }
+            if status == 303 or (status in (301, 302) and req_method == "POST"):
+                req_method = "GET"
+                req_body = None
+            current_url = next_url
+            continue
+
+        return SimpleHttpResponse(
+            status=status,
+            reason=reason,
+            headers=resp_headers,
+            body=resp_body,
+            url=current_url,
+        )
+
+    raise RuntimeError("Too many HTTP redirects")
+
+
+def probe_proxy_connectivity(
+    proxy_url: Optional[str],
+    *,
+    verify_url: str = "https://colaboratory.googleapis.com/",
+    timeout: float = 4.0,
+) -> dict[str, Any]:
+    """Verify proxy connectivity & measure round-trip latency against Google Colab."""
+    t0 = time.monotonic()
+    norm = normalize_proxy_url(proxy_url or "") if proxy_url else ""
+    if proxy_url and norm is None:
+        return {"ok": False, "needs_auth": False, "latency_ms": 0, "error": "代理 URL 格式无效"}
+    try:
+        resp = https_request_via_proxy(
+            verify_url,
+            norm or None,
+            method="HEAD",
+            timeout=timeout,
+            follow_redirects=False,
+        )
+        latency_ms = max(1, int((time.monotonic() - t0) * 1000))
+        ok = 100 <= resp.status < 600
+        return {
+            "ok": ok,
+            "verified": ok,
+            "needs_auth": False,
+            "status": resp.status,
+            "latency_ms": latency_ms,
+            "error": None if ok else f"HTTP {resp.status}",
+        }
+    except ProxyAuthRequiredError as exc:
+        return {
+            "ok": False,
+            "verified": False,
+            "needs_auth": True,
+            "latency_ms": max(1, int((time.monotonic() - t0) * 1000)),
+            "error": str(exc),
+        }
+    except Exception as exc:
+        return {
+            "ok": False,
+            "verified": False,
+            "needs_auth": False,
+            "latency_ms": max(1, int((time.monotonic() - t0) * 1000)),
+            "error": str(exc),
+        }
+
+
+# ==================== Pure-Python RFC 6455 WebSocket Client ====================
+
+
+class SimpleWebSocket:
+    """Minimal RFC 6455 client WebSocket over any proxied or direct TCP/TLS socket."""
+
+    def __init__(self, sock: socket.socket, initial_buf: bytes = b"") -> None:
+        self._sock = sock
+        self._buf = bytearray(initial_buf)
+        self._closed = False
+
+    def _read_exact(self, n: int) -> bytes:
+        while len(self._buf) < n:
+            chunk = self._sock.recv(max(4096, n - len(self._buf)))
+            if not chunk:
+                raise ConnectionError("WebSocket closed unexpectedly")
+            self._buf.extend(chunk)
+        data = bytes(self._buf[:n])
+        del self._buf[:n]
+        return data
+
+    def _send_frame(self, opcode: int, payload: bytes) -> None:
+        if self._closed:
+            raise ConnectionError("WebSocket already closed")
+        mask_key = secrets.token_bytes(4)
+        length = len(payload)
+        header = bytearray([0x80 | (opcode & 0x0F)])
+        if length < 126:
+            header.append(0x80 | length)
+        elif length < 65536:
+            header.append(0x80 | 126)
+            header.extend(struct.pack("!H", length))
+        else:
+            header.append(0x80 | 127)
+            header.extend(struct.pack("!Q", length))
+        header.extend(mask_key)
+        masked = bytes(b ^ mask_key[i & 3] for i, b in enumerate(payload))
+        self._sock.sendall(bytes(header) + masked)
+
+    def send_text(self, text: str) -> None:
+        self._send_frame(0x1, text.encode("utf-8"))
+
+    def recv_text(self, timeout: float = 5.0) -> Optional[str]:
+        self._sock.settimeout(timeout)
+        fragments: list[bytes] = []
+        while True:
+            b1, b2 = self._read_exact(2)
+            fin = bool(b1 & 0x80)
+            opcode = b1 & 0x0F
+            masked = bool(b2 & 0x80)
+            length = b2 & 0x7F
+            if length == 126:
+                length = struct.unpack("!H", self._read_exact(2))[0]
+            elif length == 127:
+                length = struct.unpack("!Q", self._read_exact(8))[0]
+            mask = self._read_exact(4) if masked else b""
+            payload = self._read_exact(length) if length else b""
+            if masked:
+                payload = bytes(b ^ mask[i & 3] for i, b in enumerate(payload))
+
+            if opcode == 0x8:  # close
+                self._closed = True
+                return None
+            if opcode == 0x9:  # ping -> pong
+                try:
+                    self._send_frame(0xA, payload)
+                except OSError:
+                    pass
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode in (0x1, 0x2, 0x0):
+                fragments.append(payload)
+                if fin:
+                    return b"".join(fragments).decode("utf-8", errors="replace")
+
+    def close(self) -> None:
+        if not self._closed:
+            try:
+                self._send_frame(0x8, b"")
+            except Exception:
+                pass
+            self._closed = True
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+
+
+def open_rfc6455_websocket(
+    ws_url: str,
+    *,
+    proxy_url: Optional[str] = None,
+    bypass_csv: str = DEFAULT_PROXY_BYPASS,
+    headers: Optional[Mapping[str, str]] = None,
+    timeout: float = 6.0,
+) -> SimpleWebSocket:
+    """Open an RFC 6455 WebSocket directly or through HTTP/HTTPS/SOCKS5/SOCKS5h proxy."""
+    parsed = urlparse(ws_url)
+    scheme = (parsed.scheme or "wss").lower()
+    host = parsed.hostname or ""
+    port = parsed.port or default_port_for_scheme(scheme)
+    path_q = parsed.path or "/"
+    if parsed.query:
+        path_q += f"?{parsed.query}"
+
+    use_proxy = proxy_url if (proxy_url and not should_bypass_proxy(ws_url, bypass_csv)) else None
+    sock = dial_via_proxy(
+        host,
+        port,
+        proxy_url=use_proxy,
+        timeout=timeout,
+        wrap_tls=(scheme == "wss"),
+    )
+    try:
+        sock.settimeout(timeout)
+        ws_key = base64.b64encode(secrets.token_bytes(16)).decode("ascii")
+        expected_accept = base64.b64encode(
+            hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
+        ).decode("ascii")
+        host_hdr = f"{host}:{port}" if parsed.port else host
+        req_headers = {
+            "Host": host_hdr,
+            "Upgrade": "websocket",
+            "Connection": "Upgrade",
+            "Sec-WebSocket-Key": ws_key,
+            "Sec-WebSocket-Version": "13",
+            "User-Agent": "Antigravity-ColabHub/1.0",
+            **dict(headers or {}),
+        }
+        req = f"GET {path_q} HTTP/1.1\r\n" + "".join(
+            f"{k}: {v}\r\n" for k, v in req_headers.items()
+        ) + "\r\n"
+        sock.sendall(req.encode("latin-1"))
+
+        header_bytes, rest = _read_http_header_block(sock)
+        lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
+        if " 101" not in lines[0]:
+            raise ConnectionError(f"WebSocket upgrade rejected: {lines[0]}")
+        resp_hdrs: dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                k, v = line.split(":", 1)
+                resp_hdrs[k.strip().lower()] = v.strip()
+        if resp_hdrs.get("sec-websocket-accept") != expected_accept:
+            raise ConnectionError("Invalid Sec-WebSocket-Accept header")
+        return SimpleWebSocket(sock, rest)
+    except Exception:
+        try:
+            sock.close()
+        except OSError:
+            pass
+        raise
+
+
+# ==================== Authenticated Loopback HTTP CONNECT Relay ====================
+
+
+def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
+    try:
+        a.setblocking(False)
+        b.setblocking(False)
+        sockets = [a, b]
+        while True:
+            r, _, e = select.select(sockets, [], sockets, 30.0)
+            if e:
+                break
+            if not r:
+                continue
+            for src in r:
+                dst = b if src is a else a
+                try:
+                    data = src.recv(65536)
+                except BlockingIOError:
+                    continue
+                if not data:
+                    return
+                view = memoryview(data)
+                while view:
+                    try:
+                        sent = dst.send(view)
+                        if sent <= 0:
+                            return
+                        view = view[sent:]
+                    except BlockingIOError:
+                        select.select([], [dst], [], 10.0)
+    except OSError:
+        pass
+    finally:
+        for s in (a, b):
+            try:
+                s.close()
+            except OSError:
+                pass
+
+
+class LoopbackProxyRelay:
+    """In-process authenticated loopback HTTP CONNECT bridge to any effective upstream proxy.
+
+    Allows `requests`, `AuthorizedSession`, `google-colab-cli`, `ContentsClient`, and
+    `websocket-client` to traverse HTTP/HTTPS/SOCKS5/SOCKS5h proxies with zero third-party
+    proxy dependencies and live zero-restart reconfiguration.
+    """
+
+    def __init__(self, config_getter: Callable[[], Mapping[str, Any]]) -> None:
+        self._config_getter = config_getter
+        self._secret = secrets.token_hex(16)
+        self._expected_auth = base64.b64encode(
+            f"{RELAY_USERNAME}:{self._secret}".encode("ascii")
+        ).decode("ascii")
+        self._lock = threading.Lock()
+        self._server_sock: Optional[socket.socket] = None
+        self._port: int = 0
+        self._running = False
+
+    def ensure_started(self) -> str:
+        with self._lock:
+            if self._running and self._port > 0:
+                return self.relay_url
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("127.0.0.1", 0))
+            srv.listen(64)
+            self._port = int(srv.getsockname()[1])
+            self._server_sock = srv
+            self._running = True
+            threading.Thread(
+                target=self._accept_loop, args=(srv,), name="colabhub-proxy-relay", daemon=True
+            ).start()
+            return self.relay_url
+
+    @property
+    def relay_url(self) -> str:
+        return f"http://{RELAY_USERNAME}:{self._secret}@127.0.0.1:{self._port}"
+
+    def stop(self) -> None:
+        with self._lock:
+            self._running = False
+            if self._server_sock is not None:
+                try:
+                    self._server_sock.close()
+                except OSError:
+                    pass
+                self._server_sock = None
+            self._port = 0
+
+    def _accept_loop(self, srv: socket.socket) -> None:
+        while self._running:
+            try:
+                client, _addr = srv.accept()
+            except OSError:
+                break
+            threading.Thread(
+                target=self._handle_client, args=(client,), daemon=True
+            ).start()
+
+    def _check_auth(self, headers: dict[str, str]) -> bool:
+        raw = headers.get("proxy-authorization", "")
+        if not raw.lower().startswith("basic "):
+            return False
+        return secrets.compare_digest(raw[6:].strip(), self._expected_auth)
+
+    def _handle_client(self, client: socket.socket) -> None:
+        upstream: Optional[socket.socket] = None
+        try:
+            client.settimeout(15.0)
+            header_bytes, rest = _read_http_header_block(client)
+            lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
+            if not lines:
+                return
+            parts = lines[0].split(" ")
+            if len(parts) < 3:
+                return
+            method, target, _proto = parts[0].upper(), parts[1], parts[2]
+            hdrs: dict[str, str] = {}
+            for line in lines[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    hdrs[k.strip().lower()] = v.strip()
+
+            if not self._check_auth(hdrs):
+                client.sendall(
+                    b"HTTP/1.1 407 Proxy Authentication Required\r\n"
+                    b"Proxy-Authenticate: Basic realm=\"colabhub\"\r\n"
+                    b"Content-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+                return
+
+            eff = resolve_effective_proxy(self._config_getter())
+            eff_proxy = eff["proxy_url"] or None
+            bypass = eff["bypass"]
+
+            if method == "CONNECT":
+                if target.startswith("["):
+                    m = re.match(r"^\[([^\]]+)\]:(\d+)$", target)
+                    thost, tport = (m.group(1), int(m.group(2))) if m else (target, 443)
+                elif ":" in target:
+                    thost, p_str = target.rsplit(":", 1)
+                    tport = int(p_str)
+                else:
+                    thost, tport = target, 443
+
+                use_proxy = (
+                    None
+                    if should_bypass_proxy(f"https://{thost}:{tport}", bypass)
+                    else eff_proxy
+                )
+                upstream = dial_via_proxy(thost, tport, proxy_url=use_proxy, timeout=12.0)
+                client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if rest:
+                    upstream.sendall(rest)
+                _pipe_sockets(client, upstream)
+                upstream = None
+                return
+
+            # Plain HTTP request forwarding
+            parsed = urlparse(target)
+            thost = parsed.hostname or ""
+            tport = parsed.port or 80
+            path_q = parsed.path or "/"
+            if parsed.query:
+                path_q += f"?{parsed.query}"
+            use_proxy = None if should_bypass_proxy(target, bypass) else eff_proxy
+            upstream = dial_via_proxy(thost, tport, proxy_url=use_proxy, timeout=12.0)
+
+            out_lines = [f"{method} {path_q} HTTP/1.1"]
+            for line in lines[1:]:
+                low_k = line.split(":", 1)[0].strip().lower()
+                if low_k in ("proxy-authorization", "proxy-connection"):
+                    continue
+                out_lines.append(line)
+            upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1"))
+            if rest:
+                upstream.sendall(rest)
+            _pipe_sockets(client, upstream)
+            upstream = None
+        except Exception as exc:
+            logger.debug("Loopback proxy relay connection error: %s", exc)
+            try:
+                client.sendall(
+                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                )
+            except OSError:
+                pass
+        finally:
+            if upstream is not None:
+                try:
+                    upstream.close()
+                except OSError:
+                    pass
+            try:
+                client.close()
+            except OSError:
+                pass
+
+
+_relay_lock = threading.Lock()
+_global_relay: Optional[LoopbackProxyRelay] = None
+
+
+def _default_config_getter() -> dict[str, Any]:
+    try:
+        from settings import collect_proxy_config, load_settings
+
+        return collect_proxy_config(load_settings())
+    except Exception:
+        return {}
+
+
+def get_proxy_relay() -> LoopbackProxyRelay:
+    global _global_relay
+    with _relay_lock:
+        if _global_relay is None:
+            _global_relay = LoopbackProxyRelay(_default_config_getter)
+        return _global_relay
+
+
+def get_requests_proxies(config: Optional[Mapping[str, Any]] = None) -> dict[str, str]:
+    """Return a requests-compatible proxies dict routed through our pure-Python relay."""
+    cfg = dict(config) if config is not None else _default_config_getter()
+    eff = resolve_effective_proxy(cfg)
+    if eff["mode"] == "direct" or not eff["proxy_url"]:
+        return {}
+    relay_url = get_proxy_relay().ensure_started()
+    return {"http": relay_url, "https": relay_url}
+
+
+def sync_process_proxy_env(config: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:
+    """Sync process proxy env vars so google-colab-cli & websocket-client use the live relay."""
+    cfg = dict(config) if config is not None else _default_config_getter()
+    eff = resolve_effective_proxy(cfg)
+    if eff["mode"] == "direct" or not eff["proxy_url"]:
+        for key in ("HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"):
+            cur = os.environ.get(key, "")
+            if _is_own_relay_url(cur):
+                os.environ.pop(key, None)
+        return eff
+
+    relay_url = get_proxy_relay().ensure_started()
+    os.environ["HTTPS_PROXY"] = relay_url
+    os.environ["https_proxy"] = relay_url
+    os.environ["HTTP_PROXY"] = relay_url
+    os.environ["http_proxy"] = relay_url
+    os.environ["NO_PROXY"] = eff["bypass"]
+    os.environ["no_proxy"] = eff["bypass"]
+    # Clear ALL_PROXY when it holds socks5:// so requests/urllib3 won't demand PySocks
+    for k in ("ALL_PROXY", "all_proxy"):
+        if os.environ.get(k, "").lower().startswith("socks"):
+            os.environ.pop(k, None)
+    return eff

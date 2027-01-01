@@ -1,0 +1,625 @@
+"""GitHub Release update checker and one-click hot updater with domain allowlist, SHA-256 verification, Zip Slip guard & dirty Git protection."""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import zipfile
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Optional
+from urllib.parse import quote, urljoin, urlparse
+
+from auth_adapter import create_proxied_session
+from settings import (
+    PLUGIN_ROOT,
+    atomic_write_json,
+    load_settings,
+    parse_iso_timestamp,
+    update_cache_path,
+)
+
+logger = logging.getLogger("colabhub.updater")
+
+CHECK_TTL_SECONDS = 6 * 3600
+MANUAL_COOLDOWN_SECONDS = 5.0
+MAX_ZIP_BYTES = 32 * 1024 * 1024
+
+DEFAULT_REPO_URL = "https://github.com/HyosungSink/Antigravity-ColabHub"
+TRUSTED_HOSTS = frozenset(
+    {
+        "github.com",
+        "api.github.com",
+        "codeload.github.com",
+        "objects.githubusercontent.com",
+        "release-assets.githubusercontent.com",
+        "github-releases.githubusercontent.com",
+    }
+)
+SEMVER_RE = re.compile(r"^v?(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$")
+
+_check_lock = threading.Lock()
+_install_lock = threading.Lock()
+_last_manual_ts: float = 0.0
+
+
+def parse_semver(raw: Any) -> Optional[tuple[int, int, int, list[str]]]:
+    if not isinstance(raw, str):
+        return None
+    m = SEMVER_RE.match(raw.strip())
+    if not m:
+        return None
+    pre = [p for p in (m.group(4) or "").split(".") if p]
+    return int(m.group(1)), int(m.group(2)), int(m.group(3)), pre
+
+
+def compare_semver(a: str, b: str) -> Optional[int]:
+    pa = parse_semver(a)
+    pb = parse_semver(b)
+    if pa is None or pb is None:
+        return None
+    for x, y in zip(pa[:3], pb[:3]):
+        if x != y:
+            return 1 if x > y else -1
+    pre_a, pre_b = pa[3], pb[3]
+    if not pre_a and not pre_b:
+        return 0
+    if not pre_a and pre_b:
+        return 1
+    if pre_a and not pre_b:
+        return -1
+    for i in range(max(len(pre_a), len(pre_b))):
+        if i >= len(pre_a):
+            return -1
+        if i >= len(pre_b):
+            return 1
+        xa, xb = pre_a[i], pre_b[i]
+        if xa == xb:
+            continue
+        na, nb = xa.isdigit(), xb.isdigit()
+        if na and nb:
+            return 1 if int(xa) > int(xb) else -1
+        if na != nb:
+            return -1 if na else 1
+        return 1 if xa > xb else -1
+    return 0
+
+
+def parse_repo_slug(repo_url: str) -> Optional[tuple[str, str]]:
+    try:
+        u = urlparse(str(repo_url or "").strip())
+        if u.scheme != "https" or (u.hostname or "").lower() != "github.com":
+            return None
+        path = re.sub(r"\.git$", "", u.path or "", flags=re.I)
+        m = re.match(r"^/([\w.-]+)/([\w.-]+)/?$", path)
+        return (m.group(1), m.group(2)) if m else None
+    except ValueError:
+        return None
+
+
+def is_trusted_url(raw_url: str, repo_slug: Optional[tuple[str, str]] = None) -> bool:
+    try:
+        u = urlparse(str(raw_url or "").strip())
+        if u.scheme != "https" or u.username or u.password:
+            return False
+        if u.port is not None and u.port != 443:
+            return False
+        host = (u.hostname or "").lower()
+        if host not in TRUSTED_HOSTS:
+            return False
+        if repo_slug and host == "github.com":
+            prefix = f"/{repo_slug[0]}/{repo_slug[1]}/".lower()
+            return (u.path or "").lower().startswith(prefix)
+        return True
+    except ValueError:
+        return False
+
+
+def read_plugin_manifest(plugin_root: Path = PLUGIN_ROOT) -> dict[str, str]:
+    manifest_path = plugin_root / "plugin.json"
+    try:
+        raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        repo = raw.get("repository")
+        if isinstance(repo, dict):
+            repo = repo.get("url")
+        return {
+            "name": str(raw.get("name") or "colabhub"),
+            "displayName": str(raw.get("displayName") or "ColabHub"),
+            "version": str(raw.get("version") or "1.0.0").strip().lstrip("vV"),
+            "repository": str(repo or DEFAULT_REPO_URL).strip(),
+        }
+    except Exception:
+        return {
+            "name": "colabhub",
+            "displayName": "ColabHub",
+            "version": "1.0.0",
+            "repository": DEFAULT_REPO_URL,
+        }
+
+
+RUNNING_VERSION: str = read_plugin_manifest()["version"]
+
+
+def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
+    """Extract a ZIP archive while strictly preventing Zip Slip path traversal."""
+    resolved_dest = dest_dir.resolve()
+    with zipfile.ZipFile(zip_path, "r") as zf:
+        for member in zf.infolist():
+            member_path = (resolved_dest / member.filename).resolve()
+            if resolved_dest != member_path and resolved_dest not in member_path.parents:
+                raise ValueError(f"安全校验拦截：压缩包包含非法路径 ({member.filename})")
+        zf.extractall(resolved_dest)
+
+
+def _find_plugin_root(extracted_dir: Path) -> Optional[Path]:
+    if (extracted_dir / "plugin.json").is_file() and (extracted_dir / "server").is_dir():
+        return extracted_dir
+    for child in extracted_dir.iterdir():
+        if child.is_dir() and (child / "plugin.json").is_file() and (child / "server").is_dir():
+            return child
+    return None
+
+
+def _parse_sha256sums(text: str, target_filename: str) -> str:
+    for line in str(text or "").splitlines():
+        parts = line.strip().split()
+        if len(parts) >= 2 and re.fullmatch(r"[0-9a-fA-F]{64}", parts[0]):
+            fname = parts[1].lstrip("*").rsplit("/", 1)[-1]
+            if fname == target_filename:
+                return parts[0].lower()
+    return ""
+
+
+def _check_dirty_git(plugin_root: Path) -> Optional[str]:
+    if not (plugin_root / ".git").exists():
+        return None
+    try:
+        proc = subprocess.run(
+            ["git", "status", "--porcelain"],
+            cwd=str(plugin_root),
+            capture_output=True,
+            text=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout.strip():
+            return "当前插件目录包含未提交的 Git 修改，已跳过自动热更新保护工作区；请先提交代码或手动 git pull。"
+    except Exception:
+        pass
+    return None
+
+
+def _download_with_limit(
+    sess: Any, url: str, *, max_bytes: int, repo_slug: Optional[tuple[str, str]]
+) -> bytes:
+    if not is_trusted_url(url, repo_slug):
+        raise ValueError("更新包下载地址未通过白名单域名校验")
+    resp = sess.get(
+        url,
+        headers={"User-Agent": f"Antigravity-ColabHub/{RUNNING_VERSION}"},
+        stream=True,
+        allow_redirects=True,
+        timeout=60,
+    )
+    if not resp.ok:
+        raise RuntimeError(f"下载更新包失败 (HTTP {resp.status_code})")
+    if resp.url and not is_trusted_url(resp.url):
+        raise ValueError(f"更新包重定向域名不受信任：{resp.url}")
+    cl = resp.headers.get("content-length")
+    if cl and cl.isdigit() and int(cl) > max_bytes:
+        raise ValueError("更新包体积超出 32 MiB 安全限制")
+    buf = bytearray()
+    for chunk in resp.iter_content(chunk_size=65536):
+        if not chunk:
+            continue
+        buf.extend(chunk)
+        if len(buf) > max_bytes:
+            raise ValueError("更新包体积超出 32 MiB 安全限制")
+    return bytes(buf)
+
+
+def check_for_updates(
+    *,
+    manual: bool = False,
+    plugin_root: Path = PLUGIN_ROOT,
+    session_factory: Callable[[], Any] = create_proxied_session,
+) -> dict[str, Any]:
+    """Check GitHub Releases for a newer ColabHub version (6h cache, rate-limit fallback)."""
+    global _last_manual_ts
+    manifest = read_plugin_manifest(plugin_root)
+    current_ver = manifest["version"]
+    repo_slug = parse_repo_slug(manifest["repository"]) or ("HyosungSink", "Antigravity-ColabHub")
+    releases_url = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases"
+    settings = load_settings()
+    dismissed_ver = str(settings.get("dismissed_update_version") or "").strip().lstrip("vV")
+
+    cached = None
+    cpath = update_cache_path()
+    if cpath.exists():
+        try:
+            cached = json.loads(cpath.read_text(encoding="utf-8"))
+        except Exception:
+            cached = None
+
+    now = time.time()
+    if not manual and isinstance(cached, dict) and cached.get("checked_at"):
+        dt = parse_iso_timestamp(str(cached["checked_at"]))
+        if dt is not None and (datetime.now(timezone.utc) - dt).total_seconds() < CHECK_TTL_SECONDS:
+            return _decorate_result(cached, current_ver, releases_url, dismissed_ver, cached_flag=True)
+
+    if manual and isinstance(cached, dict) and (now - _last_manual_ts) < MANUAL_COOLDOWN_SECONDS:
+        return _decorate_result(cached, current_ver, releases_url, dismissed_ver, cached_flag=True)
+
+    with _check_lock:
+        if manual:
+            _last_manual_ts = time.time()
+        sess = session_factory()
+        api_url = f"https://api.github.com/repos/{repo_slug[0]}/{repo_slug[1]}/releases/latest"
+        headers = {
+            "Accept": "application/vnd.github+json",
+            "User-Agent": f"Antigravity-ColabHub/{current_ver}",
+        }
+        result: dict[str, Any]
+        try:
+            resp = sess.get(api_url, headers=headers, timeout=10)
+            if resp.status_code == 404:
+                result = {
+                    "ok": True,
+                    "status": "no-release",
+                    "latest_version": current_ver,
+                    "release_url": releases_url,
+                    "release_title": "",
+                    "notes": "",
+                    "download_url": "",
+                    "sha256": "",
+                    "can_install": False,
+                }
+            elif resp.status_code in (403, 429):
+                fallback = _check_via_redirect(sess, repo_slug, current_ver, releases_url)
+                if fallback is not None:
+                    result = fallback
+                else:
+                    return {
+                        "ok": False,
+                        "status": "rate-limited",
+                        "current_version": current_ver,
+                        "running_version": RUNNING_VERSION,
+                        "disk_version": current_ver,
+                        "needs_restart": compare_semver(current_ver, RUNNING_VERSION) == 1,
+                        "has_update": False,
+                        "dismissed": False,
+                        "latest_version": None,
+                        "release_url": releases_url,
+                        "can_install": False,
+                        "error": "GitHub API 频率受限，请稍后再试或前往 Releases 页面查看。",
+                    }
+            elif not resp.ok:
+                raise RuntimeError(f"检查更新失败 (HTTP {resp.status_code})")
+            else:
+                rel = resp.json()
+                tag = str(rel.get("tag_name") or "").strip()
+                cmp = compare_semver(tag, current_ver)
+                if rel.get("draft") or rel.get("prerelease") or cmp is None:
+                    result = {
+                        "ok": True,
+                        "status": "no-release",
+                        "latest_version": current_ver,
+                        "release_url": releases_url,
+                        "release_title": "",
+                        "notes": "",
+                        "download_url": "",
+                        "sha256": "",
+                        "can_install": False,
+                    }
+                else:
+                    latest_ver = tag.lstrip("vV")
+                    assets = rel.get("assets") if isinstance(rel.get("assets"), list) else []
+                    zip_asset = next(
+                        (
+                            a
+                            for a in assets
+                            if a.get("name") in ("antigravity-colabhub.zip", "colabhub.zip")
+                            and a.get("browser_download_url")
+                        ),
+                        None,
+                    ) or next(
+                        (
+                            a
+                            for a in assets
+                            if str(a.get("name") or "").lower().endswith(".zip")
+                            and a.get("browser_download_url")
+                        ),
+                        None,
+                    )
+                    fallback_tag_zip = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/archive/refs/tags/{quote(tag)}.zip"
+                    dl_url = str((zip_asset or {}).get("browser_download_url") or fallback_tag_zip)
+                    sha256 = ""
+                    if zip_asset:
+                        m_sha = re.match(r"^sha256:([0-9a-f]{64})$", str(zip_asset.get("digest") or ""), flags=re.I)
+                        if m_sha:
+                            sha256 = m_sha.group(1).lower()
+                        else:
+                            sums_asset = next(
+                                (a for a in assets if str(a.get("name") or "").upper() in ("SHA256SUMS", "SHA256SUMS.TXT")),
+                                None,
+                            )
+                            if sums_asset and is_trusted_url(str(sums_asset.get("browser_download_url") or ""), repo_slug):
+                                try:
+                                    s_resp = sess.get(sums_asset["browser_download_url"], timeout=8)
+                                    if s_resp.ok:
+                                        sha256 = _parse_sha256sums(s_resp.text, str(zip_asset.get("name") or ""))
+                                except Exception:
+                                    pass
+
+                    rel_html = str(rel.get("html_url") or "")
+                    if not is_trusted_url(rel_html, repo_slug):
+                        rel_html = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases/tag/{quote(tag)}"
+                    trusted_dl = is_trusted_url(dl_url, repo_slug)
+                    result = {
+                        "ok": True,
+                        "status": "available" if cmp > 0 else "current",
+                        "latest_version": latest_ver,
+                        "tag": tag,
+                        "release_url": rel_html,
+                        "release_title": str(rel.get("name") or f"ColabHub v{latest_ver}"),
+                        "notes": str(rel.get("body") or "").strip()[:6000],
+                        "download_url": dl_url if (cmp > 0 and trusted_dl) else "",
+                        "sha256": sha256,
+                        "can_install": bool(cmp > 0 and trusted_dl),
+                    }
+        except Exception as exc:
+            fallback = _check_via_redirect(sess, repo_slug, current_ver, releases_url)
+            if fallback is not None:
+                result = fallback
+            else:
+                return {
+                    "ok": False,
+                    "status": "error",
+                    "current_version": current_ver,
+                    "running_version": RUNNING_VERSION,
+                    "disk_version": current_ver,
+                    "needs_restart": compare_semver(current_ver, RUNNING_VERSION) == 1,
+                    "has_update": False,
+                    "dismissed": False,
+                    "latest_version": None,
+                    "release_url": releases_url,
+                    "can_install": False,
+                    "error": str(exc),
+                }
+
+        result["checked_at"] = datetime.now(timezone.utc).isoformat()
+        try:
+            atomic_write_json(cpath, result)
+        except OSError:
+            pass
+        return _decorate_result(result, current_ver, releases_url, dismissed_ver, cached_flag=False)
+
+
+def _check_via_redirect(
+    sess: Any, repo_slug: tuple[str, str], current_ver: str, releases_url: str
+) -> Optional[dict[str, Any]]:
+    try:
+        latest_url = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases/latest"
+        resp = sess.head(latest_url, allow_redirects=False, timeout=8)
+        if resp.status_code == 404:
+            return {
+                "ok": True,
+                "status": "no-release",
+                "latest_version": current_ver,
+                "release_url": releases_url,
+                "release_title": "",
+                "notes": "",
+                "download_url": "",
+                "sha256": "",
+                "can_install": False,
+            }
+        loc = resp.headers.get("location") or ""
+        if not loc:
+            return None
+        target = urljoin(latest_url, loc)
+        m = re.search(r"/releases/tag/([^/?#]+)$", urlparse(target).path)
+        if not m:
+            return None
+        tag = m.group(1)
+        cmp = compare_semver(tag, current_ver)
+        if cmp is None:
+            return None
+        latest_ver = tag.lstrip("vV")
+        dl_url = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases/download/{quote(tag)}/antigravity-colabhub.zip"
+        return {
+            "ok": True,
+            "status": "available" if cmp > 0 else "current",
+            "latest_version": latest_ver,
+            "tag": tag,
+            "release_url": target,
+            "release_title": f"ColabHub v{latest_ver}",
+            "notes": "",
+            "download_url": dl_url if cmp > 0 else "",
+            "sha256": "",
+            "can_install": cmp > 0,
+        }
+    except Exception:
+        return None
+
+
+def _decorate_result(
+    raw: dict[str, Any],
+    current_ver: str,
+    releases_url: str,
+    dismissed_ver: str,
+    *,
+    cached_flag: bool,
+) -> dict[str, Any]:
+    latest = raw.get("latest_version")
+    cmp = compare_semver(str(latest), current_ver) if latest else None
+    has_update = bool(cmp is not None and cmp > 0)
+    needs_restart = bool(compare_semver(current_ver, RUNNING_VERSION) == 1)
+    return {
+        "ok": bool(raw.get("ok", True)),
+        "status": "available" if has_update else raw.get("status", "current"),
+        "current_version": current_ver,
+        "running_version": RUNNING_VERSION,
+        "disk_version": current_ver,
+        "needs_restart": needs_restart,
+        "latest_version": latest,
+        "has_update": has_update,
+        "dismissed": bool(has_update and latest and dismissed_ver == str(latest).lstrip("vV")),
+        "release_url": raw.get("release_url") or releases_url,
+        "release_title": raw.get("release_title") or "",
+        "notes": raw.get("notes") or "",
+        "download_url": raw.get("download_url") if has_update else "",
+        "sha256": raw.get("sha256") or "",
+        "can_install": bool(has_update and raw.get("can_install")),
+        "checked_at": raw.get("checked_at"),
+        "repo_url": DEFAULT_REPO_URL,
+        "cached": cached_flag,
+        "error": raw.get("error"),
+    }
+
+
+def install_update(
+    *,
+    plugin_root: Path = PLUGIN_ROOT,
+    session_factory: Callable[[], Any] = create_proxied_session,
+    run_uv_sync: bool = True,
+) -> dict[str, Any]:
+    """Download, verify SHA-256 & domain allowlist, check dirty Git, and apply hot update."""
+    with _install_lock:
+        info = check_for_updates(manual=False, plugin_root=plugin_root, session_factory=session_factory)
+        if not info.get("ok"):
+            return {"ok": False, "error": info.get("error") or "无法获取最新版本信息"}
+        if not info.get("has_update"):
+            return {"ok": True, "already_current": True, "version": info["current_version"]}
+
+        dl_url = str(info.get("download_url") or "")
+        manifest = read_plugin_manifest(plugin_root)
+        repo_slug = parse_repo_slug(manifest["repository"]) or ("HyosungSink", "Antigravity-ColabHub")
+        if not dl_url or not is_trusted_url(dl_url, repo_slug):
+            return {"ok": False, "error": "更新包下载地址未通过白名单域名校验"}
+
+        dirty_err = _check_dirty_git(plugin_root)
+        if dirty_err:
+            return {"ok": False, "error": dirty_err, "dirty_git": True}
+
+        sess = session_factory()
+        try:
+            archive_bytes = _download_with_limit(
+                sess, dl_url, max_bytes=MAX_ZIP_BYTES, repo_slug=repo_slug
+            )
+            expected_sha = str(info.get("sha256") or "").strip().lower()
+            if expected_sha:
+                actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+                if actual_sha != expected_sha:
+                    try:
+                        update_cache_path().unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    return {
+                        "ok": False,
+                        "error": f"更新包 SHA-256 完整性校验未通过（期望 {expected_sha[:12]}…，实际 {actual_sha[:12]}…）",
+                    }
+
+            with tempfile.TemporaryDirectory(prefix="colabhub-upd-") as td:
+                td_path = Path(td)
+                zip_path = td_path / "release.zip"
+                extract_dir = td_path / "extracted"
+                extract_dir.mkdir(parents=True, exist_ok=True)
+                zip_path.write_bytes(archive_bytes)
+
+                safe_extract_zip(zip_path, extract_dir)
+                extracted_root = _find_plugin_root(extract_dir)
+                if extracted_root is None:
+                    return {"ok": False, "error": "解压后的更新包缺少 plugin.json 或 server 目录"}
+
+                next_manifest = read_plugin_manifest(extracted_root)
+                if next_manifest["name"] != manifest["name"]:
+                    return {"ok": False, "error": f"插件标识不匹配 ({next_manifest['name']})"}
+
+                prev_pyproject = (plugin_root / "server" / "pyproject.toml").read_bytes() if (plugin_root / "server" / "pyproject.toml").is_file() else b""
+
+                skip_names = {".git", ".venv", "client_secret.json", "node_modules", "__pycache__"}
+                for item in extracted_root.iterdir():
+                    if item.name in skip_names:
+                        continue
+                    dst = plugin_root / item.name
+                    if item.is_dir():
+                        shutil.copytree(
+                            item,
+                            dst,
+                            dirs_exist_ok=True,
+                            ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__", "client_secret.json"),
+                        )
+                    else:
+                        shutil.copy2(item, dst)
+
+                next_pyproject = (plugin_root / "server" / "pyproject.toml").read_bytes() if (plugin_root / "server" / "pyproject.toml").is_file() else b""
+                if run_uv_sync and next_pyproject != prev_pyproject and shutil.which("uv"):
+                    try:
+                        subprocess.run(
+                            ["uv", "--directory", str(plugin_root / "server"), "sync"],
+                            capture_output=True,
+                            timeout=120,
+                            check=False,
+                        )
+                    except Exception:
+                        pass
+
+            latest_ver = str(info.get("latest_version") or next_manifest["version"])
+            try:
+                atomic_write_json(
+                    update_cache_path(),
+                    {
+                        **info,
+                        "status": "current",
+                        "latest_version": latest_ver,
+                        "can_install": False,
+                        "checked_at": datetime.now(timezone.utc).isoformat(),
+                    },
+                )
+            except OSError:
+                pass
+
+            return {
+                "ok": True,
+                "updated": True,
+                "version": latest_ver,
+                "sha256_verified": bool(expected_sha),
+                "needs_restart": True,
+                "message": f"已成功热更新至 v{latest_ver}，请在插件页重载或重启 Antigravity 使新版本生效。",
+            }
+        except Exception as exc:
+            return {"ok": False, "error": f"热更新失败：{exc}"}
+
+
+def check_and_notify_on_startup() -> None:
+    """Background silent update check on MCP server boot."""
+    def _worker() -> None:
+        try:
+            settings = load_settings()
+            if not settings.get("auto_check_updates", True):
+                return
+            info = check_for_updates(manual=False)
+            if info.get("has_update") and not info.get("dismissed") and sys.platform == "darwin":
+                ver = info.get("latest_version")
+                subprocess.Popen(
+                    [
+                        "osascript",
+                        "-e",
+                        f'display notification "ColabHub 新版本 v{ver} 已发布，可在设置面板一键热更新" with title "Antigravity-ColabHub"',
+                    ],
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                )
+        except Exception:
+            pass
+
+    threading.Thread(target=_worker, name="colabhub-update-check", daemon=True).start()

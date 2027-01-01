@@ -1,0 +1,18 @@
+{
+  "name": "colabhub",
+  "displayName": "ColabHub",
+  "description": "All-in-one native macOS Google Colab workbench for Antigravity: official google-colab-cli OAuth + Keychain multi-account, real-time CU/VRAM/region/idle telemetry, 3-tier dynamic pricing, direct streaming console/files/Drive mount, 4-min background keep-alive, 15-300s GPU sniper with 429 backoff, zero-dep no-TUN proxy engine, and one-click SHA-256 hot updates.",
+  "version": "1.0.0",
+  "author": {
+    "name": "HyosungSink",
+    "url": "https://github.com/HyosungSink"
+  },
+  "homepage": "https://github.com/HyosungSink/Antigravity-ColabHub",
+  "repository": "https://github.com/HyosungSink/Antigravity-ColabHub",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 ColabHub 面板查看多账号 CU 余额、实时显存与后台保活状态",
+    "帮我排队抢一张 A100 或 L4 GPU，抢到后直接运行当前脚本",
+    "用 Colab 直连控制台挂载 Google Drive 并同步本地代码跑实验"
+  ]
+}

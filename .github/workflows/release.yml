@@ -1,0 +1,39 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Run server tests
+        run: |
+          uv --directory server sync --extra dev
+          uv --directory server run pytest -v
+      - name: Build UI bundle
+        run: |
+          cd ui
+          npm install
+          npm run build
+      - name: Package release ZIP and SHA256SUMS
+        run: python3 scripts/package_release.py
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            dist-release/antigravity-colabhub.zip
+            dist-release/SHA256SUMS
+          generate_release_notes: true

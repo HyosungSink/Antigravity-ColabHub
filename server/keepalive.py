@@ -1,0 +1,444 @@
+"""4-minute independent cross-account silent WebSocket keep-alive daemon.
+
+Continues running in the MCP Server background even after the MCP App panel closes:
+- Staggers sweeps by 400ms across all connected Keychain accounts every 4 minutes.
+- For each active runtime, queries /api/kernels (auto-starting python3 if none exist),
+  touches /api/colab/resources & /api/sessions, then opens a pure-Python RFC 6455
+  WebSocket routed through ColabHub's no-TUN proxy engine:
+    * idle kernel -> silent execute_request (`_agy_keepalive = 1`, store_history=False)
+                     genuinely refreshes Jupyter `last_activity` and resets ~90m timeout.
+    * busy kernel -> `kernel_info_request` probe only (zero disruption to training).
+"""
+
+from __future__ import annotations
+
+import json
+import logging
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from typing import Any, Callable, Optional
+
+from alerts import mark_endpoint_active
+from auth_adapter import (
+    create_colab_client,
+    create_proxied_session,
+    list_assignments_with_retry,
+    load_credentials_for_account,
+)
+from proxy_tunnel import open_rfc6455_websocket, resolve_effective_proxy
+from settings import (
+    collect_preferences,
+    collect_proxy_config,
+    list_registered_accounts,
+    load_settings,
+    log_file_path,
+    update_settings,
+)
+
+logger = logging.getLogger("colabhub.keepalive")
+
+KEEPALIVE_INTERVAL_SECONDS = 240  # 4 minutes
+MAX_RECENT_EVENTS = 25
+
+
+def append_hub_log(level: str, tag: str, message: str) -> None:
+    ts = datetime.now(timezone.utc).isoformat()
+    line = f"[{ts}] [{level.upper()}] [{tag}] {message}\n"
+    try:
+        lp = log_file_path()
+        with lp.open("a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError:
+        pass
+
+
+def touch_kernel_via_websocket(
+    base_url: str,
+    proxy_token: str,
+    kernel: dict[str, Any],
+    *,
+    timeout: float = 6.0,
+    ws_opener: Callable[..., Any] = open_rfc6455_websocket,
+) -> dict[str, Any]:
+    """Send silent heartbeat to an idle kernel or kernel_info probe to a busy kernel."""
+    kid = str(kernel.get("id") or "").strip()
+    if not kid:
+        return {"ok": False, "mode": "unsupported", "error": "missing_kernel_id"}
+
+    is_idle = str(kernel.get("execution_state") or "idle").lower() == "idle"
+    mode = "execute_silent" if is_idle else "kernel_info"
+    session_id = str(uuid.uuid4())
+    ws_base = base_url.rstrip("/")
+    if ws_base.startswith("https://"):
+        ws_base = "wss://" + ws_base[8:]
+    elif ws_base.startswith("http://"):
+        ws_base = "ws://" + ws_base[7:]
+    ws_url = f"{ws_base}/api/kernels/{kid}/channels?session_id={session_id}"
+
+    cfg = collect_proxy_config(load_settings())
+    eff = resolve_effective_proxy(cfg)
+    proxy_url = eff["proxy_url"] or None
+    bypass_csv = eff["bypass"]
+
+    ws = None
+    try:
+        ws = ws_opener(
+            ws_url,
+            proxy_url=proxy_url,
+            bypass_csv=bypass_csv,
+            headers={
+                "X-Colab-Runtime-Proxy-Token": proxy_token,
+                "X-Colab-Client-Agent": "colab-cli",
+            },
+            timeout=timeout,
+        )
+        msg_id = str(uuid.uuid4())
+        now_iso = datetime.now(timezone.utc).isoformat()
+        if is_idle:
+            payload = {
+                "header": {
+                    "msg_id": msg_id,
+                    "session": session_id,
+                    "username": "colabhub-keepalive",
+                    "date": now_iso,
+                    "msg_type": "execute_request",
+                    "version": "5.3",
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {
+                    "code": "_agy_keepalive = 1",
+                    "silent": True,
+                    "store_history": False,
+                    "user_expressions": {},
+                    "allow_stdin": False,
+                    "stop_on_error": False,
+                },
+                "channel": "shell",
+            }
+        else:
+            payload = {
+                "header": {
+                    "msg_id": msg_id,
+                    "session": session_id,
+                    "username": "colabhub-keepalive",
+                    "date": now_iso,
+                    "msg_type": "kernel_info_request",
+                    "version": "5.3",
+                },
+                "parent_header": {},
+                "metadata": {},
+                "content": {},
+                "channel": "shell",
+            }
+
+        ws.send_text(json.dumps(payload))
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            rem = max(0.2, deadline - time.monotonic())
+            raw = ws.recv_text(timeout=rem)
+            if raw is None:
+                return {"ok": False, "mode": mode, "error": "ws_closed"}
+            try:
+                msg = json.loads(raw)
+            except ValueError:
+                continue
+            parent_id = (msg.get("parent_header") or {}).get("msg_id")
+            mtype = msg.get("msg_type")
+            if parent_id == msg_id and mtype in ("execute_reply", "kernel_info_reply"):
+                status = (msg.get("content") or {}).get("status") or "ok"
+                return {"ok": True, "mode": mode, "status": status}
+        return {"ok": False, "mode": mode, "error": "ws_timeout"}
+    except Exception as exc:
+        return {"ok": False, "mode": mode, "error": str(exc)}
+    finally:
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:
+                pass
+
+
+def ping_runtime_keepalive(
+    proxy_url: str,
+    proxy_token: str,
+    endpoint: str = "",
+    *,
+    account_id: Optional[str] = None,
+    session_factory: Callable[[], Any] = create_proxied_session,
+    ws_opener: Callable[..., Any] = open_rfc6455_websocket,
+) -> dict[str, Any]:
+    """Perform HTTP + Jupyter Kernel WebSocket heartbeat on a single Colab runtime."""
+    if not proxy_url or not proxy_token:
+        return {"ok": False, "endpoint": endpoint, "error": "missing_proxy_info"}
+
+    base = proxy_url.rstrip("/")
+    headers = {
+        "X-Colab-Runtime-Proxy-Token": proxy_token,
+        "X-Colab-Client-Agent": "colab-cli",
+        "Content-Type": "application/json",
+    }
+    sess = session_factory()
+    kernels: list[dict[str, Any]] = []
+    ws_result: Optional[dict[str, Any]] = None
+    jupyter_status: Optional[dict[str, Any]] = None
+    resources: Optional[dict[str, Any]] = None
+
+    try:
+        k_res = sess.get(f"{base}/api/kernels", headers=headers, timeout=7.0)
+        if k_res.ok:
+            parsed = k_res.json()
+            if isinstance(parsed, list):
+                kernels = parsed
+            if not kernels:
+                created = sess.post(
+                    f"{base}/api/kernels",
+                    headers=headers,
+                    json={"name": "python3"},
+                    timeout=8.0,
+                )
+                if created.ok:
+                    k_obj = created.json()
+                    if isinstance(k_obj, dict) and k_obj.get("id"):
+                        kernels = [k_obj]
+
+        try:
+            r_res = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=7.0)
+            if r_res.ok:
+                txt = r_res.text.lstrip()
+                if txt.startswith(")]}'"):
+                    txt = txt[4:].lstrip()
+                resources = json.loads(txt)
+        except Exception:
+            pass
+        try:
+            sess.get(f"{base}/api/sessions", headers=headers, timeout=6.0)
+        except Exception:
+            pass
+
+        if kernels:
+            target_k = next(
+                (k for k in kernels if str(k.get("execution_state") or "").lower() == "idle"),
+                kernels[0],
+            )
+            ws_result = touch_kernel_via_websocket(
+                base, proxy_token, target_k, ws_opener=ws_opener
+            )
+
+        st_res = sess.get(f"{base}/api/status", headers=headers, timeout=7.0)
+        if st_res.ok:
+            st_json = st_res.json()
+            if isinstance(st_json, dict):
+                jupyter_status = st_json
+
+        if endpoint:
+            mark_endpoint_active(endpoint, account_id=account_id)
+
+        last_act = (jupyter_status or {}).get("last_activity")
+        ws_tag = (
+            f"{ws_result['mode']}:{'ok' if ws_result.get('ok') else ws_result.get('error')}"
+            if ws_result
+            else "none"
+        )
+        append_hub_log(
+            "info",
+            "keepalive",
+            f"endpoint={endpoint or base} kernels={len(kernels)} ws={ws_tag} last_activity={last_act or 'n/a'}",
+        )
+        return {
+            "ok": True,
+            "endpoint": endpoint,
+            "kernels": len(kernels),
+            "ws": ws_result,
+            "jupyter_status": jupyter_status,
+            "resources": resources,
+            "last_activity": last_act,
+        }
+    except Exception as exc:
+        append_hub_log("warn", "keepalive", f"endpoint={endpoint or base} failed: {exc}")
+        return {"ok": False, "endpoint": endpoint, "error": str(exc)}
+
+
+class KeepAliveManager:
+    """Background 4-minute cross-account keep-alive scheduler."""
+
+    def __init__(
+        self,
+        *,
+        interval_seconds: int = KEEPALIVE_INTERVAL_SECONDS,
+        ping_fn: Callable[..., dict[str, Any]] = ping_runtime_keepalive,
+    ) -> None:
+        self._interval = max(30, int(interval_seconds))
+        self._ping_fn = ping_fn
+        self._lock = threading.RLock()
+        self._stop_event = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._sweeping = False
+        self._runs = 0
+        self._last_run_at = ""
+        self._last_ok_at = ""
+        self._last_error = ""
+        self._active_runtimes = 0
+        self._recent_events: list[dict[str, Any]] = []
+        self._telemetry_cache: dict[str, dict[str, Any]] = {}
+
+    def is_enabled(self) -> bool:
+        return bool(collect_preferences(load_settings()).get("keep_alive_enabled", True))
+
+    def set_enabled(self, enabled: bool) -> dict[str, Any]:
+        val = bool(enabled)
+
+        def _mut(s: dict[str, Any]) -> None:
+            s["keep_alive_enabled"] = val
+
+        update_settings(_mut)
+        append_hub_log("info", "keepalive", f"keep_alive_enabled set to {val}")
+        return self.get_status()
+
+    def start(self) -> None:
+        with self._lock:
+            if self._thread is not None and self._thread.is_alive():
+                return
+            self._stop_event.clear()
+            self._thread = threading.Thread(
+                target=self._loop, name="colabhub-keepalive", daemon=True
+            )
+            self._thread.start()
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def _loop(self) -> None:
+        # Initial brief delay so server finishes startup handshake first
+        if self._stop_event.wait(20.0):
+            return
+        while not self._stop_event.is_set():
+            if self.is_enabled():
+                try:
+                    self.run_sweep(reason="timer")
+                except Exception as exc:
+                    logger.debug("Keep-alive timer sweep error: %s", exc)
+            if self._stop_event.wait(float(self._interval)):
+                break
+
+    def get_cached_telemetry(self, endpoint: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            item = self._telemetry_cache.get(endpoint)
+            return dict(item) if item else None
+
+    def _record_event(self, message: str, level: str = "info") -> None:
+        ev = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "message": message,
+        }
+        with self._lock:
+            self._recent_events.insert(0, ev)
+            del self._recent_events[MAX_RECENT_EVENTS:]
+
+    def run_sweep(
+        self, *, reason: str = "manual", account: str = ""
+    ) -> dict[str, Any]:
+        with self._lock:
+            if self._sweeping:
+                return {"ok": True, "skipped": True, "reason": "already_running", **self.get_status()}
+            self._sweeping = True
+
+        now_iso = datetime.now(timezone.utc).isoformat()
+        total_runtimes = 0
+        touched: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        try:
+            settings = load_settings()
+            accounts = list_registered_accounts(settings)
+            if account.strip():
+                low = account.strip().lower()
+                accounts = [
+                    a
+                    for a in accounts
+                    if a["id"] == low
+                    or a["email"].lower() == low
+                    or (a["label"] and a["label"].lower() == low)
+                ]
+
+            for idx, acc in enumerate(accounts):
+                if idx > 0:
+                    time.sleep(0.4)  # Staggered cross-account polling
+                aid = acc["id"]
+                creds, err, _ = load_credentials_for_account(account=aid)
+                if creds is None:
+                    if err:
+                        errors.append(f"{acc['label'] or acc['email']}: {err}")
+                    continue
+                try:
+                    _sess, client = create_colab_client(creds, account_id=aid)
+                    assignments = list_assignments_with_retry(
+                        client, creds=creds, account_id=aid, max_retries=1, total_budget=10.0
+                    )
+                    total_runtimes += len(assignments)
+                    for a in assignments:
+                        res = self._ping_fn(
+                            a.runtime_proxy_info.url,
+                            a.runtime_proxy_info.token,
+                            a.endpoint,
+                            account_id=aid,
+                        )
+                        touched.append({"account": aid, **res})
+                        if res.get("ok"):
+                            with self._lock:
+                                self._telemetry_cache[a.endpoint] = {
+                                    "jupyter_status": res.get("jupyter_status"),
+                                    "resources": res.get("resources"),
+                                    "last_activity": res.get("last_activity"),
+                                    "ws": res.get("ws"),
+                                    "updated_at": datetime.now(timezone.utc).isoformat(),
+                                }
+                        else:
+                            errors.append(f"{a.endpoint}: {res.get('error')}")
+                except Exception as exc:
+                    errors.append(f"{acc['label'] or acc['email']}: {exc}")
+
+            with self._lock:
+                self._runs += 1
+                self._last_run_at = now_iso
+                self._active_runtimes = total_runtimes
+                self._last_error = "; ".join(errors[:3]) if errors else ""
+                if not errors:
+                    self._last_ok_at = datetime.now(timezone.utc).isoformat()
+
+            if total_runtimes > 0:
+                self._record_event(
+                    f"[{reason}] 已保活 {total_runtimes} 台活跃实例"
+                    + (f"（{len(errors)} 项告警）" if errors else ""),
+                    "warn" if errors else "info",
+                )
+            elif reason == "manual":
+                self._record_event("手动保活巡检完成：当前无活跃实例", "info")
+
+            return {
+                "ok": len(errors) == 0,
+                "reason": reason,
+                "touched": touched,
+                "errors": errors,
+                **self.get_status(),
+            }
+        finally:
+            with self._lock:
+                self._sweeping = False
+
+    def get_status(self) -> dict[str, Any]:
+        with self._lock:
+            return {
+                "enabled": self.is_enabled(),
+                "interval_seconds": self._interval,
+                "running_sweep": self._sweeping,
+                "runs": self._runs,
+                "last_run_at": self._last_run_at,
+                "last_ok_at": self._last_ok_at,
+                "last_error": self._last_error,
+                "active_runtimes": self._active_runtimes,
+                "recent_events": list(self._recent_events[:10]),
+            }

@@ -1,0 +1,1802 @@
+"""Antigravity-ColabHub MCP Server — unified official MCP App, direct execution engine, 4-min keep-alive, GPU sniper, no-TUN proxy & hot updater."""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import base64
+import logging
+import os
+import sys
+import threading
+import time
+import uuid
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal, Optional
+
+from mcp import types
+from mcp.server.mcpserver import Context, MCPServer
+
+SERVER_DIR = Path(__file__).resolve().parent
+if str(SERVER_DIR) not in sys.path:
+    sys.path.insert(0, str(SERVER_DIR))
+
+from alerts import evaluate_alerts, mark_endpoint_active  # noqa: E402
+from auth_adapter import (  # noqa: E402
+    begin_oauth_flow,
+    complete_oauth_flow,
+    create_colab_client,
+    fetch_raw_ccu_info,
+    format_network_error,
+    get_user_email,
+    invalidate_session_pool,
+    list_assignments_with_retry,
+    load_credentials_for_account,
+    load_credentials_silent,
+    open_state_store,
+    rename_account,
+    shape_display_label,
+    sign_out,
+    switch_account,
+)
+from colab_engine import (  # noqa: E402
+    ColabEngine,
+    build_colab_web_url,
+    hardware_label,
+)
+from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
+from drive_mount import DEFAULT_MOUNT_PATH, DriveMountManager  # noqa: E402
+from formatters import (  # noqa: E402
+    format_exec_summary,
+    format_notebook_summary,
+    format_summary,
+)
+from keepalive import KeepAliveManager  # noqa: E402
+from pricing import (  # noqa: E402
+    build_merged_catalog,
+    load_pricing_catalog,
+    observe_live_rate,
+)
+from proxy_detect import DEFAULT_VERIFY_URL, detect_local_proxies  # noqa: E402
+from proxy_tunnel import (  # noqa: E402
+    DEFAULT_PROXY_BYPASS,
+    inspect_proxy_state,
+    invalidate_system_proxy_cache,
+    is_valid_proxy_bypass,
+    is_valid_proxy_url,
+    normalize_proxy_bypass,
+    normalize_proxy_url,
+    probe_proxy_connectivity,
+    sync_process_proxy_env,
+)
+from renewal import (  # noqa: E402
+    compute_expiring_info,
+    compute_renewal_info,
+    update_balance_tracking,
+)
+from runtime_manager import (  # noqa: E402
+    fetch_jupyter_telemetry,
+    parse_colab_resources_to_specs,
+)
+from settings import (  # noqa: E402
+    ALLOWED_POLL_INTERVALS,
+    MAX_CONSOLE_HISTORY_LIMIT,
+    MAX_IDLE_ALERT_MINUTES,
+    MAX_LOW_BALANCE_THRESHOLD,
+    MAX_MONTHLY_GRANT_UNITS,
+    MIN_CONSOLE_HISTORY_LIMIT,
+    MIN_MONTHLY_GRANT_UNITS,
+    PLUGIN_ROOT,
+    append_console_history,
+    collect_preferences,
+    collect_proxy_config,
+    get_account_settings,
+    get_active_account_id,
+    get_console_history,
+    get_data_dir,
+    get_mutable_account_bucket,
+    list_registered_accounts,
+    load_settings,
+    resolve_account_id,
+    save_settings,
+    set_data_dir,
+    update_settings,
+    validate_pricing_url,
+)
+from sniper import SniperQueueManager  # noqa: E402
+from updater import (  # noqa: E402
+    check_and_notify_on_startup,
+    check_for_updates,
+    install_update,
+)
+
+logging.basicConfig(
+    level=logging.INFO,
+    stream=sys.stderr,
+    format="%(asctime)s [colabhub] %(levelname)s %(message)s",
+)
+logger = logging.getLogger("colabhub")
+
+DEFAULT_HTML_PATH = PLUGIN_ROOT / "ui" / "dist" / "dashboard.html"
+APP_URI = "ui://colabhub/dashboard.html"
+
+mcp = MCPServer("colabhub")
+
+engine = ColabEngine(
+    get_credentials=load_credentials_silent,
+    get_data_dir=get_data_dir,
+    load_settings=load_settings,
+    save_settings=save_settings,
+    get_credentials_for_account=load_credentials_for_account,
+)
+
+drive_mount_manager = DriveMountManager(
+    engine=engine,
+    get_credentials_for_account_fn=load_credentials_for_account,
+    get_user_email_fn=get_user_email,
+    on_mounted=lambda ep, _mp: mark_endpoint_active(ep),
+)
+
+keepalive_manager = KeepAliveManager()
+
+OTHER_ACCOUNTS_CACHE_TTL_SEC = 45.0
+_other_accounts_cache_lock = threading.Lock()
+_other_accounts_cache: dict[str, tuple[float, dict[str, Any]]] = {}
+
+
+def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
+    with _other_accounts_cache_lock:
+        if account_id:
+            _other_accounts_cache.pop(account_id, None)
+        else:
+            _other_accounts_cache.clear()
+
+
+sniper_manager = SniperQueueManager(
+    engine=engine,
+    on_acquired=lambda _acq: _invalidate_accounts_cache(),
+)
+
+
+def _record_console_history(
+    code: str,
+    res: dict[str, Any],
+    fallback_session: str = "",
+    fallback_hw: str = "CPU",
+    account: str = "",
+) -> None:
+    if res.get("endpoint"):
+        mark_endpoint_active(str(res["endpoint"]))
+    preview_bits = [
+        str(res.get("stdout") or "").strip(),
+        str(res.get("display") or "").strip(),
+        str(res.get("stderr") or "").strip(),
+    ]
+    if res.get("errors"):
+        first_err = res["errors"][0]
+        preview_bits.append(f"{first_err.get('ename')}: {first_err.get('evalue')}")
+    preview_text = " | ".join(b for b in preview_bits if b)[:300]
+    append_console_history(
+        {
+            "id": uuid.uuid4().hex[:10],
+            "timestamp": datetime.now(timezone.utc).isoformat(),
+            "code": code,
+            "session": res.get("session") or fallback_session,
+            "hardware": res.get("hardware") or fallback_hw or "CPU",
+            "ok": bool(res.get("ok")),
+            "elapsed_seconds": res.get("elapsed_seconds"),
+            "output_preview": preview_text,
+            "account": account,
+        }
+    )
+
+
+def _on_console_job_finished(job: ConsoleJob) -> None:
+    res = job.final_result or {
+        "ok": job.status == "done",
+        "session": job.session,
+        "endpoint": job.endpoint,
+        "hardware": job.hardware,
+        "stdout": job.stdout,
+        "stderr": job.stderr,
+        "display": job.display,
+        "errors": job.errors,
+        "elapsed_seconds": round(
+            max(0.0, (job.finished_at or job.started_at) - job.started_at), 2
+        ),
+    }
+    _record_console_history(
+        code=job.code,
+        res=res,
+        fallback_session=job.session,
+        fallback_hw=job.hardware,
+        account=job.account,
+    )
+
+
+job_manager = ConsoleJobManager(engine=engine, on_finished=_on_console_job_finished)
+
+PANE_META = {
+    "ui": {"resourceUri": APP_URI},
+    "com.google.antigravity/ui": {
+        "entrypoints": [
+            {"type": "aux_pane", "title": "ColabHub", "hideFloatingComposer": True},
+            {"type": "global", "title": "ColabHub"},
+        ]
+    },
+}
+
+MODEL_AND_APP_META = {"ui": {"visibility": ["model", "app"]}}
+APP_ONLY_META = {"ui": {"visibility": ["app"]}}
+
+
+async def _report_progress(
+    ctx: Optional[Context],
+    progress: float,
+    total: Optional[float] = None,
+    message: Optional[str] = None,
+) -> None:
+    if ctx is None:
+        return
+    try:
+        await ctx.report_progress(progress=progress, total=total, message=message)
+    except Exception:
+        pass
+
+
+def _fetch_single_account_brief(
+    acct: dict[str, Any], force_refresh: bool = False
+) -> dict[str, Any]:
+    aid = acct["id"]
+    now = time.monotonic()
+    if not force_refresh:
+        with _other_accounts_cache_lock:
+            cached = _other_accounts_cache.get(aid)
+            if cached and (now - cached[0]) < OTHER_ACCOUNTS_CACHE_TTL_SEC:
+                return {**acct, **cached[1]}
+
+    creds, err, _ = load_credentials_for_account(account=aid)
+    if creds is None:
+        summary = {
+            "authenticated": False,
+            "balance": None,
+            "rate_hourly": 0.0,
+            "assignments_count": 0,
+            "error": err or "未授权",
+        }
+    else:
+        try:
+            sess, _ = create_colab_client(creds, account_id=aid)
+            raw = fetch_raw_ccu_info(
+                sess,
+                timeout=6.0,
+                creds=creds,
+                account_id=aid,
+                max_retries=2,
+                total_budget=10.0,
+            )
+            summary = {
+                "authenticated": True,
+                "balance": round(float(raw.get("currentBalance", 0.0)), 2),
+                "rate_hourly": round(float(raw.get("consumptionRateHourly", 0.0)), 2),
+                "assignments_count": int(raw.get("assignmentsCount", 0)),
+                "error": None,
+            }
+        except Exception as exc:
+            summary = {
+                "authenticated": True,
+                "balance": None,
+                "rate_hourly": 0.0,
+                "assignments_count": 0,
+                "error": format_network_error(exc),
+            }
+
+    with _other_accounts_cache_lock:
+        _other_accounts_cache[aid] = (now, summary)
+    return {**acct, **summary}
+
+
+def _collect_accounts_overview(
+    settings: dict[str, Any],
+    viewed_account_id: Optional[str],
+    viewed_cloud: dict[str, Any],
+    force_all: bool = False,
+) -> dict[str, Any]:
+    registered = list_registered_accounts(settings)
+    active_id = get_active_account_id(settings) or viewed_account_id
+    if not registered:
+        return {
+            "active_id": active_id,
+            "count": 0,
+            "total_balance": 0.0,
+            "items": [],
+            "other_active_count": 0,
+            "other_rate_hourly": 0.0,
+            "other_burning_accounts": [],
+        }
+
+    viewed_usage = viewed_cloud.get("usage") or {}
+    others = [a for a in registered if a["id"] != viewed_account_id]
+
+    other_results: dict[str, dict[str, Any]] = {}
+    if len(others) == 1:
+        item = _fetch_single_account_brief(others[0], force_refresh=force_all)
+        other_results[item["id"]] = item
+    elif len(others) > 1:
+        with ThreadPoolExecutor(max_workers=min(4, len(others))) as pool:
+            futs = [pool.submit(_fetch_single_account_brief, a, force_all) for a in others]
+            for fut in futs:
+                try:
+                    item = fut.result(timeout=10.0)
+                    other_results[item["id"]] = item
+                except Exception:
+                    pass
+
+    items: list[dict[str, Any]] = []
+    other_active_count = 0
+    other_rate_hourly = 0.0
+    other_burning: list[dict[str, Any]] = []
+    total_balance = 0.0
+
+    for acct in registered:
+        aid = acct["id"]
+        if aid == viewed_account_id:
+            bal = viewed_usage.get("balance")
+            rate = float(viewed_usage.get("rate_hourly") or 0.0)
+            cnt = int(
+                viewed_usage.get("assignments_count")
+                if viewed_usage.get("assignments_count") is not None
+                else len(viewed_cloud.get("assignments") or [])
+            )
+            entry = {
+                **acct,
+                "active": aid == active_id,
+                "authenticated": bool(viewed_cloud.get("authenticated")),
+                "balance": bal,
+                "rate_hourly": round(rate, 2),
+                "assignments_count": cnt,
+                "error": viewed_cloud.get("error"),
+            }
+            with _other_accounts_cache_lock:
+                _other_accounts_cache[aid] = (
+                    time.monotonic(),
+                    {
+                        "authenticated": entry["authenticated"],
+                        "balance": entry["balance"],
+                        "rate_hourly": entry["rate_hourly"],
+                        "assignments_count": entry["assignments_count"],
+                        "error": entry["error"],
+                    },
+                )
+        else:
+            entry = other_results.get(
+                aid,
+                {
+                    **acct,
+                    "active": aid == active_id,
+                    "authenticated": True,
+                    "balance": None,
+                    "rate_hourly": 0.0,
+                    "assignments_count": 0,
+                    "error": None,
+                },
+            )
+            entry["active"] = aid == active_id
+            cnt = int(entry.get("assignments_count") or 0)
+            rate = float(entry.get("rate_hourly") or 0.0)
+            if cnt > 0 or rate > 0:
+                other_active_count += max(cnt, 1 if rate > 0 else 0)
+                other_rate_hourly += rate
+                other_burning.append(
+                    {
+                        "id": aid,
+                        "email": entry["email"],
+                        "label": entry.get("label") or "",
+                        "assignments_count": cnt,
+                        "rate_hourly": round(rate, 2),
+                    }
+                )
+        if isinstance(entry.get("balance"), (int, float)):
+            total_balance += float(entry["balance"])
+        items.append(entry)
+
+    return {
+        "active_id": active_id,
+        "count": len(items),
+        "total_balance": round(total_balance, 2),
+        "items": items,
+        "other_active_count": other_active_count,
+        "other_rate_hourly": round(other_rate_hourly, 2),
+        "other_burning_accounts": other_burning,
+    }
+
+
+def _merge_live_telemetry_into_specs(
+    cached_specs: Optional[dict[str, Any]], telemetry: dict[str, Any]
+) -> Optional[dict[str, Any]]:
+    live_res = parse_colab_resources_to_specs(telemetry.get("resources") or {})
+    if not cached_specs and not live_res:
+        return None
+    merged = dict(cached_specs or {})
+    for k, v in live_res.items():
+        if v is not None:
+            merged[k] = v
+    if not merged.get("probed_at"):
+        merged["probed_at"] = datetime.now(timezone.utc).isoformat()
+    return merged
+
+
+def _collect_colab_cloud(
+    force_pricing_refresh: bool = False,
+    account: str = "",
+) -> tuple[dict[str, Any], Optional[str], Optional[str]]:
+    settings = load_settings()
+    base_catalog, pricing_meta = load_pricing_catalog(
+        force_remote=force_pricing_refresh
+    )
+
+    creds, auth_error, resolved_aid = load_credentials_for_account(account=account)
+    settings = load_settings()
+    acct_settings = get_account_settings(settings, resolved_aid)
+    renewal = compute_renewal_info(acct_settings)
+    acct_label = str(acct_settings.get("label") or "").strip() if resolved_aid else ""
+
+    if creds is None:
+        merged_catalog, obs_count = build_merged_catalog(
+            base_catalog, pricing_meta["source"], settings, [], [], []
+        )
+        pricing_meta["observed_count"] = obs_count
+        return (
+            {
+                "authenticated": False,
+                "direct_mode": True,
+                "account_id": resolved_aid,
+                "account_label": acct_label,
+                "email": acct_settings.get("email") if resolved_aid else None,
+                "error": auth_error,
+                "usage": None,
+                "eligible_gpus": [],
+                "ineligible_gpus": [],
+                "eligible_tpus": [],
+                "renewal": renewal,
+                "hardware_catalog": merged_catalog,
+                "pricing_meta": pricing_meta,
+                "assignments": [],
+            },
+            None,
+            resolved_aid,
+        )
+
+    email = get_user_email(creds) or (
+        str(acct_settings.get("email")) if acct_settings.get("email") else resolved_aid
+    )
+    session, client = create_colab_client(creds, account_id=resolved_aid)
+
+    usage_data: Optional[dict[str, Any]] = None
+    eligible_gpus: list[str] = []
+    ineligible_gpus: list[str] = []
+    eligible_tpus: list[str] = []
+    assignments_data: list[dict[str, Any]] = []
+    errors: list[str] = []
+    auto_notice: Optional[str] = None
+
+    try:
+        raw_ccu = fetch_raw_ccu_info(
+            session,
+            timeout=8.0,
+            creds=creds,
+            account_id=resolved_aid,
+            max_retries=3,
+            total_budget=15.0,
+        )
+        balance = round(float(raw_ccu.get("currentBalance", 0.0)), 2)
+        rate = round(float(raw_ccu.get("consumptionRateHourly", 0.0)), 2)
+        assignments_count = int(raw_ccu.get("assignmentsCount", 0))
+        est_hours = round(balance / rate, 1) if rate > 0 else None
+        usage_data = {
+            "balance": balance,
+            "rate_hourly": rate,
+            "assignments_count": assignments_count,
+            "estimated_hours_remaining": est_hours,
+        }
+        eligible_gpus = list(raw_ccu.get("eligibleGpus") or [])
+        ineligible_gpus = list(raw_ccu.get("ineligibleGpus") or [])
+        eligible_tpus = list(raw_ccu.get("eligibleTpus") or [])
+        updated_settings, auto_notice = update_balance_tracking(
+            balance, account_id=resolved_aid
+        )
+        if updated_settings:
+            settings = updated_settings
+            acct_settings = get_account_settings(settings, resolved_aid)
+        renewal = compute_renewal_info(acct_settings)
+        renewal["next_expiring"] = compute_expiring_info(acct_settings, balance)
+    except Exception as exc:
+        logger.warning("Failed fetching Colab CCU info: %s", exc)
+        errors.append(f"用量查询失败：{format_network_error(exc)}")
+
+    local_by_endpoint = {}
+    try:
+        store = open_state_store(resolved_aid)
+        local_sessions = store.list()
+        local_by_endpoint = {s.endpoint: s for s in local_sessions.values()}
+    except Exception:
+        pass
+
+    try:
+        assignments = list_assignments_with_retry(
+            client,
+            creds=creds,
+            account_id=resolved_aid,
+            max_retries=2,
+            total_budget=15.0,
+        )
+        active_eps = {a.endpoint for a in assignments}
+        engine.prune_specs_cache(active_eps, account_id=resolved_aid)
+        drive_mount_manager.prune_endpoints(active_eps, account_id=resolved_aid)
+
+        # Fetch lightweight live Jupyter status & resources in parallel for active runtimes
+        telemetry_map: dict[str, dict[str, Any]] = {}
+        if assignments:
+            with ThreadPoolExecutor(max_workers=min(4, len(assignments))) as pool:
+                futs = {
+                    a.endpoint: pool.submit(
+                        fetch_jupyter_telemetry,
+                        a.runtime_proxy_info.url,
+                        a.runtime_proxy_info.token,
+                        4.0,
+                    )
+                    for a in assignments
+                }
+                for ep, fut in futs.items():
+                    try:
+                        telemetry_map[ep] = fut.result(timeout=4.5) or {}
+                    except Exception:
+                        telemetry_map[ep] = keepalive_manager.get_cached_telemetry(ep) or {}
+
+        for a in assignments:
+            hw_label = hardware_label(a.accelerator.value)
+            local = local_by_endpoint.get(a.endpoint)
+            if local and local.running:
+                kernel_status = "busy"
+            elif local and local.kernel_id:
+                kernel_status = "idle"
+            else:
+                kernel_status = "ready"
+
+            last_exec_str = None
+            if local and local.last_execution:
+                src, _, ts = local.last_execution
+                last_exec_str = f"{src} @ {ts}"
+
+            telem = telemetry_map.get(a.endpoint) or {}
+            jstatus = telem.get("jupyter_status") or {}
+            cached_specs = engine.get_cached_specs(a.endpoint, account_id=resolved_aid)
+            merged_specs = _merge_live_telemetry_into_specs(cached_specs, telem)
+
+            assignments_data.append(
+                {
+                    "endpoint": a.endpoint,
+                    "name": local.name if local else None,
+                    "hardware": hw_label,
+                    "variant": a.variant.name,
+                    "shape": shape_display_label(a.machine_shape),
+                    "proxy_url": a.runtime_proxy_info.url,
+                    "web_url": build_colab_web_url(a.endpoint),
+                    "token_expires_in_seconds": int(
+                        a.runtime_proxy_info.token_expires_in_seconds
+                    ),
+                    "kernel_id": local.kernel_id if local else None,
+                    "kernel_status": kernel_status,
+                    "running_task": local.running if local else None,
+                    "last_execution": last_exec_str,
+                    "jupyter_started": jstatus.get("started"),
+                    "jupyter_last_activity": jstatus.get("last_activity") or telem.get("last_activity"),
+                    "specs": merged_specs,
+                    "drive_mounted": drive_mount_manager.get_mounted_path(a.endpoint),
+                    "drive_mount_job": drive_mount_manager.get_job_for_endpoint(a.endpoint),
+                }
+            )
+    except Exception as exc:
+        logger.warning("Failed listing Colab assignments: %s", exc)
+        errors.append(f"实例列表查询失败：{format_network_error(exc)}")
+
+    if usage_data is not None:
+        observed_settings = observe_live_rate(
+            assignments_data, usage_data.get("rate_hourly")
+        )
+        if observed_settings is not None:
+            settings = observed_settings
+
+    merged_catalog, obs_count = build_merged_catalog(
+        base_catalog,
+        pricing_meta["source"],
+        settings,
+        eligible_gpus,
+        ineligible_gpus,
+        eligible_tpus,
+    )
+    pricing_meta["observed_count"] = obs_count
+    pricing_meta["models_synced_at"] = datetime.now(timezone.utc).isoformat()
+
+    for item in assignments_data:
+        hw = item["hardware"]
+        cat = merged_catalog.get(hw)
+        item["estimated_specs"] = cat
+        if cat:
+            use_hm = (
+                item["shape"] == "High-RAM"
+                and cat.get("supports_high_mem")
+                and cat.get("rate_high_mem") is not None
+            )
+            item["rate_hourly"] = (
+                cat["rate_high_mem"] if use_hm else cat.get("rate_standard")
+            )
+            item["rate_source"] = (
+                cat["rate_high_mem_source"]
+                if use_hm
+                else cat.get("rate_standard_source")
+            )
+
+    return (
+        {
+            "authenticated": True,
+            "direct_mode": True,
+            "account_id": resolved_aid,
+            "account_label": acct_label,
+            "email": email,
+            "error": "; ".join(errors) if errors else None,
+            "usage": usage_data,
+            "eligible_gpus": eligible_gpus,
+            "ineligible_gpus": ineligible_gpus,
+            "eligible_tpus": eligible_tpus,
+            "renewal": renewal,
+            "hardware_catalog": merged_catalog,
+            "pricing_meta": pricing_meta,
+            "assignments": assignments_data,
+        },
+        auto_notice,
+        resolved_aid,
+    )
+
+
+def _collect_snapshot(
+    notice: Optional[str] = None,
+    force_pricing_refresh: bool = False,
+    force_update_check: bool = False,
+    account: str = "",
+    force_all_accounts: bool = False,
+) -> dict[str, Any]:
+    cloud, auto_notice, viewed_aid = _collect_colab_cloud(
+        force_pricing_refresh=force_pricing_refresh,
+        account=account,
+    )
+    settings = load_settings()
+    update_info = check_for_updates(manual=force_update_check)
+    prefs = collect_preferences(settings)
+    alerts = evaluate_alerts(
+        cloud.get("assignments") or [],
+        cloud.get("usage"),
+        prefs,
+        account_id=viewed_aid,
+    )
+    accounts_overview = _collect_accounts_overview(
+        settings,
+        viewed_account_id=viewed_aid,
+        viewed_cloud=cloud,
+        force_all=force_all_accounts,
+    )
+    proxy_state = inspect_proxy_state(collect_proxy_config(settings))
+    return {
+        "updated_at": datetime.now(timezone.utc).isoformat(),
+        "cloud": cloud,
+        "accounts": accounts_overview,
+        "preferences": prefs,
+        "alerts": alerts,
+        "keepalive": keepalive_manager.get_status(),
+        "sniper": sniper_manager.get_status(),
+        "proxy": proxy_state,
+        "console_history": get_console_history(settings),
+        "update": update_info,
+        "notice": notice or auto_notice,
+    }
+
+
+def _tool_result(snapshot: dict[str, Any], text: Optional[str] = None) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text or format_summary(snapshot))],
+        structuredContent=snapshot,
+    )
+
+
+def _error_result(message: str) -> types.CallToolResult:
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=message)],
+        structuredContent={"ok": False, "error": message},
+        isError=True,
+    )
+
+
+@mcp.resource(
+    APP_URI,
+    name="ColabHub Dashboard",
+    description="Native macOS-grade Google Colab workbench MCP App UI for Antigravity.",
+    mime_type="text/html;profile=mcp-app",
+    meta={"ui": {"prefersBorder": False}},
+)
+def colabhub_dashboard_html() -> str:
+    override = os.environ.get("COLABHUB_APP_HTML")
+    path = Path(override) if override else DEFAULT_HTML_PATH
+    if not path.is_file():
+        return (
+            "<!doctype html><html><body style='font-family:system-ui;padding:20px'>"
+            "<h3>ColabHub UI not built</h3><p>Run <code>cd ui && npm install && npm run build</code>.</p>"
+            "</body></html>"
+        )
+    return path.read_text(encoding="utf-8")
+
+
+# ==================== Dashboard, Accounts & Status Tools ====================
+
+
+@mcp.tool(
+    name="open_colabhub",
+    title="ColabHub",
+    description="Open the interactive Antigravity-ColabHub dashboard (CU balance, VRAM/region/idle countdown, 3-tier pricing, 4-min background keep-alive, GPU sniper queue, direct console, file browser, Drive mount, no-TUN proxy, and one-click hot updater).",
+    meta=PANE_META,
+)
+async def open_colabhub() -> types.CallToolResult:
+    snapshot = await asyncio.to_thread(_collect_snapshot, None, False, False, "", True)
+    return _tool_result(snapshot)
+
+
+@mcp.tool(
+    name="get_colab_status",
+    title="Get ColabHub Status",
+    description="Query Google Colab CU balance, burn rate, 90-day FIFO expiry, 3-tier dynamic pricing, active runtimes (RAM/GPU VRAM/region/idle countdown/CUDA/PyTorch), 4-min keep-alive stats, GPU sniper queue, and proxy routing.",
+    meta=MODEL_AND_APP_META,
+)
+async def get_colab_status(
+    refresh_pricing: bool = False,
+    check_update: bool = False,
+    account: str = "",
+    all_accounts: bool = False,
+) -> types.CallToolResult:
+    snapshot = await asyncio.to_thread(
+        _collect_snapshot, None, refresh_pricing, check_update, account, all_accounts
+    )
+    return _tool_result(snapshot)
+
+
+@mcp.tool(
+    name="colab_accounts_switch",
+    title="List or Switch Colab Accounts",
+    description="List all connected Keychain Google Colab accounts with live CU balances, or switch the active account by email or label.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_accounts_switch(account: str = "") -> types.CallToolResult:
+    try:
+        notice = None
+        if (account or "").strip():
+            info = await asyncio.to_thread(switch_account, account)
+            _invalidate_accounts_cache()
+            disp = f"{info['label']} ({info['email']})" if info.get("label") else info["email"]
+            notice = f"已切换至账号 {disp}"
+        snapshot = await asyncio.to_thread(_collect_snapshot, notice, False, False, "", True)
+        return _tool_result(snapshot)
+    except (ValueError, RuntimeError) as exc:
+        return _error_result(str(exc))
+
+
+@mcp.tool(
+    name="set_billing_day",
+    title="Set Colab Monthly Billing Day",
+    description="Set the monthly Compute Unit grant day of month (1-31, or 0 for auto-detect) and optional monthly grant quota for 90-day FIFO expiry tracking.",
+    meta=MODEL_AND_APP_META,
+)
+async def set_billing_day(
+    day_of_month: int, monthly_grant_units: int = 0, account: str = ""
+) -> types.CallToolResult:
+    if day_of_month < 0 or day_of_month > 31:
+        return _error_result("day_of_month 需在 0~31 之间（0 表示清除并自动检测）")
+    if monthly_grant_units < 0 or monthly_grant_units > MAX_MONTHLY_GRANT_UNITS:
+        return _error_result(f"monthly_grant_units 需在 0~{MAX_MONTHLY_GRANT_UNITS} 之间")
+
+    def _mutate(s: dict[str, Any]) -> None:
+        aid = resolve_account_id(s, account, strict=bool(account.strip()))
+        bucket = get_mutable_account_bucket(s, aid)
+        if day_of_month == 0:
+            bucket["billing_day"] = None
+            bucket["billing_day_source"] = None
+        else:
+            bucket["billing_day"] = int(day_of_month)
+            bucket["billing_day_source"] = "manual"
+        if monthly_grant_units >= MIN_MONTHLY_GRANT_UNITS:
+            bucket["monthly_grant_units"] = int(monthly_grant_units)
+
+    try:
+        await asyncio.to_thread(update_settings, _mutate)
+        notice = (
+            "已清除手动发放日，将在下次到账时自动记录"
+            if day_of_month == 0
+            else f"已设置每月 {day_of_month} 日发放周期"
+        )
+        return _tool_result(await asyncio.to_thread(_collect_snapshot, notice, False, False, account))
+    except Exception as exc:
+        return _error_result(str(exc))
+
+
+# ==================== Runtime Lifecycle, Keep-Alive & GPU Sniper ====================
+
+
+@mcp.tool(
+    name="create_colab_runtime",
+    title="Create Colab Cloud Runtime",
+    description="Provision a new Google Colab runtime (CPU/T4/L4/G4/A100/H100/V5E1/V6E1), optionally warm up its kernel, apply startup packages/env/workdir, and probe live GPU/VRAM/region/CUDA/PyTorch specs.",
+    meta=MODEL_AND_APP_META,
+)
+async def create_colab_runtime(
+    accelerator: str = "CPU",
+    name: str = "",
+    high_mem: bool = False,
+    init_kernel: bool = True,
+    work_dir: str = "",
+    packages: Optional[list[str]] = None,
+    env: Optional[dict[str, str]] = None,
+    startup_code: str = "",
+    account: str = "",
+    ctx: Optional[Context] = None,
+) -> types.CallToolResult:
+    try:
+        await _report_progress(ctx, 0.1, 1.0, f"Provisioning Colab {accelerator}...")
+        sess = await asyncio.to_thread(
+            engine.create_runtime,
+            accelerator=accelerator,
+            name=name,
+            high_mem=high_mem,
+            init_kernel=init_kernel,
+            work_dir=work_dir,
+            packages=packages,
+            env=env,
+            startup_code=startup_code,
+            probe_specs=True,
+            account=account,
+        )
+        mark_endpoint_active(sess.endpoint)
+        _invalidate_accounts_cache()
+        notice = f"已创建 {hardware_label(sess.accelerator)} 实例 {sess.name} ({sess.endpoint})"
+        snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+        return _tool_result(snap)
+    except Exception as exc:
+        return _error_result(str(exc))
+
+
+@mcp.tool(
+    name="inspect_colab_runtime",
+    title="Inspect Colab Runtime Hardware & Region",
+    description="Run live hardware & datacenter region probe on an active Colab VM (GPU model, VRAM, GPU util/temp, RAM, vCPU, /content disk, GCP zone/region, Python/CUDA/PyTorch).",
+    meta=MODEL_AND_APP_META,
+)
+async def inspect_colab_runtime(session: str = "", account: str = "") -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(engine.probe_runtime_specs, session=session, account=account)
+        mark_endpoint_active(res["endpoint"])
+        snap = await asyncio.to_thread(
+            _collect_snapshot, f"已刷新 {res['session']} 的实时硬件与机房参数", False, False, account
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=format_summary(snap))],
+            structuredContent={"ok": True, "probe": res, "snapshot": snap},
+        )
+    except Exception as exc:
+        return _error_result(f"硬件探针失败：{exc}")
+
+
+@mcp.tool(
+    name="stop_colab_runtime",
+    title="Stop & Release Colab Runtime",
+    description="Shut down kernel and release/unassign a Google Colab runtime to stop Compute Unit billing.",
+    meta=MODEL_AND_APP_META,
+)
+async def stop_colab_runtime(endpoint_or_name: str, account: str = "") -> types.CallToolResult:
+    try:
+        label = await asyncio.to_thread(engine.stop_runtime, endpoint_or_name, account=account)
+        _invalidate_accounts_cache()
+        snap = await asyncio.to_thread(
+            _collect_snapshot, f"已停止并释放实例 {label}", False, False, account
+        )
+        return _tool_result(snap)
+    except Exception as exc:
+        return _error_result(f"停止实例失败：{exc}")
+
+
+@mcp.tool(
+    name="restart_colab_kernel",
+    title="Restart Colab Kernel",
+    description="Restart the remote Python kernel (clears RAM/VRAM) without releasing the Colab VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def restart_colab_kernel(session: str = "", account: str = "") -> types.CallToolResult:
+    try:
+        s = await asyncio.to_thread(engine.restart_kernel, session=session, account=account)
+        mark_endpoint_active(s.endpoint)
+        snap = await asyncio.to_thread(
+            _collect_snapshot, f"已重启内核：{s.name}", False, False, account
+        )
+        return _tool_result(snap)
+    except Exception as exc:
+        return _error_result(f"重启内核失败：{exc}")
+
+
+@mcp.tool(
+    name="interrupt_colab_kernel",
+    title="Interrupt Colab Kernel Execution",
+    description="Send KeyboardInterrupt (SIGINT) to interrupt running code without losing loaded variables or stopping the VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def interrupt_colab_kernel(session: str = "", account: str = "") -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(engine.interrupt_kernel, session=session, account=account)
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Sent interrupt signal to kernel on {res['session']} ({res['endpoint']})",
+                )
+            ],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"中断云端执行失败：{exc}")
+
+
+@mcp.tool(
+    name="get_colab_web_url",
+    title="Get Colab Web Attach URL",
+    description="Get the browser URL to attach Google Colab Web UI directly to an active running VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def get_colab_web_url(session: str = "", account: str = "") -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(engine.get_web_url, session=session, account=account)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Colab Web URL ({res['session']}): {res['web_url']}")],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"获取网页挂载链接失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_runtime_keepalive",
+    title="Toggle or Trigger 4-Min Silent Keep-Alive",
+    description="Enable/disable 4-minute cross-account silent WebSocket keep-alive (sends `_agy_keepalive = 1` on idle kernels and `kernel_info_request` on busy kernels), and/or trigger an immediate heartbeat sweep across all or a specific account.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_runtime_keepalive(
+    enabled: Optional[bool] = None,
+    trigger: bool = True,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        notice_parts: list[str] = []
+        if enabled is not None:
+            await asyncio.to_thread(keepalive_manager.set_enabled, bool(enabled))
+            notice_parts.append("已开启 4 分钟跨账号后台保活" if enabled else "已关闭后台自动保活")
+        sweep_res = None
+        if trigger:
+            sweep_res = await asyncio.to_thread(
+                keepalive_manager.run_sweep, reason="manual", account=account
+            )
+            cnt = sweep_res.get("active_runtimes", 0)
+            notice_parts.append(f"已触发保活心跳（覆盖 {cnt} 台活跃实例）")
+        notice = "；".join(notice_parts) if notice_parts else "已查询后台保活状态"
+        snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"{notice}\n\n{format_summary(snap)}")],
+            structuredContent={"ok": True, "sweep": sweep_res, "keepalive": snap["keepalive"], "snapshot": snap},
+        )
+    except Exception as exc:
+        return _error_result(f"保活操作失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_sniper_start",
+    title="Start GPU Sniper Queue",
+    description="Start background auto-queue sniping for a Google Colab GPU/TPU/CPU (15-300s polling with automatic 429 exponential/Retry-After backoff, synchronized with the ColabHub dashboard).",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_sniper_start(
+    accelerator: str,
+    high_mem: bool = False,
+    interval: int = 30,
+    account: str = "",
+    session_name: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            sniper_manager.start,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            interval=interval,
+            account=account,
+            session_name=session_name,
+        )
+        snap = await asyncio.to_thread(_collect_snapshot, res["status_text"], False, False, account)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Sniper started: {res['status_text']}")],
+            structuredContent={"ok": True, "sniper": res, "snapshot": snap},
+        )
+    except Exception as exc:
+        return _error_result(f"启动抢卡队列失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_sniper_status",
+    title="Get GPU Sniper Status",
+    description="Inspect current GPU sniper queue progress, attempt count, 429 backoff countdown, acquired runtime, and recent rolling logs.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_sniper_status() -> types.CallToolResult:
+    st = sniper_manager.get_status()
+    summary = (
+        f"Sniper Status: {st['status_text']} | running={st['running']} | attempts={st['attempts']}"
+        + (f" | last_error={st['last_error']}" if st.get("last_error") else "")
+    )
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=summary)],
+        structuredContent={"ok": True, "sniper": st},
+    )
+
+
+@mcp.tool(
+    name="colab_sniper_stop",
+    title="Stop GPU Sniper Queue",
+    description="Stop the active background GPU sniper queue immediately.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_sniper_stop() -> types.CallToolResult:
+    res = await asyncio.to_thread(sniper_manager.stop)
+    snap = await asyncio.to_thread(_collect_snapshot, "已停止后台排队抢卡")
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text="Sniper queue stopped.")],
+        structuredContent={"ok": True, "sniper": res, "snapshot": snap},
+    )
+
+
+# ==================== Direct Execution, Notebooks, Files & Drive ====================
+
+
+@mcp.tool(
+    name="run_colab_code",
+    title="Run Python/IPython Code on Colab",
+    description="Execute Python/IPython code (inline string or local .py file) directly on Google Colab over WebSocket. Auto-provisions or reuses an active VM; supports auto_stop=True for one-shot jobs.",
+    meta=MODEL_AND_APP_META,
+)
+async def run_colab_code(
+    code: str = "",
+    file_path: str = "",
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    auto_stop: bool = False,
+    timeout: int = 180,
+    save_images_dir: str = "",
+    env: Optional[dict[str, str]] = None,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.run_code,
+            code=code,
+            file_path=file_path,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            auto_stop=auto_stop,
+            timeout=float(timeout),
+            save_images_dir=save_images_dir,
+            env=env,
+            include_image_preview=False,
+            account=account,
+        )
+        _record_console_history(code or f"# file: {file_path}", res, account=account)
+        if res.get("auto_created") or res.get("auto_stopped"):
+            _invalidate_accounts_cache()
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=format_exec_summary(res))],
+            structuredContent=res,
+            isError=not res.get("ok", True),
+        )
+    except Exception as exc:
+        return _error_result(f"执行云端代码失败：{exc}")
+
+
+@mcp.tool(
+    name="run_colab_shell",
+    title="Run Shell Command on Colab VM",
+    description="Run a Bash command directly on a Google Colab VM and return exit code, stdout, and stderr.",
+    meta=MODEL_AND_APP_META,
+)
+async def run_colab_shell(
+    command: str,
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    auto_stop: bool = False,
+    timeout: int = 180,
+    cwd: str = "",
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.run_shell,
+            command=command,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            auto_stop=auto_stop,
+            timeout=float(timeout),
+            cwd=cwd,
+            account=account,
+        )
+        if res.get("endpoint"):
+            mark_endpoint_active(res["endpoint"])
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=format_exec_summary(res))],
+            structuredContent=res,
+            isError=not res.get("ok", True),
+        )
+    except Exception as exc:
+        return _error_result(f"执行云端 Shell 命令失败：{exc}")
+
+
+@mcp.tool(
+    name="run_colab_notebook",
+    title="Run Local Notebook on Colab",
+    description="Execute a local .ipynb Jupyter Notebook cell-by-cell on Google Colab and write outputs/plots back to the notebook.",
+    meta=MODEL_AND_APP_META,
+)
+async def run_colab_notebook(
+    notebook_path: str,
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    auto_stop: bool = False,
+    in_place: bool = True,
+    output_path: str = "",
+    cell_indices: Optional[list[int]] = None,
+    stop_on_error: bool = True,
+    timeout: int = 300,
+    save_images_dir: str = "",
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.run_notebook,
+            notebook_path=notebook_path,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            auto_stop=auto_stop,
+            in_place=in_place,
+            output_path=output_path,
+            cell_indices=cell_indices,
+            stop_on_error=stop_on_error,
+            timeout=float(timeout),
+            save_images_dir=save_images_dir,
+            account=account,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=format_notebook_summary(res))],
+            structuredContent=res,
+            isError=not res.get("ok", True),
+        )
+    except Exception as exc:
+        return _error_result(f"运行 Notebook 失败：{exc}")
+
+
+@mcp.tool(
+    name="install_colab_packages",
+    title="Install Python Packages on Colab",
+    description="Install Python packages (list or local requirements.txt) on a Google Colab VM using uv/pip.",
+    meta=MODEL_AND_APP_META,
+)
+async def install_colab_packages(
+    packages: Optional[list[str]] = None,
+    requirements_file: str = "",
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    timeout: int = 300,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.install_packages,
+            packages=packages,
+            requirements_file=requirements_file,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            timeout=float(timeout),
+            account=account,
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=format_exec_summary(res))],
+            structuredContent=res,
+            isError=not res.get("ok", True),
+        )
+    except Exception as exc:
+        return _error_result(f"安装依赖失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_list_files",
+    title="List Remote Colab Files",
+    description="List files and directories under /content or /content/drive/MyDrive on an active Colab VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_list_files(
+    path: str = "/content", session: str = "", account: str = ""
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(engine.list_files, path=path, session=session, account=account)
+        lines = [f"Remote files in {res['path']} ({res['session']}):"]
+        for e in res.get("entries") or []:
+            lines.append(f"- [{e.get('type')}] {e.get('name')} ({e.get('size') or 0} B)")
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text="\n".join(lines))],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"列出云端文件失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_upload_file",
+    title="Upload File or Folder to Colab",
+    description="Upload a local file or entire directory (auto-zipped and extracted) to a Colab VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_upload_file(
+    local_path: str,
+    remote_path: str = "",
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.upload_file,
+            local_path=local_path,
+            remote_path=remote_path,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            account=account,
+        )
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Uploaded {res['local_path']} -> {res['remote_path']} ({res['session']})",
+                )
+            ],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"上传失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_download_file",
+    title="Download File or Folder from Colab",
+    description="Download a remote file or directory from a Colab VM to local disk.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_download_file(
+    remote_path: str, local_path: str = "", session: str = "", account: str = ""
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.download_file,
+            remote_path=remote_path,
+            local_path=local_path,
+            session=session,
+            account=account,
+        )
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Downloaded {res['remote_path']} -> {res['local_path']} ({res['session']})",
+                )
+            ],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"下载失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_delete_file",
+    title="Delete Remote Colab File",
+    description="Delete a file on an active Colab VM.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_delete_file(
+    remote_path: str, session: str = "", account: str = ""
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            engine.delete_file, remote_path=remote_path, session=session, account=account
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=f"Deleted {res['remote_path']} ({res['session']})")],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"删除远程文件失败：{exc}")
+
+
+@mcp.tool(
+    name="mount_colab_drive",
+    title="Mount Google Drive on Colab VM",
+    description=(
+        "Mount Google Drive onto an active Colab VM using Google's official credentials-propagation protocol. "
+        "Two-step flow: action='start' returns status='awaiting_auth' with auth_url and job_id -> user clicks Allow -> call action='confirm' with job_id."
+    ),
+    meta=MODEL_AND_APP_META,
+)
+async def mount_colab_drive(
+    action: Literal["start", "confirm", "status", "cancel"] = "start",
+    session: str = "",
+    job_id: str = "",
+    mount_path: str = DEFAULT_MOUNT_PATH,
+    account: str = "",
+) -> types.CallToolResult:
+    act = (action or "start").strip().lower()
+    try:
+        if act == "start":
+            job = await asyncio.to_thread(
+                drive_mount_manager.start_mount,
+                session=session,
+                mount_path=mount_path,
+                account=account,
+            )
+            status = job.get("status")
+            if status == "error":
+                return _error_result(str(job.get("error") or "挂载 Google Drive 失败"))
+            payload: dict[str, Any] = {"ok": True, "drive_job": job}
+            if status == "mounted":
+                payload["snapshot"] = await asyncio.to_thread(
+                    _collect_snapshot, job.get("message"), False, False, account
+                )
+                text = str(job.get("message") or f"Google Drive 已挂载到 {job.get('mount_path')}/MyDrive")
+            elif status == "awaiting_auth" and job.get("auth_url"):
+                acct_hint = job.get("account_email") or "当前账号"
+                text = (
+                    f"等待浏览器授权挂载 Google Drive（job_id: {job['job_id']}，目标路径: {job['mount_path']}/MyDrive）。\n"
+                    f"请在浏览器打开以下 Google 官方链接，选择 {acct_hint} 并点击「Allow / 允许」：\n"
+                    f"{job['auth_url']}\n"
+                    f"确认后调用 mount_colab_drive(action='confirm', job_id='{job['job_id']}') 完成挂载。"
+                )
+            else:
+                text = str(job.get("message") or f"Drive 挂载状态：{status}")
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=text)],
+                structuredContent=payload,
+            )
+        if act == "confirm":
+            job = await asyncio.to_thread(drive_mount_manager.confirm_auth, job_id)
+            if job.get("status") == "error":
+                return _error_result(str(job.get("error") or "Google Drive 挂载失败"))
+            notice = job.get("message") if job.get("status") == "mounted" else None
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str(job.get("message") or ""))],
+                structuredContent={"ok": True, "drive_job": job, "snapshot": snap},
+            )
+        if act == "status":
+            job = (
+                drive_mount_manager.get_job(job_id)
+                if job_id
+                else drive_mount_manager.get_job_for_endpoint(session)
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=str((job or {}).get("message") or "无进行中的挂载任务"))],
+                structuredContent={"ok": True, "drive_job": job},
+            )
+        if act == "cancel":
+            job = drive_mount_manager.cancel_mount(job_id=job_id, endpoint=session)
+            snap = await asyncio.to_thread(_collect_snapshot, "已取消 Google Drive 挂载", False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="已取消 Google Drive 挂载")],
+                structuredContent={"ok": True, "drive_job": job, "snapshot": snap},
+            )
+        return _error_result(f"不支持的挂载操作：{action}")
+    except Exception as exc:
+        return _error_result(f"挂载 Google Drive 失败：{exc}")
+
+
+# ==================== App-Only Dashboard Control Tools ====================
+
+
+@mcp.tool(
+    name="app_auth",
+    title="Dashboard OAuth & Multi-Account Manager",
+    description="App-only tool for official google-colab-cli OAuth login, Keychain multi-account switching, renaming, and sign-out.",
+    meta=APP_ONLY_META,
+)
+async def app_auth(
+    action: Literal["begin", "complete", "switch", "rename", "sign_out"],
+    code: str = "",
+    account: str = "",
+    label: str = "",
+) -> types.CallToolResult:
+    act = (action or "").strip().lower()
+    if act == "begin":
+        try:
+            url = await asyncio.to_thread(begin_oauth_flow, label)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=url)],
+                structuredContent={"ok": True, "auth_url": url},
+            )
+        except Exception as exc:
+            return _error_result(f"生成 Google 授权链接失败：{exc}")
+    if act == "complete":
+        try:
+            info = await asyncio.to_thread(complete_oauth_flow, code, label)
+            _invalidate_accounts_cache()
+            disp = f"{info['label']} ({info['email']})" if info.get("label") else info["email"]
+            snap = await asyncio.to_thread(
+                _collect_snapshot, f"已连接账号 {disp}（凭据已存入系统 Keychain）", False, False, "", True
+            )
+            return _tool_result(snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+    if act == "switch":
+        try:
+            info = await asyncio.to_thread(switch_account, account)
+            _invalidate_accounts_cache()
+            disp = f"{info['label']} ({info['email']})" if info.get("label") else info["email"]
+            snap = await asyncio.to_thread(_collect_snapshot, f"已切换至账号 {disp}", False, False, "", True)
+            return _tool_result(snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+    if act == "rename":
+        try:
+            info = await asyncio.to_thread(rename_account, account, label)
+            disp = info["label"] or info["email"]
+            snap = await asyncio.to_thread(_collect_snapshot, f"已更新账号备注为「{disp}」")
+            return _tool_result(snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+    if act == "sign_out":
+        try:
+            removed_id, next_active = await asyncio.to_thread(sign_out, account)
+            if removed_id:
+                drive_mount_manager.cancel_for_account(removed_id)
+            _invalidate_accounts_cache()
+            notice = (
+                f"已移除账号 {removed_id}，当前已切换至 {next_active}"
+                if (removed_id and next_active)
+                else f"已退出账号 {removed_id or ''} 的 Google Colab 授权"
+            )
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, "", True)
+            return _tool_result(snap)
+        except Exception as exc:
+            return _error_result(str(exc))
+    return _error_result(f"不支持的授权操作：{action}")
+
+
+@mcp.tool(
+    name="app_settings",
+    title="Dashboard Preferences & One-Click Hot Updater",
+    description="App-only tool for saving preferences, resetting caches, checking updates, and installing SHA-256 verified hot updates.",
+    meta=APP_ONLY_META,
+)
+async def app_settings(
+    action: Literal[
+        "save",
+        "reset_observed",
+        "clear_history",
+        "check_update",
+        "install_update",
+        "dismiss_update",
+    ],
+    poll_interval_seconds: Optional[int] = None,
+    default_accelerator: Optional[str] = None,
+    auto_check_updates: Optional[bool] = None,
+    keep_alive_enabled: Optional[bool] = None,
+    billing_day: Optional[int] = None,
+    monthly_grant_units: Optional[int] = None,
+    pricing_url: Optional[str] = None,
+    idle_alert_minutes: Optional[int] = None,
+    low_balance_threshold: Optional[float] = None,
+    console_history_limit: Optional[int] = None,
+    dismiss_version: str = "",
+) -> types.CallToolResult:
+    act = (action or "").strip().lower()
+    if act == "check_update":
+        snap = await asyncio.to_thread(_collect_snapshot, "已完成版本检测", False, True)
+        return _tool_result(snap)
+    if act == "install_update":
+        res = await asyncio.to_thread(install_update)
+        if not res.get("ok"):
+            return _error_result(str(res.get("error") or "热更新失败"))
+        notice = str(res.get("message") or (f"当前已是最新版本 v{res.get('version')}" if res.get("already_current") else "热更新完成"))
+        snap = await asyncio.to_thread(_collect_snapshot, notice)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=notice)],
+            structuredContent={"ok": True, "install": res, "snapshot": snap},
+        )
+    if act == "dismiss_update":
+        ver = (dismiss_version or "").strip().lstrip("vV")
+        await asyncio.to_thread(
+            update_settings, lambda s: s.__setitem__("dismissed_update_version", ver)
+        )
+        snap = await asyncio.to_thread(_collect_snapshot)
+        return _tool_result(snap)
+    if act == "reset_observed":
+        await asyncio.to_thread(update_settings, lambda s: s.pop("observed_rates", None))
+        snap = await asyncio.to_thread(_collect_snapshot, "已重置实测费率缓存")
+        return _tool_result(snap)
+    if act == "clear_history":
+        await asyncio.to_thread(update_settings, lambda s: s.__setitem__("console_history", []))
+        snap = await asyncio.to_thread(_collect_snapshot, "已清空控制台执行历史")
+        return _tool_result(snap)
+    if act == "save":
+        if pricing_url is not None:
+            norm_url, err = validate_pricing_url(pricing_url)
+            if err:
+                return _error_result(err)
+        else:
+            norm_url = None
+
+        def _mut(s: dict[str, Any]) -> None:
+            if poll_interval_seconds is not None and int(poll_interval_seconds) in ALLOWED_POLL_INTERVALS:
+                s["poll_interval_seconds"] = int(poll_interval_seconds)
+            if default_accelerator is not None and default_accelerator.strip():
+                s["default_accelerator"] = default_accelerator.strip().upper()
+            if auto_check_updates is not None:
+                s["auto_check_updates"] = bool(auto_check_updates)
+            if keep_alive_enabled is not None:
+                s["keep_alive_enabled"] = bool(keep_alive_enabled)
+            if pricing_url is not None:
+                s["pricing_url"] = norm_url or ""
+            if idle_alert_minutes is not None:
+                s["idle_alert_minutes"] = max(0, min(MAX_IDLE_ALERT_MINUTES, int(idle_alert_minutes)))
+            if low_balance_threshold is not None:
+                s["low_balance_threshold"] = round(
+                    max(0.0, min(MAX_LOW_BALANCE_THRESHOLD, float(low_balance_threshold))), 2
+                )
+            if console_history_limit is not None:
+                lim = max(MIN_CONSOLE_HISTORY_LIMIT, min(MAX_CONSOLE_HISTORY_LIMIT, int(console_history_limit)))
+                s["console_history_limit"] = lim
+                if isinstance(s.get("console_history"), list):
+                    s["console_history"] = s["console_history"][:lim]
+            if billing_day is not None or monthly_grant_units is not None:
+                bucket = get_mutable_account_bucket(s, None)
+                if billing_day is not None:
+                    d = int(billing_day)
+                    if d == 0:
+                        bucket["billing_day"] = None
+                        bucket["billing_day_source"] = None
+                    elif 1 <= d <= 31:
+                        bucket["billing_day"] = d
+                        bucket["billing_day_source"] = "manual"
+                if monthly_grant_units is not None and MIN_MONTHLY_GRANT_UNITS <= int(monthly_grant_units) <= MAX_MONTHLY_GRANT_UNITS:
+                    bucket["monthly_grant_units"] = int(monthly_grant_units)
+
+        await asyncio.to_thread(update_settings, _mut)
+        snap = await asyncio.to_thread(_collect_snapshot, "设置已保存")
+        return _tool_result(snap)
+    return _error_result(f"不支持的设置操作：{action}")
+
+
+@mcp.tool(
+    name="app_proxy",
+    title="Dashboard No-TUN Proxy Manager",
+    description="App-only tool for inspecting proxy routing (including agy-powertools smart backoff), saving standalone HTTP/HTTPS/SOCKS5 proxy live without restart, auto-detecting local proxy ports, and testing connectivity.",
+    meta=APP_ONLY_META,
+)
+async def app_proxy(
+    action: Literal["status", "save", "detect", "test"],
+    proxy_enabled: Optional[bool] = None,
+    proxy_url: Optional[str] = None,
+    proxy_bypass: Optional[str] = None,
+) -> types.CallToolResult:
+    act = (action or "status").strip().lower()
+    if act == "status":
+        invalidate_system_proxy_cache()
+        st = await asyncio.to_thread(inspect_proxy_state, collect_proxy_config(load_settings()))
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=st["mode_label"])],
+            structuredContent={"ok": True, "proxy": st},
+        )
+    if act == "detect":
+        invalidate_system_proxy_cache()
+        res = await asyncio.to_thread(detect_local_proxies, verify_url=DEFAULT_VERIFY_URL)
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Detected {len(res['candidates'])} local proxy candidate(s)",
+                )
+            ],
+            structuredContent=res,
+        )
+    if act == "test":
+        raw_url = (proxy_url or "").strip()
+        if raw_url and not is_valid_proxy_url(raw_url):
+            return _error_result("代理地址格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头")
+        target_url = normalize_proxy_url(raw_url) if raw_url else None
+        res = await asyncio.to_thread(
+            probe_proxy_connectivity, target_url, verify_url=DEFAULT_VERIFY_URL
+        )
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Proxy test {'OK' if res['ok'] else 'FAILED'} ({res.get('latency_ms', 0)} ms)",
+                )
+            ],
+            structuredContent={**res, "target": "colaboratory.googleapis.com:443"},
+            isError=not res["ok"],
+        )
+    if act == "save":
+        raw_url = (proxy_url if proxy_url is not None else "").strip()
+        if raw_url and not is_valid_proxy_url(raw_url):
+            return _error_result("代理地址格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头")
+        norm_url = normalize_proxy_url(raw_url) or ""
+        raw_bypass = proxy_bypass if proxy_bypass is not None else DEFAULT_PROXY_BYPASS
+        if not is_valid_proxy_bypass(raw_bypass):
+            return _error_result("绕过规则包含非法字符或长度超限")
+        norm_bypass = normalize_proxy_bypass(raw_bypass) or DEFAULT_PROXY_BYPASS
+        enabled_val = bool(proxy_enabled) if proxy_enabled is not None else bool(norm_url)
+        if enabled_val and not norm_url:
+            return _error_result("开启独立代理前请填写有效的代理地址")
+
+        def _mut(s: dict[str, Any]) -> None:
+            s["proxy_enabled"] = enabled_val
+            s["proxy_url"] = norm_url
+            s["proxy_bypass"] = norm_bypass
+
+        await asyncio.to_thread(update_settings, _mut)
+        invalidate_system_proxy_cache()
+        invalidate_session_pool(None)
+        eff = await asyncio.to_thread(sync_process_proxy_env)
+        st = await asyncio.to_thread(inspect_proxy_state, collect_proxy_config(load_settings()))
+        notice = (
+            f"独立代理已保存（当前生效：{st['mode_label']}）"
+            if eff["backed_off"]
+            else f"代理配置已生效：{st['mode_label']}"
+        )
+        snap = await asyncio.to_thread(_collect_snapshot, notice)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=notice)],
+            structuredContent={"ok": True, "proxy": st, "snapshot": snap},
+        )
+    return _error_result(f"不支持的代理操作：{action}")
+
+
+@mcp.tool(
+    name="app_console_job",
+    title="Manage Streaming Console Code Job",
+    description="App-only tool for streaming dashboard console jobs: start, poll, or interrupt.",
+    meta=APP_ONLY_META,
+)
+async def app_console_job(
+    action: Literal["start", "poll", "interrupt"],
+    job_id: str = "",
+    code: str = "",
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+) -> types.CallToolResult:
+    act = (action or "").strip().lower()
+    if act == "start":
+        try:
+            active_aid = get_active_account_id(load_settings()) or ""
+            view = await asyncio.to_thread(
+                job_manager.start_job,
+                code=code,
+                session=session,
+                accelerator=accelerator,
+                high_mem=high_mem,
+                auto_create=auto_create,
+                account=active_aid,
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Started job {view['job_id']}")],
+                structuredContent=view,
+            )
+        except Exception as exc:
+            return _error_result(f"启动执行失败：{exc}")
+    if act == "poll":
+        try:
+            view = await asyncio.to_thread(job_manager.get_job_view, job_id)
+            if view.get("finished"):
+                view["snapshot"] = await asyncio.to_thread(_collect_snapshot)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Job {job_id}: {view['status']}")],
+                structuredContent=view,
+            )
+        except Exception as exc:
+            return _error_result(f"查询执行进度失败：{exc}")
+    if act == "interrupt":
+        try:
+            res = await asyncio.to_thread(job_manager.interrupt_job, job_id)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Interrupted job {job_id}")],
+                structuredContent=res,
+            )
+        except Exception as exc:
+            return _error_result(f"中断执行失败：{exc}")
+    return _error_result(f"不支持的控制台作业操作：{action}")
+
+
+@mcp.tool(
+    name="app_upload_file",
+    title="Dashboard Upload File to Colab VM",
+    description="App-only tool for uploading a file chosen in the dashboard file browser directly to the active Colab VM directory.",
+    meta=APP_ONLY_META,
+)
+async def app_upload_file(
+    filename: str,
+    content_base64: str,
+    remote_dir: str = "/content",
+    session: str = "",
+) -> types.CallToolResult:
+    try:
+        raw_bytes = base64.b64decode(content_base64 or "", validate=True)
+        res = await asyncio.to_thread(
+            engine.upload_bytes,
+            filename=filename,
+            content_bytes=raw_bytes,
+            remote_dir=remote_dir,
+            session=session,
+        )
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"Uploaded '{res['filename']}' ({res['size_bytes']} bytes) -> {res['remote_path']}",
+                )
+            ],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"上传文件失败：{exc}")
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(add_help=False)
+    parser.add_argument("--data-dir", dest="data_dir", default=None)
+    args, _ = parser.parse_known_args()
+    data_dir = args.data_dir or os.environ.get("COLABHUB_DATA_DIR")
+    if data_dir:
+        set_data_dir(data_dir)
+    sync_process_proxy_env()
+    keepalive_manager.start()
+    check_and_notify_on_startup()
+    mcp.run(transport="stdio")
+
+
+if __name__ == "__main__":
+    main()

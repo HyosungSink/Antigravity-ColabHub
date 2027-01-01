@@ -1,0 +1,19 @@
+Antigravity-ColabHub
+Copyright (c) 2026-2027 HyosungSink
+
+This project fuses ideas, architectures, and adapted components from the following MIT-licensed open-source projects:
+
+1. antigravity-colab-monitor (https://github.com/wanwandegit/antigravity-colab-monitor)
+   License: MIT License
+   Contributions adapted: Official google-colab-cli OAuth + OS Keyring multi-account storage,
+   MCP App dashboard architecture, direct streaming execution console, file browser,
+   notebook runner, official credentials-propagation Google Drive mount, 3-tier dynamic
+   pricing catalog, 90-day FIFO expiry estimation, and hardware telemetry probing.
+
+2. agy-colab-panel (https://github.com/cyscjl/agy-colab-panel)
+   License: MIT License
+   Contributions adapted: 4-minute cross-account silent WebSocket kernel keep-alive
+   protocol (_agy_keepalive = 1 on idle, kernel_info_request on busy), 15-300s GPU
+   sniper queue with 429 backoff, zero-dependency HTTP/HTTPS/SOCKS5 + RFC 6455 WebSocket
+   no-TUN proxy architecture with agy-powertools smart backoff and local port scanning,
+   and SHA-256 + domain-allowlist + dirty-Git protected hot updater design.

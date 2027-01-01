@@ -1,0 +1,412 @@
+import { ICONS } from "../constants.js";
+import {
+  buildHardwareOptions,
+  escapeHtml,
+  formatLocalTime,
+  getUpdateCommand,
+  state,
+} from "../store.js";
+import type { Snapshot } from "../types.js";
+
+export function renderSettingsPanel(snap: Snapshot): string {
+  const hwOpts = buildHardwareOptions(snap);
+  const upd = snap.update;
+  const proxy = snap.proxy;
+  const ka = snap.keepalive;
+
+  const dayOpts = [
+    `<option value="0" ${state.settingsBillingDayDraft === 0 ? "selected" : ""}>自动检测（下次到账记录）</option>`,
+    ...Array.from({ length: 31 }, (_, i) => i + 1).map(
+      (d) =>
+        `<option value="${d}" ${state.settingsBillingDayDraft === d ? "selected" : ""}>每月 ${d} 日</option>`
+    ),
+  ].join("");
+
+  const pollOptions = [
+    { val: 15, label: "每 15 秒" },
+    { val: 30, label: "每 30 秒" },
+    { val: 60, label: "每 60 秒" },
+    { val: 0, label: "关闭（仅手动）" },
+  ];
+
+  const updateStatusHtml = upd?.has_update
+    ? `<span class="pill pill-warn">有新版本 v${escapeHtml(upd.latest_version)}</span>`
+    : upd?.latest_version
+    ? `<span class="pill pill-ok">已是最新</span>`
+    : `<span class="tiny-label">尚未检查</span>`;
+
+  const proxyBadgeClass =
+    proxy?.effective_mode === "powertools" || proxy?.effective_mode === "env"
+      ? "pill-ok"
+      : proxy?.effective_mode === "self" || proxy?.effective_mode === "system"
+      ? "pill-warn"
+      : "pill-muted";
+
+  const detectedCandidatesHtml =
+    state.proxyCandidates.length > 0
+      ? `
+        <div class="proxy-cands">
+          <div class="tiny-label">探测到的可用本地代理（点击一键填入）：</div>
+          <div class="proxy-cand-row">
+            ${state.proxyCandidates
+              .map(
+                (c) => `
+              <button
+                type="button"
+                class="preset-chip proxy-cand-chip ${c.verified ? "cand-verified" : ""}"
+                data-pick-proxy="${escapeHtml(c.url)}"
+                title="来源: ${escapeHtml(c.source)}${c.needs_auth ? " · 需要认证" : ""}"
+              >
+                ${escapeHtml(c.url)} · ${c.verified ? `${c.latency_ms}ms` : "需认证"}
+              </button>`
+              )
+              .join("")}
+          </div>
+        </div>
+      `
+      : "";
+
+  return `
+    <section class="card settings-card">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.gear}
+          <span class="card-title">ColabHub 设置</span>
+        </div>
+        <button id="btn-close-settings" class="btn btn-ghost btn-sm">返回面板</button>
+      </div>
+
+      <div class="settings-group">
+        <div class="card-head">
+          <div class="item-top">
+            <span class="settings-group-title">4 分钟跨账号后台静默保活</span>
+            <span class="pill ${ka?.enabled ? "pill-ok" : "pill-muted"}">${ka?.enabled ? "守护中" : "已关闭"}</span>
+          </div>
+          <button id="btn-settings-ping-keepalive" class="btn btn-secondary btn-sm" ${state.keepAliveBusy ? "disabled" : ""}>
+            ${state.keepAliveBusy ? "保活中..." : "立即保活全部账号"}
+          </button>
+        </div>
+        <label class="checkbox-label">
+          <input id="set-keepalive-check" type="checkbox" ${state.settingsKeepAliveDraft ? "checked" : ""} ${state.savingSettings ? "disabled" : ""} />
+          <span>开启 4 分钟独立后台保活（关窗仍生效：idle 发静默 <code>_agy_keepalive = 1</code> 重置 90m 倒计时，busy 仅发 <code>kernel_info</code> 不干扰训练）</span>
+        </label>
+        <div class="tiny-label">
+          累计巡检 ${ka?.runs ?? 0} 次 · 最近成功：${ka?.last_ok_at ? escapeHtml(formatLocalTime(ka.last_ok_at)) : "尚未执行"}
+          ${ka?.last_error ? ` · 最近告警：${escapeHtml(ka.last_error)}` : ""}
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="card-head">
+          <div class="item-top">
+            <span class="settings-group-title">独立代理（免 TUN · 含外部智能退让）</span>
+            <span class="pill ${proxyBadgeClass}">${escapeHtml(proxy?.effective_mode || "direct")}</span>
+          </div>
+          <div class="controls">
+            <button id="btn-proxy-detect" class="btn btn-secondary btn-sm" ${state.proxyDetecting ? "disabled" : ""}>
+              ${state.proxyDetecting ? "扫描中..." : "自动检测"}
+            </button>
+            <button id="btn-proxy-test" class="btn btn-secondary btn-sm" ${state.proxyTesting ? "disabled" : ""}>
+              ${state.proxyTesting ? "测试中..." : "测试连通"}
+            </button>
+          </div>
+        </div>
+
+        <div class="proxy-status-line">
+          <span>当前路由：<strong>${escapeHtml(proxy?.mode_label || "直连")}</strong>${proxy?.effective_display_url ? ` (<code>${escapeHtml(proxy.effective_display_url)}</code>)` : ""}</span>
+        </div>
+
+        ${
+          proxy?.backed_off
+            ? `<div class="tiny-label">检测到外部免 TUN（${escapeHtml(proxy.backoff_source === "powertools" ? "Agy Powertools" : "进程环境变量")}），ColabHub 已自动退让并直接复用该代理，避免冲突。</div>`
+            : ""
+        }
+
+        <label class="checkbox-label">
+          <input id="set-proxy-enabled" type="checkbox" ${state.proxyEnabledDraft ? "checked" : ""} ${state.proxySaving ? "disabled" : ""} />
+          <span>启用 ColabHub 零依赖独立代理（支持 HTTP / HTTPS / SOCKS5 / WebSocket 隧道，保存后即时生效无需重启）</span>
+        </label>
+
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label" for="set-proxy-url">代理地址</label>
+            <input
+              id="set-proxy-url"
+              class="code-input"
+              type="text"
+              placeholder="如 http://127.0.0.1:7897 或 socks5://127.0.0.1:7890"
+              value="${escapeHtml(state.proxyUrlDraft)}"
+              ${state.proxySaving ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-proxy-bypass">绕过规则 (NO_PROXY)</label>
+            <input
+              id="set-proxy-bypass"
+              class="code-input"
+              type="text"
+              placeholder="localhost,127.0.0.1,::1"
+              value="${escapeHtml(state.proxyBypassDraft)}"
+              ${state.proxySaving ? "disabled" : ""}
+            />
+          </div>
+        </div>
+
+        ${detectedCandidatesHtml}
+        ${
+          state.proxyTestMessage
+            ? `<div class="tiny-label ${state.proxyTestOk ? "tone-ok" : "tone-danger"}">${escapeHtml(state.proxyTestMessage)}</div>`
+            : ""
+        }
+
+        <div class="create-row">
+          <span class="tiny-label">支持扫描 macOS 系统代理及 7897 / 7890 / 10808 / 10809 / 1080 / 20171 端口</span>
+          <button id="btn-proxy-save" class="btn btn-primary btn-sm" ${state.proxySaving ? "disabled" : ""}>
+            ${state.proxySaving ? "应用中..." : "保存代理（即时生效）"}
+          </button>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group-title">刷新与默认机型</div>
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label" for="set-poll-select">自动刷新间隔</label>
+            <select id="set-poll-select" class="select-input" ${state.savingSettings ? "disabled" : ""}>
+              ${pollOptions
+                .map(
+                  (p) =>
+                    `<option value="${p.val}" ${state.settingsPollDraft === p.val ? "selected" : ""}>${escapeHtml(p.label)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-hw-select">默认新建机型</label>
+            <select id="set-hw-select" class="select-input" ${state.savingSettings ? "disabled" : ""}>
+              ${hwOpts
+                .map(
+                  (o) =>
+                    `<option value="${escapeHtml(o.value)}" ${state.settingsDefaultHwDraft === o.value ? "selected" : ""}>${escapeHtml(o.label)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group-title">
+          计算单元发放周期（当前账号${
+            snap.cloud.email
+              ? `：${escapeHtml(snap.cloud.account_label ? `${snap.cloud.account_label} · ${snap.cloud.email}` : snap.cloud.email)}`
+              : ""
+          } · 自然月同号 · 90 天 FIFO 滚动过期）
+        </div>
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label" for="set-billing-day">每月发放日</label>
+            <select id="set-billing-day" class="select-input" ${state.savingSettings ? "disabled" : ""}>
+              ${dayOpts}
+            </select>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-monthly-grant">每月发放额度 (CU)</label>
+            <div class="input-with-presets">
+              <input
+                id="set-monthly-grant"
+                class="code-input"
+                type="number"
+                min="1"
+                max="100000"
+                step="10"
+                value="${state.settingsMonthlyGrantDraft}"
+                ${state.savingSettings ? "disabled" : ""}
+              />
+              <div class="preset-mini-row">
+                <button type="button" class="preset-chip" data-preset-grant="100" ${state.savingSettings ? "disabled" : ""}>100</button>
+                <button type="button" class="preset-chip" data-preset-grant="200" ${state.savingSettings ? "disabled" : ""}>200</button>
+                <button type="button" class="preset-chip" data-preset-grant="500" ${state.savingSettings ? "disabled" : ""}>500</button>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group-title">闲置预警（关闭保活时生效）、余额预警与执行历史</div>
+        <div class="settings-grid settings-grid-3">
+          <div class="field-col">
+            <label class="field-label" for="set-idle-alert">闲置防忘关预警 (分钟)</label>
+            <input
+              id="set-idle-alert"
+              class="code-input"
+              type="number"
+              min="0"
+              max="1440"
+              step="5"
+              value="${state.settingsIdleAlertDraft}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-low-balance">低余额预警阈值 (CU)</label>
+            <input
+              id="set-low-balance"
+              class="code-input"
+              type="number"
+              min="0"
+              max="100000"
+              step="5"
+              value="${state.settingsLowBalanceDraft}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-history-limit">控制台历史条数 (1~50)</label>
+            <input
+              id="set-history-limit"
+              class="code-input"
+              type="number"
+              min="1"
+              max="50"
+              step="1"
+              value="${state.settingsHistoryLimitDraft}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="settings-group-title">远端费率源（高级）</div>
+        <input
+          id="set-pricing-url"
+          class="code-input"
+          type="text"
+          placeholder="留空使用默认 GitHub 源；填 off 禁用远端同步；或填 https:// 自定义 JSON 镜像"
+          value="${escapeHtml(state.settingsPricingUrlDraft)}"
+          ${state.savingSettings ? "disabled" : ""}
+        />
+      </div>
+
+      <div class="settings-group">
+        <div class="card-head">
+          <div class="item-top">
+            <span class="settings-group-title">版本检测与一键热更新</span>
+            <span class="tag">v${escapeHtml(upd?.current_version || "1.0.0")}</span>
+            ${updateStatusHtml}
+          </div>
+          <div class="controls">
+            <button id="btn-check-update" class="btn btn-secondary btn-sm" ${state.checkingUpdate ? "disabled" : ""}>
+              ${state.checkingUpdate ? "检查中..." : "检测更新"}
+            </button>
+            ${
+              upd?.has_update && upd?.can_install
+                ? `<button id="btn-install-update" class="btn btn-primary btn-sm" ${state.installingUpdate ? "disabled" : ""}>
+                    ${state.installingUpdate ? "校验并更新中..." : `一键热更新 v${escapeHtml(upd.latest_version)}`}
+                  </button>`
+                : ""
+            }
+          </div>
+        </div>
+        <label class="checkbox-label">
+          <input id="set-auto-update" type="checkbox" ${state.settingsAutoUpdateDraft ? "checked" : ""} ${state.savingSettings ? "disabled" : ""} />
+          <span>启动 Antigravity 时静默检查更新（白名单域名 + SHA-256 校验 + 脏 Git 保护）</span>
+        </label>
+        ${
+          upd?.has_update
+            ? `<div class="tiny-label">最新版本 <strong>v${escapeHtml(upd.latest_version)}</strong> 已发布${upd.sha256 ? "（已附 SHA-256 校验摘要）" : ""} · <button id="btn-settings-open-release" class="link-btn">前往 GitHub 查看</button></div>`
+            : upd?.checked_at
+            ? `<div class="tiny-label">上次检查：${escapeHtml(formatLocalTime(upd.checked_at))}</div>`
+            : ""
+        }
+      </div>
+
+      ${
+        snap.cloud.authenticated
+          ? `
+        <div class="settings-group settings-danger-group">
+          <div class="settings-group-title">账号与本地缓存</div>
+          <div class="create-row create-footer">
+            <div class="controls">
+              <button id="btn-reset-observed" class="btn btn-ghost btn-sm" ${state.savingSettings ? "disabled" : ""}>
+                重置实测费率缓存
+              </button>
+              <button id="btn-clear-history-settings" class="btn btn-ghost btn-sm" ${state.savingSettings ? "disabled" : ""}>
+                清空执行历史
+              </button>
+            </div>
+            ${
+              state.confirmingSignOut
+                ? `
+                  <div class="controls">
+                    <button id="btn-confirm-sign-out" class="btn btn-danger btn-sm">确认退出授权</button>
+                    <button id="btn-cancel-sign-out" class="btn btn-ghost btn-sm">取消</button>
+                  </div>
+                `
+                : `<button id="btn-ask-sign-out" class="btn btn-outline-danger btn-sm">退出当前账号授权</button>`
+            }
+          </div>
+        </div>
+      `
+          : ""
+      }
+
+      <div class="create-row create-footer">
+        <button id="btn-cancel-settings" class="btn btn-ghost btn-sm" ${state.savingSettings ? "disabled" : ""}>取消</button>
+        <button id="btn-save-settings" class="btn btn-primary btn-sm" ${state.savingSettings ? "disabled" : ""}>
+          ${state.savingSettings ? "保存中..." : "保存设置"}
+        </button>
+      </div>
+    </section>
+  `;
+}
+
+export function renderUpdatePopup(snap: Snapshot | null): string {
+  const upd = snap?.update;
+  if (!upd || !upd.has_update || upd.dismissed || !upd.latest_version) {
+    return "";
+  }
+  const latest = upd.latest_version;
+  return `
+    <aside class="update-popup" role="status" aria-live="polite">
+      <div class="update-popup-head">
+        <div class="item-top">
+          <span class="update-badge">${ICONS.sparkle} 发现新版本</span>
+          <strong class="update-ver">v${escapeHtml(latest)}</strong>
+        </div>
+        <button
+          id="btn-popup-close"
+          class="icon-inline-btn"
+          data-dismiss-ver="${escapeHtml(latest)}"
+          title="忽略此版本更新提醒"
+          ${state.dismissingUpdate ? "disabled" : ""}
+        >
+          ${ICONS.close}
+        </button>
+      </div>
+      <div class="update-popup-body">
+        当前版本 <code>v${escapeHtml(upd.current_version)}</code> → 最新 <code>v${escapeHtml(latest)}</code>
+      </div>
+      <div class="update-popup-hint">
+        支持面板内一键热更新（白名单域名 + SHA-256 校验 + 脏 Git 保护）；更新后重载插件或重启 Antigravity 生效。
+      </div>
+      <div class="update-popup-actions">
+        ${
+          upd.can_install
+            ? `<button id="btn-popup-install" class="btn btn-primary btn-sm" ${state.installingUpdate ? "disabled" : ""}>
+                ${state.installingUpdate ? "更新中..." : "一键热更新"}
+              </button>`
+            : ""
+        }
+        <button id="btn-popup-open" class="btn btn-secondary btn-sm" data-release-url="${escapeHtml(upd.release_url)}">
+          ${ICONS.external}<span>查看发布</span>
+        </button>
+        <button id="btn-popup-copy-cmd" class="btn btn-ghost btn-sm" title="${escapeHtml(getUpdateCommand())}">
+          ${state.copiedKey === "update_cmd" ? "已复制 ✓" : "复制命令"}
+        </button>
+      </div>
+    </aside>
+  `;
+}
