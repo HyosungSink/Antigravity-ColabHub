@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.6.3
+
+- **修复网页抢卡日志停滞与 7 天热力图漏记 `miss`（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：
+  - 修复 `extension/content.js` 在新一轮静默关闭上一轮滞后弹出的「无法连接到 GPU 后端 / 配额上限」弹窗（`staleErr`）时丢失失败结果的问题，现会将失败原因完整回传给 `background.js`（遇配额冷却提示同步自动延长至 180 秒退避）。
+  - 在 `extension/background.js` 增加 `pendingAttempt` 跨轮追踪：Colab 网页端异步分配 15–30 秒后失败（无论弹窗尚在还是已自动退回未连接状态）均会在下轮补报 `previous_miss`；同时 `waiting` 等待状态不再虚增轮次，后台待机保活心跳标记 `heartbeat_only: true` 避免刷屏。
+  - 升级后端 `WebSniperManager.on_extension_heartbeat()`：按 `(芯片, 轮次, 状态)` 去重记录延迟 `previous_miss` 及每轮网页发起/重试/等待进展，同步写入 7 天放货热力图、实时网页抢卡日志、`web_sniper_state.json` 与全量按芯片归档日志（`<CHIP>.jsonl`）。
+
 ## v1.6.2
 
 - **全型号芯片排队日志全量持久化归档（`server/sniper_logs.py`）**：

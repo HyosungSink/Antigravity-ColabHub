@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.6.2";
+const EXT_VERSION = "1.6.3";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -29,6 +29,7 @@ const DEFAULT_RUNTIME = {
   awaitingResume: false,
   state: "idle",
   attempt: 0,
+  pendingAttempt: null,
   currentTarget: "",
   tabUrl: "",
   lastMessage: "等待一键配对本地 Bridge（在 ColabHub 面板点击开始网页抢卡即可自动配对）",
@@ -242,6 +243,7 @@ async function runIdleHeartbeat() {
         {
           remoteControlled: false,
           state: "idle",
+          pendingAttempt: null,
           currentTarget: "",
           tabUrl: "",
           lastMessage: "ColabHub 面板已停止监听，扩展已同步停止",
@@ -268,6 +270,7 @@ async function runIdleHeartbeat() {
           pausedHuman: false,
           state: "sniping",
           attempt: 0,
+          pendingAttempt: null,
           autoOpenedAt: 0,
           lastMessage: "收到 ColabHub 面板开抢信号，自动启动网页抢卡",
         },
@@ -294,6 +297,7 @@ async function runIdleHeartbeat() {
     const hbPayload = {
       state: cfg.enabled ? "sniping" : (rt.pausedHuman ? "paused_human" : "idle"),
       attempt: rt.attempt || 0,
+      heartbeat_only: true,
       extension_version: EXT_VERSION,
       message: rt.lastMessage || (cfg.enabled ? "运行中" : "已连接（待机）"),
     };
@@ -388,6 +392,7 @@ async function syncAndRunTick(forceAttempt = false) {
         {
           remoteControlled: false,
           state: "connected",
+          pendingAttempt: null,
           currentTarget: "",
           tabUrl: "",
           awaitingResume: false,
@@ -410,6 +415,7 @@ async function syncAndRunTick(forceAttempt = false) {
         {
           remoteControlled: false,
           state: "idle",
+          pendingAttempt: null,
           currentTarget: "",
           tabUrl: "",
           lastMessage: "ColabHub 面板已停止监听，扩展已同步停止",
@@ -448,8 +454,15 @@ async function syncAndRunTick(forceAttempt = false) {
 
     const curRt = await getRuntime();
     const prevAttempt = curRt.attempt || 0;
-    const attempt = prevAttempt + 1;
-    const targetHw = targets[(attempt - 1) % Math.max(1, targets.length)] || "A100";
+    const pendingPrev =
+      curRt.pendingAttempt && Number(curRt.pendingAttempt.attempt) > 0
+        ? {
+            attempt: Number(curRt.pendingAttempt.attempt),
+            target: String(curRt.pendingAttempt.target || ""),
+          }
+        : null;
+    const nextAttempt = prevAttempt + 1;
+    const targetHw = targets[(nextAttempt - 1) % Math.max(1, targets.length)] || "A100";
     const highMem = Boolean(remoteState && remoteState.high_mem);
 
     // Background-tab WebSocket false-disconnect guard:
@@ -487,10 +500,11 @@ async function syncAndRunTick(forceAttempt = false) {
         await updateRuntime(
           {
             state: "connected",
+            pendingAttempt: null,
             currentTarget: "",
             tabUrl: "",
             awaitingResume: false,
-            attempt,
+            attempt: nextAttempt,
             lastMessage: `检测到后台标签页 WebSocket 假断连，后端云端 ${liveGpu} 已在运行，直接通知接管`,
           },
           `识别后台假断连：云端 ${liveGpu} 已存活计费，跳过重复抢卡并通知 ColabHub 接管`
@@ -512,7 +526,7 @@ async function syncAndRunTick(forceAttempt = false) {
         type: "COLABHUB_RUN_ATTEMPT",
         target: targetHw,
         highMem,
-        attempt,
+        attempt: nextAttempt,
       });
 
       if (isStale()) return;
@@ -537,6 +551,7 @@ async function syncAndRunTick(forceAttempt = false) {
         await updateRuntime(
           {
             state: "paused_human",
+            pendingAttempt: null,
             pausedHuman: true,
             awaitingResume: true,
             pausedReason: reply.reason || "captcha_or_login",
@@ -571,10 +586,11 @@ async function syncAndRunTick(forceAttempt = false) {
         await updateRuntime(
           {
             state: "connected",
+            pendingAttempt: null,
             currentTarget: "",
             tabUrl: "",
             awaitingResume: false,
-            attempt,
+            attempt: nextAttempt,
             lastMessage: reply.message || "网页端已连上算力，已通知 ColabHub 自动接管",
           },
           `网页端已连上算力（${reply.gpuHint || targetHw}），已通知 ColabHub 接管`
@@ -593,32 +609,75 @@ async function syncAndRunTick(forceAttempt = false) {
 
       const interval = Number(remoteState?.interval_seconds || latestCfg.intervalSec || 30);
       const nextSec = reply.backoffSec ? Math.max(interval, reply.backoffSec) : interval;
+      const replyStatusLower = String(reply.status || "").toLowerCase();
+      const isWaiting = replyStatusLower === "waiting";
+      const effAttempt = isWaiting ? (prevAttempt > 0 ? prevAttempt : 1) : nextAttempt;
+      const effTarget = isWaiting
+        ? (pendingPrev && pendingPrev.target) || curRt.currentTarget || targetHw
+        : targetHw;
+      const isExplicitMiss =
+        reply.outcome === "miss" ||
+        ["no_gpu", "failed", "unavailable", "miss"].includes(replyStatusLower);
+
+      // If previous round was waiting for async Colab allocation and did not connect
+      // (either a stale backend error dialog appeared or Colab quietly returned to disconnected),
+      // emit `previous_miss` so heatmap & full per-chip archive accurately record that miss.
+      let prevMissPayload = null;
+      if (!isWaiting && (reply.previousMiss || pendingPrev)) {
+        const pmAttempt = pendingPrev ? pendingPrev.attempt : Math.max(1, effAttempt - 1);
+        const pmTarget = (pendingPrev && pendingPrev.target) || effTarget;
+        if (pmAttempt > 0 && pmTarget) {
+          prevMissPayload = {
+            attempt: pmAttempt,
+            target: pmTarget,
+            reason:
+              (reply.previousMiss && reply.previousMiss.reason) ||
+              "上一轮分配未成功（Colab 已回到未连接状态）",
+            is_quota: Boolean(reply.previousMiss && reply.previousMiss.isQuota),
+          };
+        }
+      }
+
+      const nextPending = isWaiting
+        ? pendingPrev || { attempt: effAttempt, target: effTarget }
+        : replyStatusLower === "attempting"
+        ? { attempt: effAttempt, target: effTarget }
+        : null;
+
+      if (prevMissPayload) {
+        await updateRuntime(
+          {},
+          `第 ${prevMissPayload.attempt} 轮 (${prevMissPayload.target}) 未获分配: ${prevMissPayload.reason}`
+        );
+      }
+
       await updateRuntime(
         {
           state: "sniping",
           awaitingResume: false,
-          attempt,
-          currentTarget: targetHw,
+          attempt: effAttempt,
+          pendingAttempt: nextPending,
+          currentTarget: effTarget,
           tabUrl: tab.url || "",
-          lastMessage: reply.message || `第 ${attempt} 轮尝试 ${targetHw}`,
+          lastMessage: reply.message || `第 ${effAttempt} 轮尝试 ${effTarget}`,
         },
-        `第 ${attempt} 轮 (${targetHw}): ${reply.message || reply.status}`
+        `第 ${effAttempt} 轮 (${effTarget}): ${reply.message || reply.status}`
       );
       try {
-        const replyStatusLower = String(reply.status || "").toLowerCase();
-        const isExplicitMiss =
-          reply.outcome === "miss" ||
-          ["no_gpu", "failed", "unavailable", "miss"].includes(replyStatusLower);
         const hbBody = {
           state: "sniping",
-          attempt,
-          current_target: targetHw,
+          reply_status: replyStatusLower || "attempting",
+          attempt: effAttempt,
+          current_target: effTarget,
           tab_url: tab.url || "",
           extension_version: EXT_VERSION,
-          message: reply.message || `第 ${attempt} 轮尝试 ${targetHw}`,
+          message: reply.message || `第 ${effAttempt} 轮尝试 ${effTarget}`,
         };
         if (isExplicitMiss) {
           hbBody.outcome = "miss";
+        }
+        if (prevMissPayload) {
+          hbBody.previous_miss = prevMissPayload;
         }
         await callBridge("/api/heartbeat", "POST", hbBody);
       } catch {}
@@ -629,7 +688,7 @@ async function syncAndRunTick(forceAttempt = false) {
       await updateRuntime(
         {
           state: "error",
-          attempt,
+          attempt: nextAttempt,
           currentTarget: targetHw,
           tabUrl: tab.url || "",
           lastMessage: `页面通信失败: ${err.message}`,
@@ -840,6 +899,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             remoteControlled: false,
             userStoppedManually: false,
             attempt: 0,
+            pendingAttempt: null,
             autoOpenedAt: 0,
             currentTarget: "",
             tabUrl: "",
@@ -864,6 +924,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             state: "idle",
             remoteControlled: false,
             userStoppedManually: true,
+            pendingAttempt: null,
             currentTarget: "",
             tabUrl: "",
             awaitingResume: false,

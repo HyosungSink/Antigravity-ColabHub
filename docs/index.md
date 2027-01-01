@@ -6,7 +6,7 @@ outline: [2, 3]
 # Antigravity-ColabHub
 
 <div class="doc-meta-row">
-  <span class="doc-version-tag">v1.6.2</span>
+  <span class="doc-version-tag">v1.6.3</span>
   <span>Google Colab MCP 插件与控制面板</span>
   <span>·</span>
   <a href="/Antigravity-ColabHub/guide/getting-started">安装与登录</a>

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.3 (2027-01-01)
+- **Web Sniper Delayed Failure (`previous_miss`) Tracking & Per-Round Logging (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
+  - Preserved delayed `"Cannot connect to GPU backend"` / quota dialog details when dismissing `staleErr` at the start of the next round in `extension/content.js` instead of silently dropping the previous round's failure, and applied 180s backoff when delayed quota warnings appear.
+  - Added `pendingAttempt` tracking in `extension/background.js` so async 15–30s Colab Web allocations that fail before the next 30s tick (whether via stale error dialog or silent revert to disconnected) emit `previous_miss` cleanly, while `waiting` ticks no longer inflate round counters and periodic idle keepalive pings (`heartbeat_only: true`) never spam logs.
+  - Updated `WebSniperManager.on_extension_heartbeat()` to record both delayed `previous_miss` and per-round `attempting`/`retry`/`waiting` progress (deduplicated per `(hardware, attempt, status)`) into the 7-day stock release heatmap, live Web Sniper logs, `web_sniper_state.json`, and the full per-chip JSONL archive.
+
 ## v1.6.2 (2027-01-01)
 - **Full Per-Chip Persistent Sniper Queue Log Archive (`server/sniper_logs.py`, `server/sniper.py`, `server/web_sniper_bridge.py`, `server/agent_tools.py`, `ui/src/views/sniper.ts`)**:
   - Replaced the 60-entry truncation limit with a full, append-only JSONL archive under `<PLUGIN_DATA>/logs/sniper/` (`all.jsonl` plus dedicated per-chip archives such as `H100.jsonl`, `G4.jsonl`, `A100.jsonl`, `L4.jsonl`, `T4.jsonl`, `V6E1.jsonl`, `V5E1.jsonl`, `CPU.jsonl`, `0o600`, cross-process `file_lock` safe across MCP Server and Standalone Daemon, with automatic secret scrubbing and O(1) `index.json` counters).

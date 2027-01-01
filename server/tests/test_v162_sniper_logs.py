@@ -223,3 +223,78 @@ def test_mcp_colab_sniper_logs_and_export_actions(isolated_data_dir: Path) -> No
     assert res_exp.is_error is False
     assert res_exp.structured_content["ok"] is True
     assert Path(res_exp.structured_content["export_path"]).is_file()
+
+
+def test_web_sniper_delayed_previous_miss_and_per_round_logging(isolated_data_dir: Path) -> None:
+    import sniper_heatmap
+    import sniper_logs
+    import web_sniper_bridge
+
+    wmgr = web_sniper_bridge.WebSniperManager(engine=MagicMock(), auto_start_bridge=False)
+
+    # Round 1 initiates H100 attempt (async 15-30s allocation pending)
+    wmgr.on_extension_heartbeat(
+        {
+            "state": "sniping",
+            "reply_status": "attempting",
+            "attempt": 1,
+            "current_target": "H100",
+            "message": "已向 Colab Web 发起 H100 连接请求，等待分配结果",
+        }
+    )
+    # Periodic idle keepalive heartbeat should NOT duplicate logs or record a miss
+    wmgr.on_extension_heartbeat(
+        {
+            "state": "sniping",
+            "heartbeat_only": True,
+            "attempt": 1,
+            "current_target": "H100",
+            "message": "已向 Colab Web 发起 H100 连接请求，等待分配结果",
+        }
+    )
+    assert sniper_logs.query_sniper_logs(hardware="H100", mode="web")["total_matched"] == 1
+    assert sniper_heatmap.get_heatmap_summary()["total_attempts"] == 0
+
+    # Round 2 discovers stale error dialog from Round 1 -> reports previous_miss + Round 2 attempt
+    wmgr.on_extension_heartbeat(
+        {
+            "state": "sniping",
+            "reply_status": "attempting",
+            "attempt": 2,
+            "current_target": "H100",
+            "message": "已向 Colab Web 发起 H100 连接请求，等待分配结果",
+            "previous_miss": {
+                "attempt": 1,
+                "target": "H100",
+                "reason": "无法连接到 GPU 后端",
+                "is_quota": False,
+            },
+        }
+    )
+    # Duplicate delivery of the exact same Round 2 heartbeat must NOT double-count or double-log
+    wmgr.on_extension_heartbeat(
+        {
+            "state": "sniping",
+            "reply_status": "attempting",
+            "attempt": 2,
+            "current_target": "H100",
+            "message": "已向 Colab Web 发起 H100 连接请求，等待分配结果",
+            "previous_miss": {
+                "attempt": 1,
+                "target": "H100",
+                "reason": "无法连接到 GPU 后端",
+                "is_quota": False,
+            },
+        }
+    )
+
+    hm = sniper_heatmap.get_heatmap_summary()
+    assert hm["total_attempts"] == 1
+    assert hm["total_hits"] == 0
+
+    h100_logs = sniper_logs.query_sniper_logs(hardware="H100", mode="web")
+    assert h100_logs["total_matched"] == 3  # Round 1 start, Round 1 miss, Round 2 start
+    msgs = [e["message"] for e in h100_logs["entries"]]
+    assert any("第 1 轮未获分配：H100（无法连接到 GPU 后端）" in m for m in msgs)
+    assert any("第 2 轮（H100）：已向 Colab Web 发起 H100 连接请求" in m for m in msgs)
+

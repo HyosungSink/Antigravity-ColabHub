@@ -408,7 +408,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.2"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.3"},
                     )
                     return
                 if route == "/pair":
@@ -586,7 +586,8 @@ class WebSniperManager:
         self._ext_target: str = ""
         self._ext_tab_url: str = ""
         self._ext_version: str = ""
-        self._last_recorded_miss_key: Optional[tuple[str, int]] = None
+        self._recorded_miss_keys: set[tuple[str, int]] = set()
+        self._logged_hb_keys: set[tuple[str, int, str]] = set()
         # Cached backend active runtimes snapshot for background-tab WS false-disconnect detection
         self._backend_cache_mono: float = 0.0
         self._backend_active_endpoints: list[str] = []
@@ -1080,7 +1081,8 @@ class WebSniperManager:
             self._paused_reason = ""
             self._last_error = ""
             self._adopted_runtime = None
-            self._last_recorded_miss_key = None
+            self._recorded_miss_keys.clear()
+            self._logged_hb_keys.clear()
             self._backend_cache_mono = 0.0
             self._backend_active_endpoints = []
             self._backend_active_hardwares = []
@@ -1140,7 +1142,8 @@ class WebSniperManager:
             self._scheduled_start_at = ""
             self._paused_human = False
             self._paused_reason = ""
-            self._last_recorded_miss_key = None
+            self._recorded_miss_keys.clear()
+            self._logged_hb_keys.clear()
             self._backend_cache_mono = 0.0
             self._backend_active_endpoints = []
             self._backend_active_hardwares = []
@@ -1763,18 +1766,42 @@ class WebSniperManager:
         now_iso = datetime.now(timezone.utc).isoformat()
         st = str(payload.get("state") or "idle").strip()[:40]
         st_lower = st.lower()
+        reply_status = str(payload.get("reply_status") or "").strip().lower()[:32]
+        heartbeat_only = bool(payload.get("heartbeat_only", False))
         msg = str(payload.get("message") or "").strip()[:200]
         tab_url = str(payload.get("tab_url") or "").strip()[:200]
         target = str(payload.get("current_target") or "").strip()[:32]
         outcome = str(payload.get("outcome") or "").strip().lower()
         ver = str(payload.get("extension_version") or "").strip()[:24]
+        prev_miss_raw = payload.get("previous_miss")
         try:
             attempt = int(payload.get("attempt") or 0)
         except (TypeError, ValueError):
             attempt = 0
 
-        should_record_miss = False
-        miss_target = ""
+        pending_misses: list[tuple[str, int, str, bool]] = []
+        round_log_item: Optional[tuple[str, int, str, str]] = None
+
+        def _claim_miss_key(hw_str: str, att_no: int) -> bool:
+            if not hw_str or att_no <= 0:
+                return False
+            key = (hw_str.upper(), att_no)
+            if key in self._recorded_miss_keys:
+                return False
+            if len(self._recorded_miss_keys) >= 256:
+                self._recorded_miss_keys.clear()
+            self._recorded_miss_keys.add(key)
+            return True
+
+        def _claim_hb_log_key(hw_str: str, att_no: int, tag: str) -> bool:
+            key = (hw_str.upper(), att_no, tag)
+            if key in self._logged_hb_keys:
+                return False
+            if len(self._logged_hb_keys) >= 256:
+                self._logged_hb_keys.clear()
+            self._logged_hb_keys.add(key)
+            return True
+
         with self._lock:
             self._ext_last_seen_mono = time.monotonic()
             self._ext_last_seen_at = now_iso
@@ -1786,7 +1813,8 @@ class WebSniperManager:
             if st_lower == "idle":
                 self._ext_target = target
                 self._ext_tab_url = tab_url
-                self._last_recorded_miss_key = None
+                self._recorded_miss_keys.clear()
+                self._logged_hb_keys.clear()
             else:
                 if target:
                     self._ext_target = target
@@ -1797,32 +1825,69 @@ class WebSniperManager:
             if self._watching and msg and not self._paused_human:
                 self._status_text = f"Chrome 扩展运行中（{st}）：{msg}"
 
+            eff_target = target or self._ext_target or (
+                str(self._targets_queue[0]["accelerator"]) if self._targets_queue else ""
+            )
+
+            # 1. Delayed failure from previous round (e.g. stale "Cannot connect to GPU backend" dialog
+            #    or silent disconnect after 15-30s Colab Web allocation failed)
+            if isinstance(prev_miss_raw, dict):
+                pm_target = str(prev_miss_raw.get("target") or eff_target).strip()[:32]
+                pm_reason = str(prev_miss_raw.get("reason") or "").strip()[:160]
+                pm_quota = bool(prev_miss_raw.get("is_quota", False))
+                try:
+                    pm_attempt = int(prev_miss_raw.get("attempt") or 0)
+                except (TypeError, ValueError):
+                    pm_attempt = 0
+                if _claim_miss_key(pm_target, pm_attempt):
+                    pending_misses.append((pm_target, pm_attempt, pm_reason, pm_quota))
+
+            # 2. Explicit immediate miss on current round
             is_explicit_miss = outcome == "miss" or st_lower in (
                 "miss",
                 "failed",
                 "unavailable",
                 "no_gpu",
             )
-            eff_target = target or self._ext_target
             if is_explicit_miss and eff_target and attempt > 0:
-                miss_key = (eff_target.upper(), attempt)
-                if miss_key != self._last_recorded_miss_key:
-                    self._last_recorded_miss_key = miss_key
-                    should_record_miss = True
-                    miss_target = eff_target
+                if _claim_miss_key(eff_target, attempt):
+                    is_q = "配额" in msg or "quota" in msg.lower() or "usage limit" in msg.lower()
+                    pending_misses.append((eff_target, attempt, msg, is_q))
+            elif not heartbeat_only and st_lower == "sniping" and attempt > 0 and msg:
+                # 3. Record per-round extension attempt/retry/waiting progress (deduped per round+status)
+                dedup_tag = reply_status or msg[:48]
+                if _claim_hb_log_key(eff_target, attempt, dedup_tag):
+                    lvl = "warn" if reply_status == "retry" else "info"
+                    round_log_item = (eff_target, attempt, msg, lvl)
 
-        if should_record_miss and miss_target:
+        logged_any = False
+        for miss_hw, miss_att, miss_reason, miss_quota in pending_misses:
             try:
-                record_sniper_outcome(miss_target, hit=False, source="web")
+                record_sniper_outcome(miss_hw, hit=False, source="web")
             except Exception:
                 pass
-            detail_note = f"（{msg}）" if msg else ""
+            detail_note = f"（{miss_reason}）" if miss_reason else ""
             self._push_log(
-                f"Chrome 扩展第 {attempt} 轮未获分配：{miss_target}{detail_note}",
-                "info",
-                hardware=miss_target,
-                attempt=attempt,
+                f"Chrome 扩展第 {miss_att} 轮未获分配：{miss_hw}{detail_note}",
+                "warn" if miss_quota else "info",
+                hardware=miss_hw,
+                attempt=miss_att,
             )
+            logged_any = True
+
+        if round_log_item is not None:
+            r_hw, r_att, r_msg, r_lvl = round_log_item
+            hw_lbl = r_hw or "GPU"
+            self._push_log(
+                f"Chrome 扩展第 {r_att} 轮（{hw_lbl}）：{r_msg}",
+                r_lvl,
+                hardware=r_hw,
+                attempt=r_att,
+            )
+            logged_any = True
+
+        if logged_any:
+            self._save_state()
         return self.get_extension_state()
 
     def on_extension_acquired(self, payload: dict[str, Any]) -> dict[str, Any]:

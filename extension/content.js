@@ -640,41 +640,62 @@
       return { status: "waiting", message: "Colab 网页端正在分配/连接中，等待结果" };
     }
 
-    // 3. Dismiss any stale "Cannot connect to GPU backend" notice from previous round
+    // 3. Detect & dismiss any stale "Cannot connect to GPU backend" notice from previous round,
+    //    preserving the failure reason so background.js reports the previous round as a miss.
+    let previousMiss = null;
     const staleErr = detectBackendErrorDialog();
     if (staleErr) {
+      const isQuota =
+        staleErr.text.includes("usage limit") || staleErr.text.includes("使用上限");
+      const compactReason = staleErr.text.replace(/\s+/g, " ").trim().slice(0, 140);
+      previousMiss = {
+        detected: true,
+        isQuota,
+        reason: isQuota
+          ? "触发网页端配额冷却提示"
+          : compactReason || `网页端暂无 ${targetHw} 库存`,
+      };
       dismissInformationalDialog(staleErr.dialog);
       await sleep(300);
     }
+
+    const withPrev = (res) => {
+      if (!previousMiss) return res;
+      const out = { ...res, previousMiss };
+      if (previousMiss.isQuota && !out.backoffSec) {
+        out.backoffSec = 180;
+      }
+      return out;
+    };
 
     // 4. Open Change Runtime Type dialog & select target hardware (do NOT blind-connect if dialog fails)
     const opened = await openChangeRuntimeDialog();
     const dlg = opened ? findActiveRuntimeDialog() : null;
     if (!opened || !dlg) {
-      return {
+      return withPrev({
         status: "retry",
         message: "未能打开「更改运行时类型」弹窗（请确认 Colab 笔记本已加载完成），跳过盲点连接",
-      };
+      });
     }
     const sel = await selectHardwareInDialog(dlg, targetHw, highMem);
     if (!sel.ok) {
       dismissInformationalDialog(dlg);
       if (sel.unavailable) {
-        return { status: "unavailable", outcome: "miss", message: sel.reason };
+        return withPrev({ status: "unavailable", outcome: "miss", message: sel.reason });
       }
-      return { status: "retry", message: sel.reason };
+      return withPrev({ status: "retry", message: sel.reason });
     }
 
     // 5. Re-check Human Gate before clicking Connect
     const gate2 = detectHumanGate();
-    if (gate2) return { status: "paused_human", ...gate2 };
+    if (gate2) return withPrev({ status: "paused_human", ...gate2 });
 
     // Saving a new runtime type may already trigger auto-connect; click Connect only if not already connecting/connected
     const midConn = isRuntimeConnected();
     if (!midConn.connecting && !matchesTarget(midConn, targetHw)) {
       const clicked = await triggerConnectButton();
       if (!clicked && !isRuntimeConnected().connecting) {
-        return { status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" };
+        return withPrev({ status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" });
       }
     }
 
@@ -682,21 +703,21 @@
     await sleep(3500);
 
     const gate3 = detectHumanGate();
-    if (gate3) return { status: "paused_human", ...gate3 };
+    if (gate3) return withPrev({ status: "paused_human", ...gate3 });
 
     const afterConn = isRuntimeConnected();
     if (matchesTarget(afterConn, targetHw)) {
-      return {
+      return withPrev({
         status: "connected",
         gpuHint: afterConn.gpuHint || targetHw,
         message: `已成功连上 ${afterConn.gpuHint || targetHw}`,
-      };
+      });
     }
     if (afterConn.connected && !afterConn.isCpu && (!afterConn.gpuHint || afterConn.gpuHint === "GPU")) {
-      return {
+      return withPrev({
         status: "waiting",
         message: `网页端已连上 GPU（型号待确认），等待 ColabHub 后端核验是否为 ${targetHw}`,
-      };
+      });
     }
 
     const errDlg = detectBackendErrorDialog();
@@ -704,20 +725,20 @@
       const isQuota =
         errDlg.text.includes("usage limit") || errDlg.text.includes("使用上限");
       dismissInformationalDialog(errDlg.dialog);
-      return {
+      return withPrev({
         status: "unavailable",
         outcome: "miss",
         backoffSec: isQuota ? 180 : 45,
         message: isQuota
           ? "触发网页端配额冷却提示，自动延长退避等待"
           : `网页端暂无 ${targetHw} 库存，下轮顺位重试`,
-      };
+      });
     }
 
-    return {
+    return withPrev({
       status: "attempting",
       message: `已向 Colab Web 发起 ${targetHw} 连接请求，等待分配结果`,
-    };
+    });
   }
 
   function probePageState(attempt = 0) {
