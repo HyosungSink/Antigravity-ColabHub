@@ -641,13 +641,13 @@ function renderWebSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("伴生扩展顺位回退队列（可选）", "Extension Fallback Queue (Optional)"))}</label>
+          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("备选显卡（可选）", "Fallback GPUs (Optional)"))}</label>
           <div class="input-with-presets">
             <input
               id="sniper-fallback-input"
               class="code-input"
               type="text"
-              placeholder="${escapeHtml(t("如 G4,A100,L4", "e.g. G4,A100,L4"))}"
+              placeholder="${escapeHtml(t("留空只抢目标卡，可填如 G4,A100", "Blank = target only, e.g. G4,A100"))}"
               value="${escapeHtml(state.sniperFallbackDraft)}"
               ${isWatching || state.webSniperBusy ? "disabled" : ""}
             />
@@ -840,7 +840,7 @@ function renderCliSniper(snap: Snapshot): string {
   const guardBadges: string[] = [];
   if (sniper?.targets_queue && sniper.targets_queue.length > 1) {
     guardBadges.push(
-      `${t("回退队列", "Fallback")}: ${sniper.targets_queue.map((x) => x.accelerator).join(" → ")}`
+      `${t("备选顺序", "Fallback")}: ${sniper.targets_queue.map((x) => x.accelerator).join(" → ")}`
     );
   }
   if (sniper?.min_vram_gb && sniper.min_vram_gb > 0) {
@@ -1099,13 +1099,13 @@ function renderCliSniper(snap: Snapshot): string {
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("优先级回退队列（可选）", "Fallback Priority Queue (Optional)"))}</label>
+          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("备选显卡（可选）", "Fallback GPUs (Optional)"))}</label>
           <div class="input-with-presets">
             <input
               id="sniper-fallback-input"
               class="code-input"
               type="text"
-              placeholder="${escapeHtml(t("如 A100,L4,T4", "e.g. A100,L4,T4"))}"
+              placeholder="${escapeHtml(t("留空只抢目标卡，可填如 A100,L4", "Blank = target only, e.g. A100,L4"))}"
               value="${escapeHtml(state.sniperFallbackDraft)}"
               ${isRunning || state.sniperBusy ? "disabled" : ""}
             />
@@ -1288,7 +1288,7 @@ function renderCliSniper(snap: Snapshot): string {
                   state.sniperBusy
                     ? t("启动中...", "Starting...")
                     : t(
-                        `开始抢 ${state.sniperHwDraft}${state.sniperFallbackDraft.trim() ? " (含回退)" : ""}`,
+                        `开始抢 ${state.sniperHwDraft}${state.sniperFallbackDraft.trim() ? " (含备选)" : ""}`,
                         `Start Sniping ${state.sniperHwDraft}${state.sniperFallbackDraft.trim() ? " (+fallback)" : ""}`
                       )
                 )}</span>

@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.6.6 (2027-01-01)
+- **Clearer Sniper UI Copy & High-RAM Rate Scaling (`ui/src/views/sniper.ts`, `server/pricing.py`)**:
+  - Replaced jargony fallback queue labels (`伴生扩展顺位回退队列（可选）` / `优先级回退队列（可选）`) with plain, self-explanatory `备选显卡（可选）` (`Fallback GPUs (Optional)`) and explicit placeholder guidance (`留空只抢目标卡，可填如 G4,A100`).
+  - Prevented uncalibrated High-RAM reference rates in `build_merged_catalog()` from displaying lower than a higher live-calibrated Standard rate (e.g. when `A100:Standard` is live-calibrated to `9.59 CU/hr`, uncalibrated `A100:High-RAM` scales proportionally instead of falling back to the stale `~6.77 CU/hr` reference).
+
 ## v1.6.5 (2027-01-01)
 - **Automatic "Manage Sessions" (`管理会话`) Self-Cleanup & Connected-Downgrade Anti-Misclick Guard (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
   - Upgraded `"Too many sessions"` (`会话太多`) handling in `extension/content.js` to click **`管理会话` (`Manage sessions`)** and automatically terminate safe-to-clean sessions (current sniping tab's non-target session, `Untitled*.ipynb` / `未命名*.ipynb` scratch sessions, and unnamed downgraded GPU rows) — confirming secondary prompts and closing the dialog cleanly so sniping resumes automatically without manual intervention, while strictly protecting custom-named user notebooks and any session already running an allowed target GPU.

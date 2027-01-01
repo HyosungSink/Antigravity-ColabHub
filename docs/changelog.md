@@ -1,5 +1,11 @@
 # 更新日志
 
+## v1.6.6
+
+- **优化抢卡表单文案并修复高内存参考费率倒挂（`ui/src/views/sniper.ts`、`server/pricing.py`）**：
+  - 将网页抢卡与后台 API 抢卡页中晦涩的「伴生扩展顺位回退队列（可选）」「优先级回退队列（可选）」统一改为直观的 **「备选显卡（可选）」**，并将占位提示改为「留空只抢目标卡，可填如 G4,A100」。
+  - 修复 `build_merged_catalog()` 在标准版已校准为更高实测费率（如 `A100` 实测 `9.59 CU/hr`）时，未实测的高内存（High-RAM）参考价仍回退显示旧低价（`~6.77 CU/hr`）导致的价格倒挂问题。
+
 ## v1.6.5
 
 - **「会话太多」自动进「管理会话」清理 + 已连降级卡防误点加固（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：

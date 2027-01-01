@@ -65,6 +65,27 @@ def test_pricing_live_override_and_single_shape_clamp(tmp_path: Path) -> None:
     assert merged["G4"]["supports_high_mem"] is False
     assert merged["H100"]["supports_high_mem"] is False
 
+    # High-RAM reference rate must never invert below a higher live Standard rate (e.g. A100 live 9.59 vs old High-RAM ref 6.77)
+    observe_live_rate([{"hardware": "A100", "shape": "Standard"}], 9.59)
+    remote_like = {
+        "models": {
+            **bundled.get("models", {}),
+            "A100": {
+                **dict((bundled.get("models") or {}).get("A100") or {}),
+                "supports_high_mem": True,
+                "rate_standard": 5.30,
+                "rate_high_mem": 6.77,
+            },
+        }
+    }
+    merged2, _ = build_merged_catalog(
+        remote_like, "remote", load_settings(), ["T4", "L4", "G4", "A100"], [], ["V5E1"]
+    )
+    assert merged2["A100"]["rate_standard"] == 9.59
+    assert merged2["A100"]["rate_standard_source"] == "live"
+    assert merged2["A100"]["rate_high_mem"] >= 9.59
+    assert merged2["A100"]["rate_high_mem_source"] == "remote"
+
 
 def test_renewal_90day_fifo_and_idle_countdown(tmp_path: Path) -> None:
     set_data_dir(tmp_path)

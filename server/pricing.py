@@ -308,6 +308,27 @@ def build_merged_catalog(
                 rate_std_src = "live"
             obs_at = obs_hm.get("observed_at") or obs_at
 
+        # Prevent uncalibrated High-RAM reference rates from inverting below a higher live Standard rate
+        if (
+            supports_hm
+            and rate_std is not None
+            and rate_hm is not None
+            and rate_std_src == "live"
+            and rate_hm_src != "live"
+            and float(rate_hm) < float(rate_std)
+        ):
+            base_std = base.get("rate_standard")
+            base_hm = base.get("rate_high_mem")
+            if (
+                isinstance(base_std, (int, float))
+                and isinstance(base_hm, (int, float))
+                and float(base_std) > 0
+            ):
+                ratio = max(1.0, float(base_hm) / float(base_std))
+                rate_hm = round(float(rate_std) * ratio, 2)
+            else:
+                rate_hm = round(float(rate_std), 2)
+
         if key == "CPU":
             eligible = True
         elif has_live_eligibility:
