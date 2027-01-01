@@ -14,9 +14,10 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import selectors
+import ssl
 import subprocess
 import sys
-import threading
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -172,40 +173,228 @@ def explain_ssh_handshake_error(status: Optional[int], body: bytes) -> str:
     return f"SSH WebSocket 握手失败 (HTTP {status or 'network'}): {snippet}"
 
 
-def _bridge_stdio_websocket(ws: websocket.WebSocket) -> int:
-    stdin_fd = sys.stdin.buffer.fileno()
-
-    def _stdin_to_ws() -> None:
+def _detach_stderr() -> None:
+    """Redirect FD 2 to /dev/null after handshake so ssh -f never hangs waiting for stderr EOF."""
+    try:
+        sys.stderr.flush()
+    except Exception:
+        pass
+    try:
+        devnull_fd = os.open(os.devnull, os.O_WRONLY)
         try:
-            while True:
-                data = os.read(stdin_fd, 8192)
-                if not data:
-                    break
-                ws.send_binary(data)
+            os.dup2(devnull_fd, 2)
+        finally:
+            os.close(devnull_fd)
+    except OSError:
+        pass
+
+
+def _ws_has_buffered_data(ws: websocket.WebSocket, ws_sock: object) -> bool:
+    if isinstance(ws_sock, ssl.SSLSocket):
+        try:
+            if ws_sock.pending() > 0:
+                return True
         except Exception:
             pass
-        finally:
-            try:
-                ws.close()
-            except Exception:
-                pass
+    fb = getattr(ws, "frame_buffer", None)
+    if fb is not None and getattr(fb, "recv_buffer", None):
+        return True
+    return False
 
-    threading.Thread(target=_stdin_to_ws, daemon=True).start()
+
+def _flush_stdout_buf(stdout_fd: int, stdout_buf: bytearray) -> bool:
+    """Flush pending bytes to stdout_fd non-blockingly. Returns False if stdout is broken."""
+    while stdout_buf:
+        try:
+            n = os.write(stdout_fd, memoryview(stdout_buf)[:32768])
+            if n <= 0:
+                return False
+            del stdout_buf[:n]
+        except BlockingIOError:
+            return True
+        except OSError:
+            return False
+    return True
+
+
+def _bridge_stdio_websocket(ws: websocket.WebSocket) -> int:
+    """Single-threaded selector loop bridging stdin/stdout to a WSS WebSocket without SSL thread races."""
+    stdin_fd = sys.stdin.buffer.fileno()
+    stdout_fd = sys.stdout.buffer.fileno()
+    ws_sock = getattr(ws, "sock", None)
+    if ws_sock is None:
+        return 0
 
     try:
+        os.set_blocking(stdin_fd, False)
+    except OSError:
+        pass
+
+    max_buf = 262144
+    stdout_buf = bytearray()
+    stdin_eof = False
+    ws_closed = False
+    ws_blocked = False
+    ws_want_write = False
+
+    sel = selectors.DefaultSelector()
+    try:
         while True:
-            opcode, frame = ws.recv_data(control_frame=True)
-            if opcode == websocket.ABNF.OPCODE_CLOSE:
+            if not _flush_stdout_buf(stdout_fd, stdout_buf):
                 break
-            if opcode not in _DATA_OPCODES:
-                continue
-            if isinstance(frame, str):
-                frame = frame.encode("utf-8")
-            sys.stdout.buffer.write(frame)
-            sys.stdout.buffer.flush()
+            if ws_closed and not stdout_buf:
+                break
+
+            ws_has_pending = (
+                not ws_closed
+                and not ws_blocked
+                and len(stdout_buf) < max_buf
+                and _ws_has_buffered_data(ws, ws_sock)
+            )
+
+            # Update selector registrations dynamically based on buffer & EOF state
+            desired: list[tuple[object, int]] = []
+            if not stdin_eof and not ws_closed:
+                desired.append((stdin_fd, selectors.EVENT_READ))
+            if stdout_buf:
+                desired.append((stdout_fd, selectors.EVENT_WRITE))
+            if not ws_closed:
+                ws_events = 0
+                if len(stdout_buf) < max_buf:
+                    ws_events |= selectors.EVENT_READ
+                if ws_want_write:
+                    ws_events |= selectors.EVENT_WRITE
+                if ws_events:
+                    desired.append((ws_sock, ws_events))
+
+            desired_map = {obj: ev for obj, ev in desired}
+            for key in list(sel.get_map().values()):
+                ev = desired_map.get(key.fileobj)
+                if ev is None:
+                    sel.unregister(key.fileobj)
+                elif key.events != ev:
+                    sel.modify(key.fileobj, ev)
+            for obj, ev in desired:
+                try:
+                    sel.get_key(obj)
+                except KeyError:
+                    sel.register(obj, ev)
+
+            if not desired and not ws_has_pending:
+                break
+
+            try:
+                ready = sel.select(timeout=0.0 if ws_has_pending else 5.0)
+            except (OSError, ValueError):
+                break
+
+            stdin_ready = False
+            stdout_ready = False
+            ws_ready = ws_has_pending
+            for key, _mask in ready:
+                if key.fileobj == stdin_fd:
+                    stdin_ready = True
+                elif key.fileobj == stdout_fd:
+                    stdout_ready = True
+                elif key.fileobj is ws_sock:
+                    ws_ready = True
+                    ws_blocked = False
+                    ws_want_write = False
+
+            if stdout_ready and not _flush_stdout_buf(stdout_fd, stdout_buf):
+                break
+
+            if stdin_ready and not stdin_eof and not ws_closed:
+                try:
+                    data = os.read(stdin_fd, 16384)
+                except BlockingIOError:
+                    data = None
+                except OSError:
+                    data = b""
+
+                if data == b"":
+                    stdin_eof = True
+                    try:
+                        ws_sock.settimeout(5.0)
+                        ws.close()
+                    except Exception:
+                        pass
+                    break
+                if data:
+                    try:
+                        ws_sock.settimeout(None)
+                        ws.send_binary(data)
+                    except Exception:
+                        ws_closed = True
+                        break
+
+            if ws_ready and not ws_closed and len(stdout_buf) < max_buf:
+                while not ws_closed and len(stdout_buf) < max_buf:
+                    try:
+                        ws_sock.settimeout(0.0)
+                        frame = ws.recv_frame()
+                    except (
+                        BlockingIOError,
+                        ssl.SSLWantReadError,
+                        websocket.WebSocketTimeoutException,
+                    ):
+                        ws_blocked = True
+                        break
+                    except ssl.SSLWantWriteError:
+                        ws_blocked = True
+                        ws_want_write = True
+                        break
+                    except (websocket.WebSocketConnectionClosedException, OSError, ssl.SSLError):
+                        ws_closed = True
+                        break
+
+                    if frame.opcode in (
+                        websocket.ABNF.OPCODE_TEXT,
+                        websocket.ABNF.OPCODE_BINARY,
+                        websocket.ABNF.OPCODE_CONT,
+                    ):
+                        ws.cont_frame.validate(frame)
+                        ws.cont_frame.add(frame)
+                        if ws.cont_frame.is_fire(frame):
+                            opcode, data_frame = ws.cont_frame.extract(frame)
+                            if opcode in _DATA_OPCODES:
+                                payload = data_frame.data
+                                if isinstance(payload, str):
+                                    payload = payload.encode("utf-8")
+                                stdout_buf.extend(payload)
+                                if not _flush_stdout_buf(stdout_fd, stdout_buf):
+                                    ws_closed = True
+                                    stdout_buf.clear()
+                                    break
+                    elif frame.opcode == websocket.ABNF.OPCODE_CLOSE:
+                        try:
+                            ws_sock.settimeout(5.0)
+                            ws.send_close()
+                        except Exception:
+                            pass
+                        ws_closed = True
+                        break
+                    elif frame.opcode == websocket.ABNF.OPCODE_PING:
+                        if len(frame.data) < 126:
+                            try:
+                                ws_sock.settimeout(10.0)
+                                ws.pong(frame.data)
+                            except Exception:
+                                ws_closed = True
+                                break
+                    elif frame.opcode == websocket.ABNF.OPCODE_PONG:
+                        continue
     except Exception:
         pass
     finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
+        try:
+            ws_sock.settimeout(2.0)
+        except Exception:
+            pass
         try:
             ws.close()
         except Exception:
@@ -247,6 +436,8 @@ def main() -> int:
         ws.connect(ws_url, header=headers, suppress_origin=True, timeout=15)
         # Clear handshake timeout so idle SSH / ControlMaster port forwards never drop after 15s
         ws.settimeout(None)
+        # Detach stderr before entering the bridge so daemonized ssh -f never holds parent's pipe
+        _detach_stderr()
         return _bridge_stdio_websocket(ws)
     except websocket.WebSocketBadStatusException as exc:
         status = getattr(exc, "status_code", None)

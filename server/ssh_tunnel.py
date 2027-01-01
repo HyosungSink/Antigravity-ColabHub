@@ -21,16 +21,25 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import tempfile
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from engine_utils import get_endpoint_lock, hardware_label
+from engine_utils import hardware_label
 from keepalive import append_hub_log
-from settings import SERVER_DIR, get_data_dir, normalize_account_id
+from settings import (
+    SERVER_DIR,
+    get_data_dir,
+    load_settings,
+    normalize_account_id,
+    resolve_account_id,
+)
 from ssh_bridge import ensure_ssh_keypair
 
 logger = logging.getLogger("colabhub.ssh")
@@ -43,6 +52,20 @@ PORT_PRESETS: tuple[dict[str, Any], ...] = (
     {"label": "ComfyUI", "port": 8188, "desc": "生图工作流界面"},
     {"label": "Jupyter", "port": 8888, "desc": "Notebook 服务"},
 )
+
+
+_CONTROL_CHAR_RE = re.compile(r"[\x00-\x1f\x7f]")
+
+
+def _validate_ssh_config_token(
+    value: str, field_name: str, *, forbid_quotes: bool = False
+) -> str:
+    text = str(value or "")
+    if _CONTROL_CHAR_RE.search(text):
+        raise ValueError(f"{field_name} 包含非法控制字符或换行符")
+    if forbid_quotes and '"' in text:
+        raise ValueError(f"{field_name} 不能包含双引号字符")
+    return text
 
 
 def _safe_alias(name: str) -> str:
@@ -61,10 +84,22 @@ def build_control_socket_path(endpoint: str) -> Path:
         except OSError:
             pass
         return preferred
-    # Fallback to per-user /tmp dir when home path is unusually long
-    uid = os.getuid() if hasattr(os, "getuid") else 0
+    # Fallback to per-user /tmp dir when home path is unusually long (macOS)
+    uid = os.getuid()
     fb_dir = Path("/tmp") / f"ch-ssh-{uid}"
-    fb_dir.mkdir(parents=True, exist_ok=True)
+    if fb_dir.exists() or fb_dir.is_symlink():
+        st = os.lstat(fb_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise PermissionError(
+                f"不安全的 SSH 控制套接字临时目录（为符号链接或非当前用户所有）：{fb_dir}"
+            )
+    else:
+        fb_dir.mkdir(mode=0o700, parents=False, exist_ok=True)
+        st = os.lstat(fb_dir)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != uid:
+            raise PermissionError(
+                f"不安全的 SSH 控制套接字临时目录（为符号链接或非当前用户所有）：{fb_dir}"
+            )
     try:
         os.chmod(fb_dir, 0o700)
     except OSError:
@@ -79,21 +114,32 @@ def build_proxy_command(
     identity: Optional[Path] = None,
     mode: str = "proxy",
 ) -> str:
-    bridge_script = str((SERVER_DIR / "ssh_bridge.py").resolve())
+    clean_session = _validate_ssh_config_token(session_name, "session_name").strip()
+    if not clean_session:
+        raise ValueError("session_name 不能为空")
+    clean_account = _validate_ssh_config_token(account, "account").strip()
+    clean_mode = _validate_ssh_config_token(mode, "mode").strip() or "proxy"
+    bridge_script = _validate_ssh_config_token(
+        str((SERVER_DIR / "ssh_bridge.py").resolve()), "bridge_script"
+    )
+    data_dir_str = _validate_ssh_config_token(
+        str(get_data_dir().resolve()), "data_dir"
+    )
     argv = [
         sys.executable,
         bridge_script,
         "--session",
-        session_name,
+        clean_session,
         "--data-dir",
-        str(get_data_dir().resolve()),
+        data_dir_str,
         "--mode",
-        mode,
+        clean_mode,
     ]
-    if (account or "").strip():
-        argv.extend(["--account", account.strip()])
+    if clean_account:
+        argv.extend(["--account", clean_account])
     if identity is not None:
-        argv.extend(["--identity", str(identity)])
+        id_str = _validate_ssh_config_token(str(identity), "identity")
+        argv.extend(["--identity", id_str])
     return shlex.join(argv)
 
 
@@ -118,6 +164,9 @@ def upsert_ssh_config_block(
     config_path: Optional[Path] = None,
 ) -> Path:
     """Safely insert or replace a marked ColabHub Host stanza in `~/.ssh/config`."""
+    _validate_ssh_config_token(host_alias, "host_alias")
+    if re.search(r"\s", host_alias):
+        raise ValueError("host_alias 不能包含空白字符")
     path = config_path or (Path.home() / ".ssh" / "config")
     path.parent.mkdir(parents=True, exist_ok=True)
     try:
@@ -165,6 +214,25 @@ class SshTunnelManager:
         self._forwards: dict[str, dict[int, dict[str, Any]]] = {}
         # endpoint -> control_path
         self._masters: dict[str, Path] = {}
+        # Dedicated per-endpoint master creation locks (separate from engine_utils.get_endpoint_lock
+        # so kill_stale_sshd -> _execute_on_session never deadlocks against _ensure_master).
+        self._master_locks: dict[str, threading.Lock] = {}
+
+    def _get_master_lock(self, endpoint: str) -> threading.Lock:
+        with self._lock:
+            if len(self._master_locks) > 256:
+                stale = [
+                    k
+                    for k, lk in self._master_locks.items()
+                    if k != endpoint and not lk.locked()
+                ]
+                for k in stale[: len(stale) // 2 + 1]:
+                    self._master_locks.pop(k, None)
+            lock = self._master_locks.get(endpoint)
+            if lock is None:
+                lock = threading.Lock()
+                self._master_locks[endpoint] = lock
+            return lock
 
     def _require_ssh_binary(self) -> str:
         ssh_bin = shutil.which("ssh")
@@ -214,9 +282,15 @@ class SshTunnelManager:
         ssh_bin = self._require_ssh_binary()
         priv_key, _pubkey = ensure_ssh_keypair(identity)
         control_path = build_control_socket_path(session_state.endpoint)
+        effective_account = (
+            resolve_account_id(load_settings(), account, strict=False)
+            or (account or "").strip()
+        )
 
-        # Serialize master creation per endpoint so concurrent forwards never race or trigger 429
-        with get_endpoint_lock(session_state.endpoint):
+        # Serialize master creation per endpoint with a dedicated lock so concurrent
+        # forwards never race or trigger 429, while kill_stale_sshd can safely acquire
+        # engine_utils.get_endpoint_lock() without deadlocking.
+        with self._get_master_lock(session_state.endpoint):
             if not force and self._is_master_alive(control_path):
                 with self._lock:
                     self._masters[session_state.endpoint] = control_path
@@ -230,11 +304,11 @@ class SshTunnelManager:
                     pass
 
             if force:
-                self.kill_stale_sshd(session_state, account=account)
+                self.kill_stale_sshd(session_state, account=effective_account)
 
             proxy_cmd = build_proxy_command(
                 session_state.name or session_state.endpoint,
-                account=account,
+                account=effective_account,
                 identity=priv_key,
                 mode="proxy",
             )
@@ -265,23 +339,41 @@ class SshTunnelManager:
                 str(priv_key),
                 SSH_TARGET_HOST,
             ]
-            run_kwargs: dict[str, Any] = {
-                "capture_output": True,
-                "text": True,
-                "timeout": 30,
-                "check": False,
-            }
             if self._run_cmd is subprocess.run:
+                run_kwargs: dict[str, Any] = {
+                    "stdin": subprocess.DEVNULL,
+                    "stdout": subprocess.DEVNULL,
+                    "timeout": 30,
+                    "check": False,
+                }
                 try:
                     from proxy_tunnel import build_child_proxy_env
 
                     run_kwargs["env"] = build_child_proxy_env()
                 except Exception:
                     pass
-            proc = self._run_cmd(cmd, **run_kwargs)
-            if proc.returncode != 0:
-                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-                raise RuntimeError(f"建立 Colab SSH ControlMaster 隧道失败：{err[:260]}")
+                # Use a real temp file for stderr instead of PIPE so ssh -f returns immediately
+                # after daemonizing rather than blocking until background ProxyCommand closes pipes.
+                with tempfile.TemporaryFile(
+                    mode="w+t", encoding="utf-8", errors="replace"
+                ) as err_fh:
+                    run_kwargs["stderr"] = err_fh
+                    proc = self._run_cmd(cmd, **run_kwargs)
+                    if proc.returncode != 0:
+                        err_fh.seek(0)
+                        err = (err_fh.read() or f"exit {proc.returncode}").strip()
+                        raise RuntimeError(f"建立 Colab SSH ControlMaster 隧道失败：{err[:260]}")
+            else:
+                proc = self._run_cmd(
+                    cmd,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                    check=False,
+                )
+                if proc.returncode != 0:
+                    err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                    raise RuntimeError(f"建立 Colab SSH ControlMaster 隧道失败：{err[:260]}")
 
             with self._lock:
                 self._masters[session_state.endpoint] = control_path
@@ -343,8 +435,8 @@ class SshTunnelManager:
         ]
         return " ".join(parts)
 
-    def _detect_rsync_resume_flags(self, rsync_bin: str) -> list[str]:
-        """Select resume flags compatible with both macOS stock openrsync and GNU rsync 3.x."""
+    def _detect_rsync_capabilities(self, rsync_bin: str) -> tuple[list[str], bool]:
+        """Detect resume flags and whether GNU rsync >= 3.2.4 secluded-args (-s) is supported."""
         try:
             ver = self._run_cmd(
                 [rsync_bin, "--version"],
@@ -354,11 +446,23 @@ class SshTunnelManager:
                 check=False,
             )
             out = (ver.stdout or "") + (ver.stderr or "")
-            if "openrsync" not in out.lower() and re.search(r"rsync\s+version\s+3\.", out):
-                return ["--partial", "--append-verify"]
+            if "openrsync" not in out.lower():
+                m = re.search(r"rsync\s+version\s+(\d+)\.(\d+)(?:\.(\d+))?", out)
+                if m:
+                    parsed = (int(m.group(1)), int(m.group(2)), int(m.group(3) or 0))
+                    resume = (
+                        ["--partial", "--append-verify"]
+                        if parsed >= (3, 0, 0)
+                        else ["--partial", "--inplace"]
+                    )
+                    return resume, parsed >= (3, 2, 4)
         except Exception:
             pass
-        return ["--partial", "--inplace"]
+        return ["--partial", "--inplace"], False
+
+    def _detect_rsync_resume_flags(self, rsync_bin: str) -> list[str]:
+        """Select resume flags compatible with both macOS stock openrsync and GNU rsync 3.x."""
+        return self._detect_rsync_capabilities(rsync_bin)[0]
 
     def rsync_transfer(
         self,
@@ -375,11 +479,18 @@ class SshTunnelManager:
         rsync_bin = shutil.which("rsync")
         if not rsync_bin:
             raise RuntimeError("本机未找到 rsync 命令")
+        local_path = Path(local_path).expanduser().resolve()
         ssh_e = self.build_multiplexed_ssh_e_cmd(session_state, account=account)
-        resume_flags = self._detect_rsync_resume_flags(rsync_bin)
+        resume_flags, use_secluded_args = self._detect_rsync_capabilities(rsync_bin)
 
         clean_remote = "/" + (remote_abs_path or "content").lstrip("/")
-        quoted_remote = f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote)}"
+
+        def _fmt_remote(rpath: str) -> str:
+            if use_secluded_args:
+                return f"{SSH_TARGET_HOST}:{rpath}"
+            return f"{SSH_TARGET_HOST}:{shlex.quote(rpath)}"
+
+        quoted_remote = _fmt_remote(clean_remote)
 
         excludes = [
             "--exclude=.git",
@@ -387,7 +498,12 @@ class SshTunnelManager:
             "--exclude=node_modules",
             "--exclude=.venv",
         ]
-        cmd = [rsync_bin, "-az", *resume_flags, "-e", ssh_e]
+        # Avoid -a (-rlptgoD) cross-OS UID/GID/symlink pitfalls between macOS and Linux:
+        # dereference symlinks (-L) on single files; use -rtz for directory trees.
+        transfer_flags = ["-rtz"] if is_dir else ["-rtLz"]
+        if use_secluded_args:
+            transfer_flags.append("-s")
+        cmd = [rsync_bin, *transfer_flags, *resume_flags, "-e", ssh_e]
         if is_dir:
             cmd.extend(excludes)
 
@@ -416,22 +532,18 @@ class SshTunnelManager:
                 check=False,
             )
             src = str(local_path).rstrip("/") + "/" if is_dir else str(local_path)
-            dst = (
-                f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote.rstrip('/') + '/')}"
-                if is_dir
-                else quoted_remote
-            )
-            cmd.extend([src, dst])
+            dst = _fmt_remote(clean_remote.rstrip("/") + "/") if is_dir else quoted_remote
+            cmd.extend(["--", src, dst])
         elif direction == "download":
             if is_dir:
                 local_path.mkdir(parents=True, exist_ok=True)
-                src = f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote.rstrip('/') + '/')}"
+                src = _fmt_remote(clean_remote.rstrip("/") + "/")
                 dst = str(local_path).rstrip("/") + "/"
             else:
                 local_path.parent.mkdir(parents=True, exist_ok=True)
                 src = quoted_remote
                 dst = str(local_path)
-            cmd.extend([src, dst])
+            cmd.extend(["--", src, dst])
         else:
             raise ValueError(f"Unsupported rsync direction: {direction}")
 
@@ -471,17 +583,31 @@ class SshTunnelManager:
         force: bool = False,
     ) -> dict[str, Any]:
         """Return ready-to-use OpenSSH command & `~/.ssh/config` stanza with ControlMaster multiplexing."""
+        effective_account = (
+            resolve_account_id(load_settings(), account, strict=False)
+            or (account or "").strip()
+        )
+        _validate_ssh_config_token(effective_account, "account")
         s, _ = self._engine.resolve_or_create_session(
-            session=session, auto_create=False, account=account
+            session=session, auto_create=False, account=effective_account
         )
         if force:
-            self.kill_stale_sshd(s, account=account)
+            self.kill_stale_sshd(s, account=effective_account)
         priv_key, pubkey = ensure_ssh_keypair(identity)
         control_path = build_control_socket_path(s.endpoint)
-        alias = _safe_alias(s.name or s.endpoint)
+        priv_key_str = _validate_ssh_config_token(
+            str(priv_key), "identity", forbid_quotes=True
+        )
+        control_path_str = _validate_ssh_config_token(
+            str(control_path), "control_path", forbid_quotes=True
+        )
+        session_token = _validate_ssh_config_token(
+            s.name or s.endpoint, "session_name"
+        )
+        alias = _safe_alias(session_token)
         proxy_cmd = build_proxy_command(
-            s.name or s.endpoint,
-            account=account,
+            session_token,
+            account=effective_account,
             identity=priv_key,
             mode="interactive",
         )
@@ -490,10 +616,10 @@ class SshTunnelManager:
                 f"Host {alias}",
                 "    HostName colab-runtime",
                 "    User root",
-                f'    IdentityFile "{priv_key}"',
+                f'    IdentityFile "{priv_key_str}"',
                 "    IdentitiesOnly yes",
                 "    ControlMaster auto",
-                f'    ControlPath "{control_path}"',
+                f'    ControlPath "{control_path_str}"',
                 "    ControlPersist 10m",
                 "    StrictHostKeyChecking no",
                 "    UserKnownHostsFile /dev/null",

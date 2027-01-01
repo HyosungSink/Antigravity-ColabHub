@@ -50,8 +50,10 @@ _RESERVED_NAMES = frozenset(
 
 _cache_lock = threading.RLock()
 _cached_values: Optional[dict[str, str]] = None
+# Stale-while-revalidate snapshot used by cache-only scrubbing; never cleared on invalidate.
+_last_known_values: dict[str, str] = {}
 _cache_generation: int = 0
-# Retain every secret value ever observed in this process so toggling OFF / deleting a
+# Retain every vault secret value ever observed in this process so toggling OFF / deleting a
 # secret still redacts outputs emitted by already-running remote VMs or detached jobs.
 _seen_scrub_values: dict[str, str] = {}
 _ephemeral_scrub_tokens: dict[str, str] = {}
@@ -63,6 +65,15 @@ def invalidate_secrets_cache() -> None:
     with _cache_lock:
         _cached_values = None
         _cache_generation += 1
+
+
+def warm_secrets_cache() -> dict[str, str]:
+    """Eagerly load enabled Keychain secrets into memory so cache-only scrubbing never runs cold."""
+    try:
+        return get_enabled_secrets()
+    except Exception as exc:
+        logger.debug("warm_secrets_cache failed: %s", exc)
+        return {}
 
 
 def register_ephemeral_scrub_token(label: str, token: str) -> None:
@@ -196,7 +207,13 @@ def set_secret(
         }
 
     update_settings(_mut)
+    with _cache_lock:
+        if enabled:
+            _last_known_values[clean_name] = clean_val
+        else:
+            _last_known_values.pop(clean_name, None)
     invalidate_secrets_cache()
+    warm_secrets_cache()
     return {
         "ok": True,
         "name": clean_name,
@@ -226,7 +243,13 @@ def toggle_secret(name: str, enabled: bool) -> dict[str, Any]:
     update_settings(_mut)
     if not found["ok"]:
         raise ValueError(f"未找到密钥：{clean_name}")
+    with _cache_lock:
+        if enabled and val and not had_err:
+            _last_known_values[clean_name] = val
+        elif not enabled:
+            _last_known_values.pop(clean_name, None)
     invalidate_secrets_cache()
+    warm_secrets_cache()
     return {"ok": True, "name": clean_name, "enabled": bool(enabled)}
 
 
@@ -244,13 +267,16 @@ def delete_secret(name: str) -> dict[str, Any]:
             meta.pop(clean_name, None)
 
     update_settings(_mut)
+    with _cache_lock:
+        _last_known_values.pop(clean_name, None)
     invalidate_secrets_cache()
+    warm_secrets_cache()
     return {"ok": True, "name": clean_name, "deleted": True}
 
 
 def get_enabled_secrets() -> dict[str, str]:
     """Load all enabled secrets from OS Keychain into memory (for silent injection & scrubbing)."""
-    global _cached_values
+    global _cached_values, _last_known_values
     with _cache_lock:
         if _cached_values is not None:
             return dict(_cached_values)
@@ -274,6 +300,10 @@ def get_enabled_secrets() -> dict[str, str]:
         with _cache_lock:
             if _cache_generation == gen_before:
                 _cached_values = dict(resolved)
+                _last_known_values = dict(resolved)
+    elif resolved:
+        with _cache_lock:
+            _last_known_values.update(resolved)
     return resolved
 
 
@@ -289,25 +319,26 @@ def merge_vault_env(explicit_env: Optional[Mapping[str, str]] = None) -> Optiona
             if "\x00" in sv:
                 raise ValueError(f"环境变量 {sk} 不能包含 NUL (\\x00) 控制字符")
             merged[sk] = sv
-            _remember_seen_secret(sk, sv)
+            # Only remember overrides of actual vault secret keys; never pollute _seen_scrub_values
+            # with ordinary non-secret caller env vars (e.g. OUTPUT_DIR, DEVICE).
+            if sk in vault:
+                _remember_seen_secret(sk, sv)
     return merged if merged else None
 
 
-def scrub_secrets(
-    text: str,
+def get_scrub_candidates(
     *,
     extra_secrets: Optional[Mapping[str, str]] = None,
     use_cache_only: bool = False,
-) -> str:
-    """Replace active, previously seen, escaped, and ephemeral secret values with `[REDACTED:<KEY>]`."""
-    if not text:
-        return text
-
-    # Map candidate secret literal -> key name
+) -> dict[str, str]:
+    """Return expanded mapping of secret literal (including repr-escaped forms) -> key name."""
     candidates: dict[str, str] = {}
     if use_cache_only:
         with _cache_lock:
-            active_map = dict(_cached_values) if _cached_values else {}
+            if _cached_values is not None:
+                active_map = dict(_cached_values)
+            else:
+                active_map = dict(_last_known_values)
     else:
         active_map = get_enabled_secrets()
     for name, val in active_map.items():
@@ -327,14 +358,32 @@ def scrub_secrets(
                 candidates[sv] = str(k)
 
     if not candidates:
-        return text
+        return {}
 
-    # Also match Python repr()-escaped variants (multiline PEM/JSON secrets printed via repr/traceback)
     expanded: dict[str, str] = dict(candidates)
     for val, name in candidates.items():
         escaped = repr(val)[1:-1]
         if escaped != val and len(escaped) >= 6:
             expanded.setdefault(escaped, name)
+    return expanded
+
+
+def scrub_secrets(
+    text: str,
+    *,
+    extra_secrets: Optional[Mapping[str, str]] = None,
+    use_cache_only: bool = False,
+) -> str:
+    """Replace active, previously seen, escaped, and ephemeral secret values with `[REDACTED:<KEY>]`."""
+    if not text:
+        return text
+
+    expanded = get_scrub_candidates(
+        extra_secrets=extra_secrets,
+        use_cache_only=use_cache_only,
+    )
+    if not expanded:
+        return text
 
     out = text
     # Sort longest values first so substrings never partially mask longer tokens

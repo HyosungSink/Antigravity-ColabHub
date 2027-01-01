@@ -36,6 +36,37 @@ from engine_utils import (
 logger = logging.getLogger("colabhub.engine.executor")
 
 
+def _get_gpu_lease_manager(engine: Any) -> Any:
+    mgr = getattr(engine, "_gpu_lease_manager", None)
+    if mgr is not None:
+        return mgr
+    try:
+        import gpu_leases
+
+        singleton = getattr(gpu_leases, "gpu_lease_manager", None)
+        if singleton is not None:
+            return singleton
+        return gpu_leases.GpuLeaseManager()
+    except Exception:
+        return None
+
+
+def _scrub_nb_data(obj: Any) -> Any:
+    """Recursively redact secrets across nested notebook MIME output dicts, lists, and strings."""
+    if isinstance(obj, str):
+        return scrub_secrets(obj)
+    if isinstance(obj, list):
+        return [_scrub_nb_data(item) for item in obj]
+    if isinstance(obj, tuple):
+        return [_scrub_nb_data(item) for item in obj]
+    if isinstance(obj, dict):
+        return {
+            (scrub_secrets(k) if isinstance(k, str) else k): _scrub_nb_data(v)
+            for k, v in obj.items()
+        }
+    return obj
+
+
 class KernelExecutorMixin:
     """Mixin implementing code, shell, notebook, and package execution on Colab kernels."""
 
@@ -237,6 +268,8 @@ class KernelExecutorMixin:
         output_hook: Optional[Callable[[dict[str, Any]], None]] = None,
         on_session_ready: Optional[Callable[[SessionState, bool], None]] = None,
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Run inline Python/IPython code or a local .py script directly on Colab."""
         source_code = code or ""
@@ -267,6 +300,7 @@ class KernelExecutorMixin:
                 pass
 
         stopped_after = False
+        auto_stop_error = ""
         try:
             raw_outputs = self._execute_on_session(
                 s,
@@ -286,16 +320,25 @@ class KernelExecutorMixin:
         finally:
             if auto_stop:
                 try:
+                    lease_mgr = _get_gpu_lease_manager(self)
+                    if lease_mgr is not None:
+                        lease_mgr.check_mutation_allowed(
+                            s.endpoint,
+                            caller_owner=owner,
+                            force=force,
+                            action_label="执行后自动停机",
+                        )
                     self.stop_runtime(s.endpoint, account=account)  # type: ignore[attr-defined]
                     stopped_after = True
                     cb = getattr(self, "_on_auto_stop", None)
                     if callable(cb):
                         cb(s.endpoint, account)
                 except Exception as exc:
+                    auto_stop_error = str(exc)
                     logger.warning("auto_stop failed for %s: %s", s.endpoint, exc)
 
         elapsed = round(time.monotonic() - t0, 2)
-        return {
+        result: dict[str, Any] = {
             **extracted,
             "session": s.name,
             "endpoint": s.endpoint,
@@ -306,6 +349,9 @@ class KernelExecutorMixin:
             "elapsed_seconds": elapsed,
             "web_url": build_colab_web_url(s.endpoint),
         }
+        if auto_stop_error:
+            result["auto_stop_error"] = auto_stop_error
+        return result
 
     def run_shell(
         self,
@@ -318,6 +364,8 @@ class KernelExecutorMixin:
         timeout: float = 180.0,
         cwd: str = "",
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Run a bash command directly on the Colab VM without SSH or VS Code."""
         cmd = (command or "").strip()
@@ -345,6 +393,8 @@ class KernelExecutorMixin:
             auto_stop=auto_stop,
             timeout=timeout,
             account=account,
+            owner=owner,
+            force=force,
         )
 
         exit_code = 0 if res["ok"] else 1
@@ -378,6 +428,8 @@ class KernelExecutorMixin:
         timeout: float = 300.0,
         save_images_dir: str = "",
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Execute a local .ipynb notebook directly on Google Colab and save outputs."""
         nb_path = Path(notebook_path).expanduser()
@@ -415,211 +467,213 @@ class KernelExecutorMixin:
         cell_reports: list[dict[str, Any]] = []
         overall_ok = True
         stopped_after = False
+        auto_stop_error = ""
         exec_count = 0
 
-        def _scrub_nb_data(data_obj: Any) -> Any:
-            if not isinstance(data_obj, dict):
-                return data_obj
-            cleaned: dict[str, Any] = {}
-            for mime, val in data_obj.items():
-                if isinstance(val, str):
-                    cleaned[mime] = scrub_secrets(val)
-                elif isinstance(val, list):
-                    cleaned[mime] = [scrub_secrets(x) if isinstance(x, str) else x for x in val]
-                else:
-                    cleaned[mime] = val
-            return cleaned
+        if output_path:
+            out_file = Path(output_path).expanduser()
+        elif in_place:
+            out_file = nb_path
+        else:
+            out_file = nb_path.with_name(f"{nb_path.stem}_output.ipynb")
 
         store = self._state_store(aid)  # type: ignore[attr-defined]
         lock = get_endpoint_lock(s.endpoint)
         try:
-            with lock:
-                fresh_s = store.get(s.name)
-                if fresh_s is not None and fresh_s.endpoint == s.endpoint:
-                    s = fresh_s
-                s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
-                was_fresh = not bool(s.kernel_id)
+            try:
+                with lock:
+                    fresh_s = store.get(s.name)
+                    if fresh_s is not None and fresh_s.endpoint == s.endpoint:
+                        s = fresh_s
+                    s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+                    was_fresh = not bool(s.kernel_id)
 
-                def on_started(kid: str) -> None:
-                    s.kernel_id = kid
-                    store.add(s)
-
-                def on_sess_started(sid: str) -> None:
-                    s.session_id = sid
-                    store.add(s)
-
-                rt = ColabRuntime(
-                    s.url,
-                    s.token,
-                    session_name=s.name,
-                    kernel_id=s.kernel_id,
-                    session_id=s.session_id,
-                    on_kernel_started=on_started,
-                    on_session_started=on_sess_started,
-                )
-                try:
-                    if was_fresh:
-                        execute_no_history(
-                            rt,
-                            "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                            silent=True,
-                            timeout=60.0,
-                        )
-                    if env_prelude:
-                        execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
-
-                    for cell_idx, cell in selected:
-                        src = cell.source or ""
-                        if not src.strip():
-                            continue
-                        exec_count += 1
-                        title_match = TITLE_REGEX.search(src)
-                        title = title_match.group(1).strip() if title_match else ""
-                        label = f"{nb_path.name}#cell[{cell_idx}]"
-                        s.running = label
-                        s.last_execution = (
-                            label,
-                            title or None,
-                            datetime.now(timezone.utc).isoformat(),
-                        )
+                    def on_started(kid: str) -> None:
+                        s.kernel_id = kid
                         store.add(s)
 
-                        try:
-                            raw_outputs = rt.execute_code(
-                                src,
-                                timeout=None if timeout <= 0 else float(timeout),
+                    def on_sess_started(sid: str) -> None:
+                        s.session_id = sid
+                        store.add(s)
+
+                    rt = ColabRuntime(
+                        s.url,
+                        s.token,
+                        session_name=s.name,
+                        kernel_id=s.kernel_id,
+                        session_id=s.session_id,
+                        on_kernel_started=on_started,
+                        on_session_started=on_sess_started,
+                    )
+                    try:
+                        if was_fresh:
+                            execute_no_history(
+                                rt,
+                                "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                                silent=True,
+                                timeout=60.0,
                             )
-                        except Exception as exc:
-                            if exec_count == 1 and s.kernel_id and is_terminal_error(exc):
-                                rt.stop(shutdown_kernel=False)
-                                s.kernel_id = None
-                                s.session_id = None
-                                s.token_expires_at = None
-                                store.add(s)
-                                s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
-                                rt = ColabRuntime(
-                                    s.url,
-                                    s.token,
-                                    session_name=s.name,
-                                    kernel_id=None,
-                                    session_id=None,
-                                    on_kernel_started=on_started,
-                                    on_session_started=on_sess_started,
-                                )
-                                execute_no_history(
-                                    rt,
-                                    "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
-                                    silent=True,
-                                    timeout=60.0,
-                                )
-                                if env_prelude:
-                                    execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
+                        if env_prelude:
+                            execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
+
+                        for cell_idx, cell in selected:
+                            src = cell.source or ""
+                            if not src.strip():
+                                continue
+                            exec_count += 1
+                            title_match = TITLE_REGEX.search(src)
+                            title = title_match.group(1).strip() if title_match else ""
+                            label = f"{nb_path.name}#cell[{cell_idx}]"
+                            s.running = label
+                            s.last_execution = (
+                                label,
+                                title or None,
+                                datetime.now(timezone.utc).isoformat(),
+                            )
+                            store.add(s)
+
+                            try:
                                 raw_outputs = rt.execute_code(
                                     src,
                                     timeout=None if timeout <= 0 else float(timeout),
                                 )
-                            else:
-                                raise
-
-                        cell.execution_count = exec_count
-                        cell.outputs = []
-                        for out in raw_outputs:
-                            otype = out.get("output_type")
-                            if otype == "stream":
-                                cell.outputs.append(
-                                    new_output(
-                                        output_type="stream",
-                                        name=out.get("name", "stdout"),
-                                        text=scrub_secrets(str(out.get("text", ""))),
+                            except Exception as exc:
+                                if exec_count == 1 and s.kernel_id and is_terminal_error(exc):
+                                    rt.stop(shutdown_kernel=False)
+                                    s.kernel_id = None
+                                    s.session_id = None
+                                    s.token_expires_at = None
+                                    store.add(s)
+                                    s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+                                    rt = ColabRuntime(
+                                        s.url,
+                                        s.token,
+                                        session_name=s.name,
+                                        kernel_id=None,
+                                        session_id=None,
+                                        on_kernel_started=on_started,
+                                        on_session_started=on_sess_started,
                                     )
-                                )
-                            elif "data" in out:
-                                nb_otype = (
-                                    otype
-                                    if otype in ("display_data", "execute_result")
-                                    else "display_data"
-                                )
-                                kwargs: dict[str, Any] = {
-                                    "output_type": nb_otype,
-                                    "data": _scrub_nb_data(out["data"]),
-                                    "metadata": out.get("metadata", {}),
+                                    execute_no_history(
+                                        rt,
+                                        "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                                        silent=True,
+                                        timeout=60.0,
+                                    )
+                                    if env_prelude:
+                                        execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
+                                    raw_outputs = rt.execute_code(
+                                        src,
+                                        timeout=None if timeout <= 0 else float(timeout),
+                                    )
+                                else:
+                                    raise
+
+                            cell.execution_count = exec_count
+                            cell.outputs = []
+                            for out in raw_outputs:
+                                otype = out.get("output_type")
+                                if otype == "stream":
+                                    cell.outputs.append(
+                                        new_output(
+                                            output_type="stream",
+                                            name=out.get("name", "stdout"),
+                                            text=scrub_secrets(str(out.get("text", ""))),
+                                        )
+                                    )
+                                elif "data" in out:
+                                    nb_otype = (
+                                        otype
+                                        if otype in ("display_data", "execute_result")
+                                        else "display_data"
+                                    )
+                                    kwargs: dict[str, Any] = {
+                                        "output_type": nb_otype,
+                                        "data": _scrub_nb_data(out["data"]),
+                                        "metadata": out.get("metadata", {}),
+                                    }
+                                    if nb_otype == "execute_result":
+                                        kwargs["execution_count"] = exec_count
+                                    cell.outputs.append(new_output(**kwargs))
+                                elif otype == "error":
+                                    raw_tb = out.get("traceback") or []
+                                    scrubbed_tb = [
+                                        scrub_secrets(str(line)) for line in raw_tb
+                                    ]
+                                    cell.outputs.append(
+                                        new_output(
+                                            output_type="error",
+                                            ename=out.get("ename", "Error"),
+                                            evalue=scrub_secrets(str(out.get("evalue", ""))),
+                                            traceback=scrubbed_tb,
+                                        )
+                                    )
+
+                            extracted = self._extract_outputs(
+                                raw_outputs,
+                                session_name=s.name,
+                                save_images_dir=save_images_dir,
+                            )
+                            cell_reports.append(
+                                {
+                                    "cell_index": cell_idx,
+                                    "title": title,
+                                    "ok": extracted["ok"],
+                                    "stdout": extracted["stdout"],
+                                    "stderr": extracted["stderr"],
+                                    "display": extracted["display"],
+                                    "images": extracted["images"],
+                                    "errors": extracted["errors"],
                                 }
-                                if nb_otype == "execute_result":
-                                    kwargs["execution_count"] = exec_count
-                                cell.outputs.append(new_output(**kwargs))
-                            elif otype == "error":
-                                raw_tb = out.get("traceback") or []
-                                scrubbed_tb = [
-                                    scrub_secrets(str(line)) for line in raw_tb
-                                ]
-                                cell.outputs.append(
-                                    new_output(
-                                        output_type="error",
-                                        ename=out.get("ename", "Error"),
-                                        evalue=scrub_secrets(str(out.get("evalue", ""))),
-                                        traceback=scrubbed_tb,
-                                    )
-                                )
-
-                        extracted = self._extract_outputs(
-                            raw_outputs,
-                            session_name=s.name,
-                            save_images_dir=save_images_dir,
-                        )
-                        cell_reports.append(
-                            {
-                                "cell_index": cell_idx,
-                                "title": title,
-                                "ok": extracted["ok"],
-                                "stdout": extracted["stdout"],
-                                "stderr": extracted["stderr"],
-                                "display": extracted["display"],
-                                "images": extracted["images"],
-                                "errors": extracted["errors"],
-                            }
-                        )
-                        if not extracted["ok"]:
-                            overall_ok = False
-                            if stop_on_error:
-                                break
-                finally:
-                    s.running = None
-                    store.add(s)
-                    rt.stop(shutdown_kernel=False)
-        finally:
-            if output_path:
-                out_file = Path(output_path).expanduser()
-            elif in_place:
-                out_file = nb_path
-            else:
-                out_file = nb_path.with_name(f"{nb_path.stem}_output.ipynb")
-            if exec_count > 0:
-                out_file.parent.mkdir(parents=True, exist_ok=True)
-                tmp_nb = out_file.parent / f".{out_file.name}.{os.getpid()}.tmp"
-                try:
-                    with tmp_nb.open("w", encoding="utf-8") as f:
-                        nbformat.write(nb, f)
-                        f.flush()
-                    os.replace(tmp_nb, out_file)
-                except Exception:
+                            )
+                            if not extracted["ok"]:
+                                overall_ok = False
+                                if stop_on_error:
+                                    break
+                    finally:
+                        s.running = None
+                        store.add(s)
+                        rt.stop(shutdown_kernel=False)
+            finally:
+                if exec_count > 0:
+                    out_file.parent.mkdir(parents=True, exist_ok=True)
+                    tmp_nb = (
+                        out_file.parent
+                        / f".{out_file.name}.{os.getpid()}.{uuid.uuid4().hex[:8]}.tmp"
+                    )
                     try:
-                        if tmp_nb.exists():
-                            tmp_nb.unlink()
-                    except OSError:
-                        pass
-                    raise
-
+                        with tmp_nb.open("w", encoding="utf-8") as f:
+                            nbformat.write(nb, f)
+                            f.flush()
+                        os.replace(tmp_nb, out_file)
+                    except Exception:
+                        try:
+                            if tmp_nb.exists():
+                                tmp_nb.unlink()
+                        except OSError:
+                            pass
+                        raise
+        finally:
             if auto_stop:
                 try:
+                    lease_mgr = _get_gpu_lease_manager(self)
+                    if lease_mgr is not None:
+                        lease_mgr.check_mutation_allowed(
+                            s.endpoint,
+                            caller_owner=owner,
+                            force=force,
+                            action_label="执行后自动停机",
+                        )
                     self.stop_runtime(s.endpoint, account=account)  # type: ignore[attr-defined]
                     stopped_after = True
                     cb = getattr(self, "_on_auto_stop", None)
                     if callable(cb):
                         cb(s.endpoint, account)
                 except Exception as exc:
+                    auto_stop_error = str(exc)
                     logger.warning("auto_stop failed for %s: %s", s.endpoint, exc)
 
-        return {
+        result: dict[str, Any] = {
             "ok": overall_ok,
             "notebook_path": str(nb_path),
             "saved_path": str(out_file),
@@ -634,6 +688,9 @@ class KernelExecutorMixin:
             "auto_stopped": stopped_after,
             "elapsed_seconds": round(time.monotonic() - t0, 2),
         }
+        if auto_stop_error:
+            result["auto_stop_error"] = auto_stop_error
+        return result
 
     def install_packages(
         self,

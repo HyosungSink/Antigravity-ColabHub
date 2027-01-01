@@ -14,8 +14,9 @@ from pathlib import Path
 from typing import Any, Optional
 
 from colab_cli.contents import ContentsClient
+from colab_cli.utils import get_status_code
 
-from engine_utils import normalize_remote_path
+from engine_utils import get_endpoint_lock, normalize_remote_path
 from proxy_tunnel import sync_process_proxy_env
 from secrets_vault import scrub_secrets
 from settings import collect_preferences, load_settings
@@ -84,7 +85,7 @@ class FileTransferMixin:
         for part in parts:
             current = f"{current}/{part}" if current else part
             try:
-                contents.list_dir(current)
+                contents._request("GET", current, params={"content": "0"})
             except FileNotFoundError:
                 contents._request("PUT", current, json_data={"type": "directory"})
             except Exception:
@@ -151,7 +152,7 @@ class FileTransferMixin:
         use_rsync: Optional[bool] = None,
     ) -> dict[str, Any]:
         """Upload a local file OR entire local directory to the Colab VM (auto-uses ControlMaster rsync for large transfers)."""
-        lp = Path(local_path).expanduser()
+        lp = Path(local_path).expanduser().resolve()
         if not lp.exists():
             raise FileNotFoundError(f"本地路径不存在：{local_path}")
 
@@ -179,12 +180,16 @@ class FileTransferMixin:
                 if remote_path
                 else f"content/{lp.name}"
             )
+            if not target_remote:
+                raise ValueError("目标远端文件路径不能为根目录 '/'")
             # If target_remote points to an existing remote directory (or ends with '/'), place file inside it.
             if (remote_path or "").strip().endswith("/"):
                 target_remote = f"{target_remote.rstrip('/')}/{lp.name}"
             else:
                 try:
-                    existing_meta = contents.list_dir(target_remote)
+                    existing_meta = contents._request(
+                        "GET", target_remote, params={"content": "0"}
+                    )
                     if isinstance(existing_meta, dict) and existing_meta.get("type") == "directory":
                         target_remote = f"{target_remote.rstrip('/')}/{lp.name}"
                 except Exception:
@@ -362,7 +367,6 @@ class FileTransferMixin:
             "type": "file",
             "format": "base64",
             "content": base64.b64encode(content_bytes).decode("ascii"),
-            "chunk": 1,
         }
         contents._request("PUT", target_remote, json_data=payload)
         return {
@@ -394,15 +398,15 @@ class FileTransferMixin:
             dl_dir = Path.home() / "Downloads"
             if not dl_dir.exists():
                 dl_dir = Path.home()
-            lp = dl_dir / remote_name
+            lp = (dl_dir / remote_name).resolve()
         else:
-            lp = Path(local_path).expanduser()
+            lp = Path(local_path).expanduser().resolve()
             if lp.exists() and lp.is_dir():
-                lp = lp / remote_name
+                lp = (lp / remote_name).resolve()
         sync_process_proxy_env()
         contents = ContentsClient(s)
 
-        meta = contents.list_dir(remote_norm)
+        meta = contents._request("GET", remote_norm, params={"content": "0"})
         threshold = self._rsync_threshold_bytes()
         remote_size = int(meta.get("size") or 0) if isinstance(meta.get("size"), (int, float)) else 0
         is_dir = meta.get("type") == "directory"
@@ -472,18 +476,23 @@ class FileTransferMixin:
             "            zf.write(full, os.path.relpath(full, src))\n"
             "print('Zipped')\n"
         )
-        exec_res = self.run_code(  # type: ignore[attr-defined]
-            code=zip_code, session=s.name, auto_create=False, timeout=180.0, account=account
-        )
-        if not exec_res["ok"]:
-            raise RuntimeError(f"远程打包目录失败：{exec_res.get('errors')}")
-
         try:
+            exec_res = self.run_code(  # type: ignore[attr-defined]
+                code=zip_code, session=s.name, auto_create=False, timeout=180.0, account=account
+            )
+            if not exec_res["ok"]:
+                raise RuntimeError(f"远程打包目录失败：{exec_res.get('errors')}")
+
             with tempfile.TemporaryDirectory() as td:
                 local_zip = Path(td) / tmp_zip_name
                 contents.download(remote_zip, str(local_zip))
                 lp.mkdir(parents=True, exist_ok=True)
-                safe_extract_zip(local_zip, lp)
+                safe_extract_zip(
+                    local_zip,
+                    lp,
+                    max_bytes=4 * 1024 * 1024 * 1024,
+                    max_entries=200_000,
+                )
         finally:
             try:
                 contents.rm(remote_zip)
@@ -506,6 +515,7 @@ class FileTransferMixin:
         session: str = "",
         account: str = "",
         max_bytes: int = MAX_EDITABLE_TEXT_BYTES,
+        redact_secrets: bool = False,
     ) -> dict[str, Any]:
         """Read a small remote text file (e.g. .py/.yaml/.json/.log) with SHA-256 fingerprint for optimistic editing."""
         remote_norm = normalize_remote_path(remote_path)
@@ -526,7 +536,11 @@ class FileTransferMixin:
                 f"文件过大 ({size_est / 1024:.1f} KB > 限制 {limit / 1024:.0f} KB)，请下载后在本地查看或编辑"
             )
 
-        data = contents._request("GET", remote_norm, params={"content": "1"})
+        data = contents._request(
+            "GET",
+            remote_norm,
+            params={"content": "1", "type": "file", "format": "base64"},
+        )
         raw_bytes = _decode_contents_payload_bytes(data if isinstance(data, dict) else {})
         if len(raw_bytes) > limit:
             raise ValueError(
@@ -540,11 +554,13 @@ class FileTransferMixin:
             raise ValueError(f"文件不是有效的 UTF-8 文本：{exc}") from exc
 
         sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        returned_text = scrub_secrets(text) if redact_secrets else text
         return {
             "ok": True,
             "remote_path": "/" + remote_norm,
             "name": Path(remote_norm).name,
-            "content": scrub_secrets(text),
+            "content": returned_text,
+            "redacted": bool(redact_secrets and returned_text != text),
             "sha256": sha256,
             "size_bytes": len(raw_bytes),
             "last_modified": (data.get("last_modified") if isinstance(data, dict) else None),
@@ -566,7 +582,8 @@ class FileTransferMixin:
         remote_norm = normalize_remote_path(remote_path)
         if not remote_norm or remote_norm == "/":
             raise ValueError("请指定具体的远端文件路径")
-        raw_new = (content if isinstance(content, str) else str(content)).encode("utf-8")
+        text_new = content if isinstance(content, str) else str(content)
+        raw_new = text_new.encode("utf-8")
         if len(raw_new) > 2 * 1024 * 1024:
             raise ValueError("在线编辑写入限制 2 MB 以内，更大文件请使用上传功能")
 
@@ -576,10 +593,45 @@ class FileTransferMixin:
         contents = ContentsClient(s)
 
         exp = (expected_sha256 or "").strip().lower()
-        if exp and not force:
-            try:
-                cur_data = contents._request("GET", remote_norm, params={"content": "1"})
-                cur_bytes = _decode_contents_payload_bytes(cur_data if isinstance(cur_data, dict) else {})
+        need_redaction_check = (not force) and ("***[REDACTED:" in text_new)
+
+        with get_endpoint_lock(s.endpoint):
+            cur_bytes: Optional[bytes] = None
+            cur_fetched = False
+
+            if (exp and not force) or need_redaction_check:
+                try:
+                    cur_data = contents._request(
+                        "GET",
+                        remote_norm,
+                        params={"content": "1", "type": "file", "format": "base64"},
+                    )
+                    cur_bytes = _decode_contents_payload_bytes(
+                        cur_data if isinstance(cur_data, dict) else {}
+                    )
+                    cur_fetched = True
+                except FileNotFoundError:
+                    cur_bytes = None
+                    cur_fetched = True
+                except Exception as exc:
+                    if get_status_code(exc) == 404:
+                        cur_bytes = None
+                        cur_fetched = True
+                    else:
+                        raise
+
+            if exp and not force:
+                if cur_bytes is None:
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "deleted": True,
+                        "remote_path": "/" + remote_norm,
+                        "expected_sha256": exp,
+                        "remote_sha256": "",
+                        "remote_size_bytes": 0,
+                        "error": "保存被拦截：远端文件已被删除。如需重新创建请点击「强制覆盖保存」。",
+                    }
                 cur_sha = hashlib.sha256(cur_bytes).hexdigest()
                 if cur_sha != exp:
                     return {
@@ -591,26 +643,29 @@ class FileTransferMixin:
                         "remote_size_bytes": len(cur_bytes),
                         "error": "保存被拦截：远端文件在此期间已被修改（SHA-256 冲突）。请重新加载最新内容，或点击「强制覆盖保存」。",
                     }
-            except FileNotFoundError:
-                pass
-            except Exception as exc:
-                # If file did not exist (HTTP 404) allow creation; otherwise surface conflict check failure.
-                if "404" not in str(exc):
-                    raise
 
-        parent = "/".join(remote_norm.split("/")[:-1])
-        if parent and parent != "content":
-            self._ensure_remote_dir(contents, parent)
+            if need_redaction_check:
+                existing_has_marker = bool(
+                    cur_fetched and cur_bytes is not None and b"***[REDACTED:" in cur_bytes
+                )
+                if not existing_has_marker:
+                    raise ValueError(
+                        "检测到待保存内容包含脱敏占位符 ***[REDACTED:...]***，已拦截保存以防覆盖远端真实密钥；如确认文件本身包含此文本请使用强制覆盖。"
+                    )
 
-        payload = {
-            "name": Path(remote_norm).name,
-            "path": remote_norm,
-            "type": "file",
-            "format": "base64",
-            "content": base64.b64encode(raw_new).decode("ascii"),
-            "chunk": 1,
-        }
-        contents._request("PUT", remote_norm, json_data=payload)
+            parent = "/".join(remote_norm.split("/")[:-1])
+            if parent and parent != "content":
+                self._ensure_remote_dir(contents, parent)
+
+            payload = {
+                "name": Path(remote_norm).name,
+                "path": remote_norm,
+                "type": "file",
+                "format": "base64",
+                "content": base64.b64encode(raw_new).decode("ascii"),
+            }
+            contents._request("PUT", remote_norm, json_data=payload)
+
         new_sha = hashlib.sha256(raw_new).hexdigest()
         return {
             "ok": True,
