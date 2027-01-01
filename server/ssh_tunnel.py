@@ -212,6 +212,8 @@ class SshTunnelManager:
         self._lock = threading.RLock()
         # endpoint -> dict[local_port, forward_meta]
         self._forwards: dict[str, dict[int, dict[str, Any]]] = {}
+        # endpoint -> dict[remote_port, reverse_forward_meta]
+        self._reverse_forwards: dict[str, dict[int, dict[str, Any]]] = {}
         # endpoint -> control_path
         self._masters: dict[str, Path] = {}
         # Dedicated per-endpoint master creation locks (separate from engine_utils.get_endpoint_lock
@@ -762,12 +764,104 @@ class SshTunnelManager:
 
         return {"ok": True, "removed": removed, "forwards": self.list_forwards()}
 
+    def start_reverse_forward(
+        self,
+        *,
+        remote_port: int,
+        local_port: int,
+        session_state: Any,
+        account: str = "",
+        identity: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
+        """Forward remote Colab VM `127.0.0.1:<remote_port>` -> Mac `127.0.0.1:<local_port>` via ControlMaster."""
+        rport = int(remote_port)
+        lport = int(local_port)
+        if not (1 <= rport <= 65535 and 1 <= lport <= 65535):
+            raise ValueError("端口号必须在 1~65535 之间")
+
+        ssh_bin = self._require_ssh_binary()
+        control_path, _priv = self._ensure_master(
+            session_state, account=account, identity=identity, force=force
+        )
+        with self._lock:
+            existing = (self._reverse_forwards.get(session_state.endpoint) or {}).get(rport)
+        if existing:
+            self.stop_reverse_forward(session_state.endpoint, remote_port=rport)
+
+        rev_spec = f"127.0.0.1:{rport}:127.0.0.1:{lport}"
+        proc = self._run_cmd(
+            [ssh_bin, "-S", str(control_path), "-O", "forward", "-R", rev_spec, SSH_TARGET_HOST],
+            capture_output=True,
+            text=True,
+            timeout=15,
+            check=False,
+        )
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise RuntimeError(f"开启反向 SSH 转发 {rport} <- {lport} 失败：{err[:240]}")
+
+        entry = {
+            "endpoint": session_state.endpoint,
+            "session": session_state.name,
+            "remote_port": rport,
+            "local_port": lport,
+            "control_path": str(control_path),
+            "created_at": datetime.now(timezone.utc).isoformat(),
+        }
+        with self._lock:
+            self._reverse_forwards.setdefault(session_state.endpoint, {})[rport] = entry
+        append_hub_log(
+            "info",
+            "ssh-rfwd",
+            f"Started reverse forward {session_state.name}:127.0.0.1:{rport} -> Mac:127.0.0.1:{lport}",
+        )
+        return {"ok": True, "reverse_forward": dict(entry)}
+
+    def stop_reverse_forward(
+        self,
+        endpoint: str,
+        *,
+        remote_port: Optional[int] = None,
+    ) -> dict[str, Any]:
+        """Cancel one or all reverse SSH forwards (-R) on an endpoint without closing ControlMaster."""
+        ep = (endpoint or "").strip()
+        ssh_bin = shutil.which("ssh")
+        removed: list[dict[str, Any]] = []
+        with self._lock:
+            port_map = self._reverse_forwards.get(ep) or {}
+            targets = [
+                (rp, dict(item))
+                for rp, item in list(port_map.items())
+                if remote_port is None or rp == int(remote_port)
+            ]
+            for rp, item in targets:
+                cp = Path(item.get("control_path") or build_control_socket_path(ep))
+                if ssh_bin and cp.exists():
+                    rev_spec = f"127.0.0.1:{rp}:127.0.0.1:{item['local_port']}"
+                    try:
+                        self._run_cmd(
+                            [ssh_bin, "-S", str(cp), "-O", "cancel", "-R", rev_spec, SSH_TARGET_HOST],
+                            capture_output=True,
+                            text=True,
+                            timeout=10,
+                            check=False,
+                        )
+                    except Exception:
+                        pass
+                port_map.pop(rp, None)
+                removed.append(item)
+            if ep in self._reverse_forwards and not self._reverse_forwards[ep]:
+                self._reverse_forwards.pop(ep, None)
+        return {"ok": True, "removed": removed}
+
     def stop_endpoint(self, endpoint: str) -> dict[str, Any]:
         """Tear down ControlMaster and all forwards for a stopped/released Colab runtime."""
         ep = (endpoint or "").strip()
         ssh_bin = shutil.which("ssh")
         with self._lock:
             self._forwards.pop(ep, None)
+            self._reverse_forwards.pop(ep, None)
             cp = self._masters.pop(ep, None) or (build_control_socket_path(ep) if ep else None)
         if ssh_bin and cp and cp.exists():
             try:
@@ -789,7 +883,11 @@ class SshTunnelManager:
 
     def stop_all(self) -> dict[str, Any]:
         with self._lock:
-            eps = list(set(self._forwards.keys()) | set(self._masters.keys()))
+            eps = list(
+                set(self._forwards.keys())
+                | set(self._reverse_forwards.keys())
+                | set(self._masters.keys())
+            )
         for ep in eps:
             self.stop_endpoint(ep)
         return {"ok": True, "forwards": []}

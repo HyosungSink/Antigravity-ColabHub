@@ -412,6 +412,7 @@ class KeepAliveManager:
         self._recent_events: list[dict[str, Any]] = []
         self._telemetry_cache: dict[str, dict[str, Any]] = {}
         self._cost_breaker_hook: Optional[Callable[[str, Any, list[Any]], Any]] = None
+        self._post_sweep_hook: Optional[Callable[[], Any]] = None
 
     def set_cost_breaker_hook(
         self, hook: Optional[Callable[[str, Any, list[Any]], Any]]
@@ -419,6 +420,11 @@ class KeepAliveManager:
         """Register callback invoked per account during sweeps to enforce Spending Cap / Balance Floor."""
         with self._lock:
             self._cost_breaker_hook = hook
+
+    def set_post_sweep_hook(self, hook: Optional[Callable[[], Any]]) -> None:
+        """Register callback invoked once after each sweep (e.g. refreshing short-lived DriveFS push shims)."""
+        with self._lock:
+            self._post_sweep_hook = hook
 
     def is_enabled(self) -> bool:
         return bool(collect_preferences(load_settings()).get("keep_alive_enabled", True))
@@ -603,6 +609,13 @@ class KeepAliveManager:
                 )
             elif reason == "manual":
                 self._record_event("手动保活巡检完成：当前无活跃实例", "info")
+
+            post_hook = self._post_sweep_hook
+            if post_hook is not None:
+                try:
+                    post_hook()
+                except Exception as p_exc:
+                    logger.debug("Post-sweep hook error: %s", p_exc)
 
             return {
                 "ok": len(errors) == 0,

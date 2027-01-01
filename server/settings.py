@@ -67,6 +67,8 @@ ACCOUNT_SCOPED_KEYS = (
     "colab_api_enabled",
     "runtime_names_map",
     "runtime_specs_catalog",
+    "default_drive_account",
+    "default_drive_readonly",
 )
 
 
