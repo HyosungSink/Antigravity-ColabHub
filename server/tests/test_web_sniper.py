@@ -177,9 +177,13 @@ def test_web_bridge_auth_cors_and_token_rotation(isolated_account: str) -> None:
     try:
         st = mgr.get_status()
         assert st["bridge_running"] is True
-        base = st["bridge_url"]
-        old_tok = st["bridge_token"]
-        old_webhook = st["webhook_url"]
+        # Default model-visible status MUST redact raw bridge_token and mask webhook_url (C-3)
+        assert "bridge_token" not in st
+        assert "..." in st["webhook_url"]
+        creds = mgr.get_bridge_credentials()
+        base = creds["bridge_url"]
+        old_tok = creds["bridge_token"]
+        old_webhook = creds["webhook_url"]
 
         # Unauthenticated /health succeeds
         code, _hdrs, data = _http_json(f"{base}/health")
@@ -209,7 +213,7 @@ def test_web_bridge_auth_cors_and_token_rotation(isolated_account: str) -> None:
         assert "access-control-allow-origin" not in evil_hdrs
 
         # Rotating token immediately invalidates old webhook URL
-        rot = mgr.rotate_token()
+        rot = mgr.rotate_token(include_secrets=True)
         assert rot["bridge_token"] != old_tok
         code_old, _, _ = _http_json(old_webhook, method="POST", body={"event": "ping"})
         assert code_old == 401
@@ -254,7 +258,7 @@ def test_webhook_triggers_instant_web_adopt_vram_guard_watchdog_and_init(isolate
             keep_paths="/content/checkpoints",
         )
         assert st["watching"] is True
-        webhook_url = st["webhook_url"]
+        webhook_url = mgr.get_bridge_credentials()["webhook_url"]
 
         # Pre-existing CPU must NOT be adopted
         time.sleep(0.25)
@@ -316,9 +320,9 @@ def test_extension_human_pause_resume_and_adopt_now(isolated_account: str) -> No
         auto_start_bridge=True,
     )
     try:
-        st = mgr.get_status()
-        base = st["bridge_url"]
-        hdrs = {"Authorization": f"Bearer {st['bridge_token']}"}
+        creds = mgr.get_bridge_credentials()
+        base = creds["bridge_url"]
+        hdrs = {"Authorization": f"Bearer {creds['bridge_token']}"}
 
         # Companion extension heartbeat & human verification pause
         code, _, hb = _http_json(

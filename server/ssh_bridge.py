@@ -28,9 +28,13 @@ _SERVER_DIR = Path(__file__).resolve().parent
 if str(_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_SERVER_DIR))
 
+from auth_adapter import (  # noqa: E402
+    load_credentials_for_account,
+    load_credentials_silent,
+)
 from colab_engine import ColabEngine  # noqa: E402
 from proxy_tunnel import sync_process_proxy_env  # noqa: E402
-from settings import get_data_dir, set_data_dir  # noqa: E402
+from settings import get_data_dir, load_settings, save_settings, set_data_dir  # noqa: E402
 
 SSH_WS_PATH = "/colab/ssh"
 PUBKEY_HEADER = "X-Colab-Ssh-Pubkey"
@@ -224,7 +228,13 @@ def main() -> int:
 
     try:
         _priv, pubkey = ensure_ssh_keypair(args.identity)
-        engine = ColabEngine(get_data_dir)
+        engine = ColabEngine(
+            load_credentials_silent,
+            get_data_dir,
+            load_settings,
+            save_settings,
+            get_credentials_for_account=load_credentials_for_account,
+        )
         s, _ = engine.resolve_or_create_session(
             session=args.session, auto_create=False, account=args.account
         )
@@ -235,6 +245,8 @@ def main() -> int:
         agent = COLAB_CLIENT_AGENT_HEADER
         headers = [f"{PUBKEY_HEADER}: {pubkey}", f"{agent['key']}: {agent['value']}"]
         ws.connect(ws_url, header=headers, suppress_origin=True, timeout=15)
+        # Clear handshake timeout so idle SSH / ControlMaster port forwards never drop after 15s
+        ws.settimeout(None)
         return _bridge_stdio_websocket(ws)
     except websocket.WebSocketBadStatusException as exc:
         status = getattr(exc, "status_code", None)

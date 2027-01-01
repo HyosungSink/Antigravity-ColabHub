@@ -14,6 +14,7 @@ from colab_cli.contents import ContentsClient
 
 from engine_utils import normalize_remote_path
 from proxy_tunnel import sync_process_proxy_env
+from updater import safe_extract_zip
 
 MAX_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024
 
@@ -114,6 +115,16 @@ class FileTransferMixin:
                 if remote_path
                 else f"content/{lp.name}"
             )
+            # If target_remote points to an existing remote directory (or ends with '/'), place file inside it.
+            if (remote_path or "").strip().endswith("/"):
+                target_remote = f"{target_remote.rstrip('/')}/{lp.name}"
+            else:
+                try:
+                    existing_meta = contents.list_dir(target_remote)
+                    if isinstance(existing_meta, dict) and existing_meta.get("type") == "directory":
+                        target_remote = f"{target_remote.rstrip('/')}/{lp.name}"
+                except Exception:
+                    pass
             parent = "/".join(target_remote.split("/")[:-1])
             if parent and parent != "content":
                 self._ensure_remote_dir(contents, parent)
@@ -134,6 +145,8 @@ class FileTransferMixin:
             if remote_path
             else f"content/{lp.name}"
         )
+        if not target_dir:
+            raise ValueError("目标远端目录不能为根目录 '/'")
         tmp_zip_name = f".colab_upload_{uuid.uuid4().hex[:8]}.zip"
         remote_zip = f"content/{tmp_zip_name}"
         file_count = 0
@@ -149,30 +162,43 @@ class FileTransferMixin:
                     ]
                     for fname in files:
                         fpath = Path(root) / fname
+                        if fpath.is_symlink() or not fpath.is_file():
+                            continue
                         arcname = fpath.relative_to(lp).as_posix()
                         zf.write(fpath, arcname)
                         file_count += 1
             contents.upload(str(local_zip), remote_zip)
 
+        target_abs = "/" + target_dir
+        archive_abs = "/" + remote_zip
         extract_code = (
             "import os, zipfile\n"
-            f"target = '/{target_dir}'\n"
-            f"archive = '/{remote_zip}'\n"
+            f"target = {target_abs!r}\n"
+            f"archive = {archive_abs!r}\n"
             "os.makedirs(target, exist_ok=True)\n"
-            "with zipfile.ZipFile(archive, 'r') as zf:\n"
-            "    zf.extractall(target)\n"
-            "os.remove(archive)\n"
+            "try:\n"
+            "    with zipfile.ZipFile(archive, 'r') as zf:\n"
+            "        zf.extractall(target)\n"
+            "finally:\n"
+            "    if os.path.exists(archive):\n"
+            "        os.remove(archive)\n"
             "print(f'Extracted to {target}')\n"
         )
-        exec_res = self.run_code(  # type: ignore[attr-defined]
-            code=extract_code,
-            session=s.name,
-            auto_create=False,
-            timeout=180.0,
-            account=account,
-        )
-        if not exec_res["ok"]:
-            raise RuntimeError(f"远程解压目录失败：{exec_res.get('errors')}")
+        try:
+            exec_res = self.run_code(  # type: ignore[attr-defined]
+                code=extract_code,
+                session=s.name,
+                auto_create=False,
+                timeout=180.0,
+                account=account,
+            )
+            if not exec_res["ok"]:
+                raise RuntimeError(f"远程解压目录失败：{exec_res.get('errors')}")
+        finally:
+            try:
+                contents.rm(remote_zip)
+            except Exception:
+                pass
 
         return {
             "ok": True,
@@ -237,9 +263,11 @@ class FileTransferMixin:
         account: str = "",
     ) -> dict[str, Any]:
         """Download a remote file or directory from the Colab VM to local disk."""
+        remote_norm = normalize_remote_path(remote_path)
+        if not remote_norm or remote_norm == "/":
+            raise ValueError("禁止打包下载整个根文件系统 '/'，请指定具体子目录（如 /content/outputs）")
         s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
-        remote_norm = normalize_remote_path(remote_path)
         remote_name = Path(remote_norm).name or "download"
         if not (local_path or "").strip():
             dl_dir = Path.home() / "Downloads"
@@ -269,14 +297,18 @@ class FileTransferMixin:
 
         tmp_zip_name = f".colab_download_{uuid.uuid4().hex[:8]}.zip"
         remote_zip = f"content/{tmp_zip_name}"
+        src_abs = "/" + remote_norm
+        archive_abs = "/" + remote_zip
         zip_code = (
             "import os, zipfile\n"
-            f"src = '/{remote_norm}'\n"
-            f"archive = '/{remote_zip}'\n"
+            f"src = {src_abs!r}\n"
+            f"archive = {archive_abs!r}\n"
             "with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as zf:\n"
             "    for root, _, files in os.walk(src):\n"
             "        for fname in files:\n"
             "            full = os.path.join(root, fname)\n"
+            "            if os.path.islink(full) or not os.path.isfile(full):\n"
+            "                continue\n"
             "            zf.write(full, os.path.relpath(full, src))\n"
             "print('Zipped')\n"
         )
@@ -291,8 +323,7 @@ class FileTransferMixin:
                 local_zip = Path(td) / tmp_zip_name
                 contents.download(remote_zip, str(local_zip))
                 lp.mkdir(parents=True, exist_ok=True)
-                with zipfile.ZipFile(local_zip, "r") as zf:
-                    zf.extractall(lp)
+                safe_extract_zip(local_zip, lp)
         finally:
             try:
                 contents.rm(remote_zip)

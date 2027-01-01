@@ -36,7 +36,7 @@ import time
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Any, Callable, Optional
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import urlparse
 
 from colab_cli.client import shape_display_label
 
@@ -217,8 +217,8 @@ class LocalWebBridgeServer:
                 self.end_headers()
                 self.wfile.write(body)
 
-            def _extract_token(self, parsed_path: str, query_str: str) -> tuple[str, str]:
-                """Return (normalized_route, provided_token)."""
+            def _extract_token(self, parsed_path: str) -> tuple[str, str]:
+                """Return (normalized_route, provided_token). Never accepts ?token= query strings."""
                 path_tok = ""
                 route = parsed_path.rstrip("/") or "/"
                 if route.startswith("/webhook/"):
@@ -227,9 +227,7 @@ class LocalWebBridgeServer:
                 auth_hdr = (self.headers.get("Authorization") or "").strip()
                 bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
                 hdr_tok = (self.headers.get("X-ColabHub-Token") or "").strip()
-                qs = parse_qs(query_str)
-                q_tok = (qs.get("token") or [""])[0].strip()
-                return route, (path_tok or bearer or hdr_tok or q_tok)
+                return route, (path_tok or bearer or hdr_tok)
 
             def _read_body_dict(self) -> Optional[dict[str, Any]]:
                 cl_raw = self.headers.get("Content-Length")
@@ -261,7 +259,7 @@ class LocalWebBridgeServer:
 
             def do_GET(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
-                route, tok = self._extract_token(parsed.path, parsed.query)
+                route, tok = self._extract_token(parsed.path)
                 if route == "/health":
                     self._send_json(
                         200,
@@ -278,7 +276,7 @@ class LocalWebBridgeServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
-                route, tok = self._extract_token(parsed.path, parsed.query)
+                route, tok = self._extract_token(parsed.path)
                 if not bridge.verify_token(tok):
                     self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
                     return
@@ -300,6 +298,10 @@ class LocalWebBridgeServer:
                     return
                 if route == "/api/pause_human":
                     res = bridge._manager.on_extension_pause_human(payload)
+                    self._send_json(200, res)
+                    return
+                if route == "/api/resume":
+                    res = bridge._manager.resume_after_human()
                     self._send_json(200, res)
                     return
                 self._send_json(404, {"ok": False, "error": "Not found"})
@@ -374,6 +376,8 @@ class WebSniperManager:
         self._watchdog_preset: dict[str, Any] = {}
         self._baseline_endpoints: set[str] = set()
         self._rejected_endpoints: set[str] = set()
+        self._adopting_endpoints: set[str] = set()
+        self._acquired_in_watch: bool = False
         self._checks: int = 0
         self._webhook_hits: int = 0
         self._last_webhook_at: str = ""
@@ -436,11 +440,47 @@ class WebSniperManager:
         lbl = str(entry.get("label") or entry.get("email") or aid)
         return aid, lbl
 
-    def rotate_token(self) -> dict[str, Any]:
+    def reload_credentials_from_settings(self) -> None:
+        """Reload bridge token/port after set_data_dir() is configured in server.main()."""
+        token, port = ensure_bridge_credentials()
+        self._bridge.set_token(token)
+        if not self._bridge.running:
+            self._bridge._preferred_port = port
+
+    def clear_endpoint(self, endpoint: str) -> None:
+        """Clear adopted-runtime latch when an endpoint is stopped so future runs stay fresh."""
+        ep = (endpoint or "").strip()
+        if not ep:
+            return
+        with self._lock:
+            self._baseline_endpoints.discard(ep)
+            self._rejected_endpoints.discard(ep)
+            if self._adopted_runtime and self._adopted_runtime.get("endpoint") == ep:
+                self._adopted_runtime = None
+                self._acquired_in_watch = False
+
+    def get_bridge_credentials(self) -> dict[str, Any]:
+        """Return full loopback bridge credentials (intended ONLY for App-Only UI tools)."""
+        self.ensure_bridge_running()
+        with self._lock:
+            base_url = self._bridge.base_url
+            tok = self._bridge.token
+            webhook_url = f"{base_url}/webhook/{tok}" if (base_url and tok) else ""
+            return {
+                "ok": True,
+                "bridge_running": self._bridge.running,
+                "bridge_port": self._bridge.port,
+                "bridge_url": base_url,
+                "bridge_token": tok,
+                "bridge_token_masked": mask_token(tok),
+                "webhook_url": webhook_url,
+            }
+
+    def rotate_token(self, *, include_secrets: bool = False) -> dict[str, Any]:
         new_token, _ = ensure_bridge_credentials(rotate=True)
         self._bridge.set_token(new_token)
         self._push_log("已轮换本地 Web 桥接鉴权 Token，旧 Webhook URL 已立即失效", "warn")
-        return {"ok": True, **self.get_status()}
+        return {"ok": True, **self.get_status(include_secrets=include_secrets)}
 
     def start_watch(
         self,
@@ -474,9 +514,12 @@ class WebSniperManager:
         aid, alabel = self._resolve_account(account)
 
         # Snapshot existing endpoints so pre-existing runtimes are not mistakenly re-adopted.
+        # Fail closed if list_assignments fails so we never silently treat existing VMs as new.
         existing = self._list_assignments_fn(aid)
+        if existing is None:
+            raise RuntimeError("查询云端存量实例失败，无法安全建立基线，请检查网络连接或账号授权后重试")
         baseline = {
-            str(a.endpoint) for a in (existing or []) if getattr(a, "endpoint", None)
+            str(a.endpoint) for a in existing if getattr(a, "endpoint", None)
         }
 
         wd_preset: dict[str, Any] = {}
@@ -517,13 +560,16 @@ class WebSniperManager:
             self._watchdog_preset = wd_preset
             self._baseline_endpoints = set(baseline)
             self._rejected_endpoints = set()
+            self._acquired_in_watch = False
             self._checks = 0
             self._paused_human = False
             self._paused_reason = ""
             self._last_error = ""
             self._adopted_runtime = None
             self._status_text = (
-                f"网页抢卡接管监听中（目标 {chain_label} · 账号 {alabel} · 已过滤 {len(baseline)} 台存量实例）"
+                f"已预约网页抢卡接管（{sched_dt.astimezone().strftime('%H:%M:%S')} 开始 · {chain_label}）"
+                if sched_dt
+                else f"网页抢卡接管监听中（目标 {chain_label} · 账号 {alabel} · 已过滤 {len(baseline)} 台存量实例）"
             )
 
         extras: list[str] = [f"Webhook {self._bridge.base_url}/webhook/***"]
@@ -536,12 +582,12 @@ class WebSniperManager:
         if self._init_script:
             extras.append("含接管后初始化脚本")
         self._push_log(
-            f"已启动路线 1 网页抢卡自动接管：目标 {chain_label} · 账号 {alabel} · {' · '.join(extras)}"
+            f"已启动网页抢卡自动接管：目标 {chain_label} · 账号 {alabel} · {' · '.join(extras)}"
         )
 
         threading.Thread(
             target=self._watch_worker,
-            args=(my_run_id, my_stop, my_wake),
+            args=(my_run_id, my_stop, my_wake, sched_dt),
             name=f"colabhub-web-adopt-{my_run_id}",
             daemon=True,
         ).start()
@@ -554,12 +600,14 @@ class WebSniperManager:
             self._stop_event.set()
             self._wake_event.set()
             self._watching = False
+            self._acquired_in_watch = False
+            self._scheduled_start_at = ""
             self._paused_human = False
             self._paused_reason = ""
             if was:
                 self._status_text = "已手动停止网页抢卡监听"
         if was:
-            self._push_log("已停止路线 1 网页抢卡自动接管监听")
+            self._push_log("已停止网页抢卡自动接管监听")
         return {"ok": True, **self.get_status()}
 
     def resume_after_human(self) -> dict[str, Any]:
@@ -590,113 +638,124 @@ class WebSniperManager:
         Returns `(adopted_info_or_none, rejected_for_vram)`.
         """
         ep = str(getattr(assignment, "endpoint", ""))
-        hw = hardware_label(getattr(getattr(assignment, "accelerator", None), "value", "CPU"))
-        self._push_log(
-            f"发现网页端新实例 {hw} ({ep})（触发来源：{source}），开始自动接管与硬件验收…",
-            "info",
-        )
-        sess, specs = self._engine.adopt_web_assignment(
-            assignment,
-            preferred_name=session_name,
-            inject_secrets=True,
-            probe_specs=True,
-            account=account_id,
-        )
-        mark_endpoint_active(sess.endpoint)
+        with self._lock:
+            if ep and ep in self._adopting_endpoints:
+                self._push_log(f"实例 {ep} 正在接管中，跳过重复并发触发", "info")
+                return None, False
+            if ep:
+                self._adopting_endpoints.add(ep)
+        try:
+            hw = hardware_label(getattr(getattr(assignment, "accelerator", None), "value", "CPU"))
+            self._push_log(
+                f"发现网页端新实例 {hw} ({ep})（触发来源：{source}），开始自动接管与硬件验收…",
+                "info",
+            )
+            sess, specs = self._engine.adopt_web_assignment(
+                assignment,
+                preferred_name=session_name,
+                inject_secrets=True,
+                probe_specs=True,
+                account=account_id,
+            )
+            mark_endpoint_active(sess.endpoint, account_id=account_id)
 
-        vram_gb: Optional[float] = None
-        if isinstance(specs, dict):
-            raw_v = specs.get("gpu_vram_total_gb")
-            if isinstance(raw_v, (int, float)) and raw_v > 0:
-                vram_gb = float(raw_v)
+            vram_gb: Optional[float] = None
+            if isinstance(specs, dict):
+                raw_v = specs.get("gpu_vram_total_gb")
+                if isinstance(raw_v, (int, float)) and raw_v > 0:
+                    vram_gb = float(raw_v)
 
-        vram_warning = ""
-        if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
-            actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
-            if auto_reject_low_vram:
-                with self._lock:
-                    self._vram_rejections += 1
-                    self._rejected_endpoints.add(sess.endpoint)
-                self._push_log(
-                    f"显存验收未通过：{hw} 实测 {actual_str} < {min_vram_gb:g} GB，已自动释放降级实例 {sess.endpoint} 并继续等待",
-                    "warn",
-                )
+            vram_warning = ""
+            if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
+                actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
+                if auto_reject_low_vram:
+                    with self._lock:
+                        self._vram_rejections += 1
+                        self._rejected_endpoints.add(sess.endpoint)
+                    self._push_log(
+                        f"显存验收未通过：{hw} 实测 {actual_str} < {min_vram_gb:g} GB，已自动释放降级实例 {sess.endpoint} 并继续等待",
+                        "warn",
+                    )
+                    try:
+                        self._engine.stop_runtime(sess.endpoint, account=account_id)
+                    except Exception as stop_exc:
+                        self._push_log(f"自动释放不达标网页实例失败：{stop_exc}", "warn")
+                    return None, True
+                vram_warning = f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（已按保守模式保留）"
+                self._push_log(vram_warning, "warn")
+
+            # Auto-attach Cloud Watchdog if configured
+            watchdog_applied = False
+            if watchdog_preset and self._watchdog is not None:
                 try:
-                    self._engine.stop_runtime(sess.endpoint, account=account_id)
-                except Exception as stop_exc:
-                    self._push_log(f"自动释放不达标网页实例失败：{stop_exc}", "warn")
-                return None, True
-            vram_warning = f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（已按保守模式保留）"
-            self._push_log(vram_warning, "warn")
-
-        # Auto-attach Cloud Watchdog if configured
-        watchdog_applied = False
-        if watchdog_preset and self._watchdog is not None:
-            try:
-                self._watchdog.configure(
-                    session=sess.endpoint,
-                    account=account_id,
-                    **watchdog_preset,
-                )
-                watchdog_applied = True
-                self._push_log(f"已为接管实例 {sess.name} 自动部署云端看门狗与保护策略", "info")
-            except Exception as wd_exc:
-                self._push_log(f"自动挂载看门狗失败（实例已保留）：{str(wd_exc)[:160]}", "warn")
-
-        # Auto-run init script as detached background job if configured
-        init_meta: dict[str, Any] = {}
-        if init_script:
-            try:
-                if self._detached_jobs is not None:
-                    job = self._detached_jobs.start_job(
-                        command=init_script,
-                        label="web-sniper-init",
-                        session=sess.name,
-                        auto_create=False,
+                    self._watchdog.configure(
+                        session=sess.endpoint,
                         account=account_id,
+                        **watchdog_preset,
                     )
-                    init_meta = {"init_job_id": job["job_id"], "init_status": "running"}
-                    self._push_log(f"已自动启动接管后初始化长任务：{job['job_id']}", "info")
-                elif hasattr(self._engine, "run_shell"):
-                    res = self._engine.run_shell(
-                        command=init_script,
-                        session=sess.name,
-                        auto_create=False,
-                        timeout=90,
-                        account=account_id,
-                    )
-                    init_meta = {"init_status": "ok" if res.get("ok") else "error"}
-            except Exception as init_exc:
-                self._push_log(f"接管后初始化脚本启动失败：{str(init_exc)[:160]}", "warn")
-                init_meta = {"init_status": "error", "init_error": str(init_exc)[:160]}
+                    watchdog_applied = True
+                    self._push_log(f"已为接管实例 {sess.name} 自动部署云端看门狗与保护策略", "info")
+                except Exception as wd_exc:
+                    self._push_log(f"自动挂载看门狗失败（实例已保留）：{str(wd_exc)[:160]}", "warn")
 
-        adopted = {
-            "session": sess.name,
-            "endpoint": sess.endpoint,
-            "hardware": hardware_label(sess.accelerator),
-            "shape": shape_display_label(sess.machine_shape),
-            "account_id": account_id,
-            "account_label": account_label,
-            "vram_gb": round(vram_gb, 1) if vram_gb is not None else None,
-            "gpu_name": specs.get("gpu_name") if isinstance(specs, dict) else None,
-            "region": specs.get("region") if isinstance(specs, dict) else None,
-            "web_url": build_colab_web_url(sess.endpoint),
-            "source": source,
-            "watchdog_applied": watchdog_applied,
-            "vram_warning": vram_warning,
-            "acquired_at": datetime.now(timezone.utc).isoformat(),
-            **init_meta,
-        }
-        vram_note = f" · 显存 {vram_gb:.1f} GB" if vram_gb is not None else ""
-        self._push_log(
-            f"网页抢卡接管成功：{adopted['hardware']} / {adopted['shape']}{vram_note} -> {sess.name} ({account_label})",
-            "success",
-        )
-        self._notify_fn(
-            "ColabHub 网页抢卡已自动接管",
-            f"已无缝接管 {adopted['hardware']}{vram_note} ({sess.name})，可直接在控制台/SSH 使用！",
-        )
-        return adopted, False
+            # Auto-run init script as detached background job if configured
+            init_meta: dict[str, Any] = {}
+            if init_script:
+                try:
+                    if self._detached_jobs is not None:
+                        job = self._detached_jobs.start_job(
+                            command=init_script,
+                            label="web-sniper-init",
+                            session=sess.name,
+                            auto_create=False,
+                            account=account_id,
+                        )
+                        init_meta = {"init_job_id": job["job_id"], "init_status": "running"}
+                        self._push_log(f"已自动启动接管后初始化长任务：{job['job_id']}", "info")
+                    elif hasattr(self._engine, "run_shell"):
+                        res = self._engine.run_shell(
+                            command=init_script,
+                            session=sess.name,
+                            auto_create=False,
+                            timeout=90,
+                            account=account_id,
+                        )
+                        init_meta = {"init_status": "ok" if res.get("ok") else "error"}
+                except Exception as init_exc:
+                    self._push_log(f"接管后初始化脚本启动失败：{str(init_exc)[:160]}", "warn")
+                    init_meta = {"init_status": "error", "init_error": str(init_exc)[:160]}
+
+            adopted = {
+                "session": sess.name,
+                "endpoint": sess.endpoint,
+                "hardware": hardware_label(sess.accelerator),
+                "shape": shape_display_label(sess.machine_shape),
+                "account_id": account_id,
+                "account_label": account_label,
+                "vram_gb": round(vram_gb, 1) if vram_gb is not None else None,
+                "gpu_name": specs.get("gpu_name") if isinstance(specs, dict) else None,
+                "region": specs.get("region") if isinstance(specs, dict) else None,
+                "web_url": build_colab_web_url(sess.endpoint),
+                "source": source,
+                "watchdog_applied": watchdog_applied,
+                "vram_warning": vram_warning,
+                "acquired_at": datetime.now(timezone.utc).isoformat(),
+                **init_meta,
+            }
+            vram_note = f" · 显存 {vram_gb:.1f} GB" if vram_gb is not None else ""
+            self._push_log(
+                f"网页抢卡接管成功：{adopted['hardware']} / {adopted['shape']}{vram_note} -> {sess.name} ({account_label})",
+                "success",
+            )
+            self._notify_fn(
+                "ColabHub 网页抢卡已自动接管",
+                f"已无缝接管 {adopted['hardware']}{vram_note} ({sess.name})，可直接在控制台/SSH 使用！",
+            )
+            return adopted, False
+        finally:
+            if ep:
+                with self._lock:
+                    self._adopting_endpoints.discard(ep)
 
     def adopt_now(
         self,
@@ -712,6 +771,7 @@ class WebSniperManager:
         keep_paths: str = "",
         keep_dest_dir: str = "",
         keep_local_dir: str = "",
+        only_unmanaged: bool = False,
     ) -> dict[str, Any]:
         """Scan current cloud assignments immediately and adopt any unmanaged browser runtime."""
         aid, alabel = self._resolve_account(account)
@@ -728,9 +788,21 @@ class WebSniperManager:
         except Exception:
             pass
 
-        # Prefer unadopted browser `[?]` assignments; fallback to most recent assignment.
+        # Prefer unadopted browser `[?]` assignments; only fall back to managed assignment on explicit manual click.
         candidates = [a for a in assignments if str(getattr(a, "endpoint", "")) not in local_eps]
-        target_assignment = candidates[0] if candidates else assignments[0]
+        if not candidates:
+            if only_unmanaged:
+                return {"ok": True, "adopted": None, "skipped_already_managed": True, **self.get_status()}
+            target_assignment = assignments[0]
+        else:
+            candidates.sort(
+                key=lambda a: (
+                    0
+                    if hardware_label(getattr(getattr(a, "accelerator", None), "value", "CPU")) != "CPU"
+                    else 1
+                )
+            )
+            target_assignment = candidates[0]
 
         wd_preset: dict[str, Any] = {}
         if max_runtime_minutes is not None and int(max_runtime_minutes) > 0:
@@ -848,6 +920,7 @@ class WebSniperManager:
                     if run_id != self._run_id:
                         return False
                     self._adopted_runtime = adopted
+                    self._acquired_in_watch = True
                     self._watching = False
                     self._paused_human = False
                     self._last_error = ""
@@ -864,8 +937,30 @@ class WebSniperManager:
         return False
 
     def _watch_worker(
-        self, run_id: int, stop_ev: threading.Event, wake_ev: threading.Event
+        self,
+        run_id: int,
+        stop_ev: threading.Event,
+        wake_ev: threading.Event,
+        sched_dt: Optional[datetime] = None,
     ) -> None:
+        # Honor scheduled start_at before active polling (allows waking early only on stop)
+        if sched_dt is not None:
+            while not stop_ev.is_set():
+                rem = (sched_dt - datetime.now(timezone.utc)).total_seconds()
+                if rem <= 0:
+                    break
+                if stop_ev.wait(min(5.0, rem)):
+                    return
+            with self._lock:
+                if run_id != self._run_id or not self._watching:
+                    return
+                self._scheduled_start_at = ""
+                chain_label = " → ".join(t["accelerator"] for t in self._targets_queue)
+                self._status_text = (
+                    f"已到达预约时间，网页抢卡接管监听中（目标 {chain_label} · 账号 {self._account_label}）"
+                )
+            self._push_log("已到达预约时间，开始网页抢卡自动接管监听", "info")
+
         trigger_source = "poll"
         while not stop_ev.is_set():
             with self._lock:
@@ -888,11 +983,24 @@ class WebSniperManager:
                 if stop_ev.wait(0.6):
                     return
 
+    def _adopt_async_from_bridge(self, source_label: str) -> None:
+        def _worker() -> None:
+            try:
+                time.sleep(0.5)
+                self.adopt_now(only_unmanaged=True)
+            except Exception as exc:
+                self._push_log(f"{source_label} 异步接管未发现未托管新卡（{str(exc)[:120]}）", "info")
+
+        threading.Thread(
+            target=_worker, name="colabhub-web-adopt-async", daemon=True
+        ).start()
+
     # ==================== Bridge Callbacks (Webhook & Chrome Extension) ====================
 
     def on_webhook(self, payload: dict[str, Any]) -> dict[str, Any]:
         """Handle incoming webhook from `colab-gpu-grabber` or custom browser notifier."""
-        event = str(payload.get("event") or payload.get("eventKind") or "webhook").strip()
+        raw_event = str(payload.get("event") or payload.get("eventKind") or "").strip()
+        event = raw_event or "ping"
         title = str(payload.get("title") or "").strip()
         msg = str(payload.get("message") or payload.get("body") or payload.get("raw_text") or "").strip()
         summary = " · ".join(p for p in (event, title, msg[:120]) if p) or "webhook ping"
@@ -908,20 +1016,17 @@ class WebSniperManager:
 
         self._push_log(f"收到网页抢卡 Webhook 通知：{summary[:160]}", "info")
 
-        # If user didn't explicitly start watch yet, still auto-adopt any unadopted browser runtime if event looks like acquisition!
-        adopted_now = None
-        if not watching and event.lower() in ("grabbed", "acquired", "connected", "success", "webhook"):
-            try:
-                res = self.adopt_now()
-                adopted_now = res.get("adopted")
-            except Exception as exc:
-                self._push_log(f"Webhook 触发即刻接管未发现新卡（{str(exc)[:120]}）", "info")
+        # Never block HTTP handler synchronously; only trigger async adoption on explicit acquisition events
+        adopting_async = False
+        if not watching and raw_event.lower() in ("grabbed", "acquired", "connected", "success"):
+            adopting_async = True
+            self._adopt_async_from_bridge("Webhook")
 
         return {
             "ok": True,
             "triggered": True,
             "watching": watching,
-            "adopted": adopted_now,
+            "adopting_async": adopting_async,
         }
 
     def get_extension_state(self) -> dict[str, Any]:
@@ -937,7 +1042,7 @@ class WebSniperManager:
                 "min_vram_gb": self._min_vram_gb,
                 "interval_seconds": self._extension_interval,
                 "scheduled_start_at": self._scheduled_start_at,
-                "acquired": self._adopted_runtime is not None,
+                "acquired": bool(self._acquired_in_watch and self._adopted_runtime is not None),
             }
 
     def on_extension_heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -982,14 +1087,11 @@ class WebSniperManager:
             f"Chrome 伴生扩展上报网页已分配算力（{gpu_hint or 'GPU'}），立即触发自动接管",
             "info",
         )
-        adopted_now = None
+        adopting_async = False
         if not watching:
-            try:
-                res = self.adopt_now()
-                adopted_now = res.get("adopted")
-            except Exception as exc:
-                self._push_log(f"扩展上报接管暂未匹配到新实例：{str(exc)[:140]}", "warn")
-        return {"ok": True, "triggered": True, "watching": watching, "adopted": adopted_now}
+            adopting_async = True
+            self._adopt_async_from_bridge("Chrome 扩展")
+        return {"ok": True, "triggered": True, "watching": watching, "adopting_async": adopting_async}
 
     def on_extension_pause_human(self, payload: dict[str, Any]) -> dict[str, Any]:
         reason = str(payload.get("reason") or "captcha_or_login").strip()[:80]
@@ -1009,7 +1111,7 @@ class WebSniperManager:
         self._notify_fn("ColabHub 需要人工验证", f"{msg}，请在 Chrome 浏览器中手动处理后继续。")
         return {"ok": True, "paused_human": True}
 
-    def get_status(self) -> dict[str, Any]:
+    def get_status(self, *, include_secrets: bool = False) -> dict[str, Any]:
         with self._lock:
             ext_connected = (
                 self._ext_last_seen_mono > 0
@@ -1017,15 +1119,19 @@ class WebSniperManager:
             )
             base_url = self._bridge.base_url
             tok = self._bridge.token
-            webhook_url = f"{base_url}/webhook/{tok}" if (base_url and tok) else ""
-            return {
+            masked_tok = mask_token(tok)
+            webhook_url = (
+                f"{base_url}/webhook/{tok if include_secrets else masked_tok}"
+                if (base_url and tok)
+                else ""
+            )
+            res: dict[str, Any] = {
                 "watching": self._watching,
                 "bridge_running": self._bridge.running,
                 "bridge_port": self._bridge.port,
                 "bridge_url": base_url,
                 "webhook_url": webhook_url,
-                "bridge_token": tok,
-                "bridge_token_masked": mask_token(tok),
+                "bridge_token_masked": masked_tok,
                 "extension_dir": str(EXTENSION_DIR),
                 "extension_connected": ext_connected,
                 "extension_state": self._ext_state if ext_connected else "disconnected",
@@ -1057,3 +1163,6 @@ class WebSniperManager:
                 "adopted_runtime": dict(self._adopted_runtime) if self._adopted_runtime else None,
                 "logs": list(self._logs),
             }
+            if include_secrets:
+                res["bridge_token"] = tok
+            return res

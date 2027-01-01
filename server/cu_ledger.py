@@ -21,7 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from settings import atomic_write_json, get_data_dir, normalize_account_id
+from settings import atomic_write_json, file_lock, get_data_dir, normalize_account_id
 
 logger = logging.getLogger("colabhub.ledger")
 
@@ -45,6 +45,9 @@ class CuLedgerManager:
 
     def _path(self) -> Path:
         return get_data_dir() / "cu_ledger.json"
+
+    def _lock_path(self) -> Path:
+        return get_data_dir() / ".cu_ledger.lock"
 
     def _load(self) -> dict[str, Any]:
         p = self._path()
@@ -87,15 +90,20 @@ class CuLedgerManager:
         is_single_runtime: bool,
     ) -> float:
         est = float(rec.get("estimated_cu") or 0.0)
+        had_concurrent = bool(rec.get("had_concurrent_siblings"))
         if (
             is_single_runtime
+            and not had_concurrent
             and balance_val is not None
             and rec.get("start_balance") is not None
         ):
             actual_drop = max(0.0, float(rec["start_balance"]) - balance_val)
             rec["actual_drop_cu"] = round(actual_drop, 4)
-            # Dual-rail: prefer larger of actual balance drop vs rate estimate when single VM
+            # Dual-rail: prefer larger of actual balance drop vs rate estimate when solo VM
             return round(max(est, actual_drop), 3)
+        prev_actual = rec.get("actual_drop_cu")
+        if not had_concurrent and isinstance(prev_actual, (int, float)):
+            return round(max(est, float(prev_actual)), 3)
         return round(est, 3)
 
     def _finalize_record(
@@ -163,17 +171,25 @@ class CuLedgerManager:
         active_job_eps = active_job_endpoints or set()
         live_eps = {str(a.get("endpoint") or "") for a in assignments_data if a.get("endpoint")}
         is_single = len(live_eps) == 1
+        has_concurrent = len(live_eps) > 1
 
-        with self._lock:
+        with self._lock, file_lock(self._lock_path()):
             data = self._load()
             active: dict[str, dict[str, Any]] = data["active"]
             sessions: list[dict[str, Any]] = data["sessions"]
             changed = False
 
-            # 1. Close any runtime in this scope that disappeared without explicit close
+            # Count active runtimes strictly in this account scope
+            scope_active_eps = [
+                ep
+                for ep, rec in active.items()
+                if normalize_account_id(rec.get("account_id")) == scope
+            ]
+
+            # 1. Close any runtime in THIS exact scope that disappeared without explicit close
             for ep, rec in list(active.items()):
                 rec_scope = normalize_account_id(rec.get("account_id"))
-                if scope and rec_scope and rec_scope != scope:
+                if rec_scope != scope:
                     continue
                 if ep not in live_eps:
                     closed = self._finalize_record(
@@ -181,7 +197,7 @@ class CuLedgerManager:
                         now=now,
                         stop_reason="reclaimed_or_external",
                         balance_val=balance_val if len(live_eps) == 0 else None,
-                        is_single_runtime=(len(live_eps) == 0 and len(active) == 1),
+                        is_single_runtime=(len(live_eps) == 0 and len(scope_active_eps) == 1),
                     )
                     sessions.insert(0, closed)
                     active.pop(ep, None)
@@ -223,9 +239,12 @@ class CuLedgerManager:
                         "active_seconds": 0.0,
                         "idle_seconds": 0.0,
                         "last_state": "active" if is_busy else "idle",
+                        "had_concurrent_siblings": has_concurrent,
                     }
                     changed = True
                 else:
+                    if has_concurrent:
+                        rec["had_concurrent_siblings"] = True
                     dt = min(MAX_HEARTBEAT_GAP_SEC, max(0.0, now - float(rec.get("last_ts") or now)))
                     if dt > 0:
                         eff_rate = rate if rate > 0 else float(rec.get("rate_hourly") or 0.0)
@@ -267,7 +286,7 @@ class CuLedgerManager:
         if not target:
             return None
 
-        with self._lock:
+        with self._lock, file_lock(self._lock_path()):
             data = self._load()
             active: dict[str, dict[str, Any]] = data["active"]
             match_ep = None
@@ -282,6 +301,10 @@ class CuLedgerManager:
                 return None
 
             rec = active.pop(match_ep)
+            rec_scope = normalize_account_id(rec.get("account_id"))
+            same_scope_left = sum(
+                1 for r in active.values() if normalize_account_id(r.get("account_id")) == rec_scope
+            )
             # Integrate final slice since last heartbeat
             dt = min(MAX_HEARTBEAT_GAP_SEC, max(0.0, now - float(rec.get("last_ts") or now)))
             if dt > 0:
@@ -297,7 +320,7 @@ class CuLedgerManager:
                 now=now,
                 stop_reason=stop_reason,
                 balance_val=balance_val,
-                is_single_runtime=(len(active) == 0),
+                is_single_runtime=(same_scope_left == 0),
             )
             data["sessions"].insert(0, closed)
             try:

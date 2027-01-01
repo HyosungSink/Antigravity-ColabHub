@@ -14,6 +14,7 @@ Solves the 180s synchronous execution limit for long training/inference runs:
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import re
@@ -24,7 +25,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from engine_utils import hardware_label, strip_ansi
+from engine_utils import build_env_prelude, hardware_label, strip_ansi
 from keepalive import append_hub_log
 from secrets_vault import get_enabled_secrets, scrub_secrets
 from settings import atomic_write_json, get_data_dir, normalize_account_id
@@ -58,22 +59,23 @@ _CUSTOM_FRAC_RE = re.compile(
 )
 _FLOAT_PAT = r"[-+]?(?:\d+\.\d+|\d+)(?:[eE][-+]?\d+)?"
 _TRAIN_LOSS_RE = re.compile(
-    rf"(?:['\"]?(?:train_loss|training_loss|loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    rf"(?<![A-Za-z0-9_])(?:['\"]?(?:train_loss|training_loss|loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})(?![A-Za-z0-9_])",
     flags=re.I,
 )
 _VAL_LOSS_RE = re.compile(
-    rf"(?:['\"]?(?:val_loss|eval_loss|valid_loss|validation_loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    rf"(?<![A-Za-z0-9_])(?:['\"]?(?:val_loss|eval_loss|valid_loss|validation_loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})(?![A-Za-z0-9_])",
     flags=re.I,
 )
 _LR_RE = re.compile(
-    rf"(?:['\"]?(?:learning_rate|lr)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    rf"(?<![A-Za-z0-9_])(?:['\"]?(?:learning_rate|lr)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})(?![A-Za-z0-9_])",
     flags=re.I,
 )
 _ACC_RE = re.compile(
-    rf"(?:['\"]?(?:val_acc|eval_acc|accuracy|acc)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    rf"(?<![A-Za-z0-9_])(?:['\"]?(?:val_acc|eval_acc|accuracy|acc)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})(?![A-Za-z0-9_])",
     flags=re.I,
 )
-_STEP_NUM_RE = re.compile(r"\b(?:step|iter|epoch)\s*[:=#\s]?\s*(\d+)\b", flags=re.I)
+_STEP_ONLY_RE = re.compile(r"\b(?:step|iter|iteration)\s*[:=#\s]?\s*(\d+)\b", flags=re.I)
+_EPOCH_ONLY_RE = re.compile(r"\b(?:epoch|ep)\s*[:=#\s]?\s*(\d+)\b", flags=re.I)
 _ERROR_LINE_RE = re.compile(
     r"(?:Traceback \(most recent call last\):|"
     r"CUDA out of memory|OutOfMemoryError|"
@@ -179,23 +181,35 @@ def parse_training_telemetry(
             if m_cf:
                 cur, tot = int(m_cf.group("cur")), int(m_cf.group("tot"))
                 if tot > 0:
+                    new_pct = round(min(100.0, (cur / tot) * 100.0), 1)
+                    if new_pct != progress_pct:
+                        native_eta_sec = None
                     progress_cur, progress_tot = cur, tot
-                    progress_pct = round(min(100.0, (cur / tot) * 100.0), 1)
+                    progress_pct = new_pct
                     progress_unit = "progress"
             elif m_cp:
-                progress_pct = round(min(100.0, max(0.0, float(m_cp.group("pct")))), 1)
+                new_pct = round(min(100.0, max(0.0, float(m_cp.group("pct")))), 1)
+                if new_pct != progress_pct:
+                    native_eta_sec = None
+                progress_pct = new_pct
                 progress_unit = "progress"
             elif m_st:
                 cur, tot = int(m_st.group("cur")), int(m_st.group("tot"))
                 if tot > 0 and cur <= tot:
+                    new_pct = round((cur / tot) * 100.0, 1)
+                    if new_pct != progress_pct:
+                        native_eta_sec = None
                     progress_cur, progress_tot = cur, tot
-                    progress_pct = round((cur / tot) * 100.0, 1)
+                    progress_pct = new_pct
                     progress_unit = "step"
             elif m_ep:
                 cur, tot = int(m_ep.group("cur")), int(m_ep.group("tot"))
                 if tot > 0 and cur <= tot:
+                    new_pct = round((cur / tot) * 100.0, 1)
+                    if new_pct != progress_pct:
+                        native_eta_sec = None
                     progress_cur, progress_tot = cur, tot
-                    progress_pct = round((cur / tot) * 100.0, 1)
+                    progress_pct = new_pct
                     progress_unit = "epoch"
 
         # 2. Loss / Val-Loss / LR / Accuracy metrics
@@ -210,7 +224,7 @@ def parse_training_telemetry(
         if m_tl:
             try:
                 v = float(m_tl.group("val"))
-                if 0.0 <= v < 1e7:
+                if -1e7 < v < 1e7:
                     point["loss"] = round(v, 5)
                     latest_metrics["loss"] = round(v, 5)
             except ValueError:
@@ -218,7 +232,7 @@ def parse_training_telemetry(
         if m_vl:
             try:
                 v = float(m_vl.group("val"))
-                if 0.0 <= v < 1e7:
+                if -1e7 < v < 1e7:
                     point["val_loss"] = round(v, 5)
                     latest_metrics["val_loss"] = round(v, 5)
             except ValueError:
@@ -236,7 +250,7 @@ def parse_training_telemetry(
 
         if point:
             auto_step += 1
-            m_snum = _STEP_NUM_RE.search(stripped)
+            m_snum = _STEP_ONLY_RE.search(stripped) or _EPOCH_ONLY_RE.search(stripped)
             step_val = int(m_snum.group(1)) if m_snum else (progress_cur or auto_step)
             point["step"] = step_val
             loss_series.append(point)
@@ -343,13 +357,10 @@ def _build_start_job_code(
     kind: str,
     payload_text: str,
     auto_stop_on_complete: bool,
-    vault_secrets: Optional[dict[str, str]] = None,
 ) -> str:
+    """Build VM launcher snippet (double-forked so runner.py never becomes a zombie; inherits os.environ)."""
     runner_b64 = base64.b64encode(_VM_JOB_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
     payload_b64 = base64.b64encode(payload_text.encode("utf-8")).decode("ascii")
-    secrets_b64 = base64.b64encode(
-        json.dumps(vault_secrets or {}, ensure_ascii=False).encode("utf-8")
-    ).decode("ascii")
     auto_flag = "1" if auto_stop_on_complete else "0"
     return f"""
 import base64, json, os, subprocess, sys
@@ -363,21 +374,23 @@ _pname = "payload.py" if "{kind}" == "python" else "payload.sh"
 (_jdir / _pname).write_bytes(base64.b64decode("{payload_b64}"))
 (_jdir / "output.log").touch()
 
-_env = dict(os.environ)
-for _sk, _sv in json.loads(base64.b64decode("{secrets_b64}").decode("utf-8")).items():
-    _env[str(_sk)] = str(_sv)
-
-_proc = subprocess.Popen(
-    [sys.executable, str(_runner), str(_jdir), "{kind}", "{auto_flag}"],
-    stdin=subprocess.DEVNULL,
-    stdout=subprocess.DEVNULL,
-    stderr=subprocess.DEVNULL,
-    env=_env,
-    start_new_session=True,
-    close_fds=True,
+_launcher = (
+    "import subprocess, sys; "
+    "p = subprocess.Popen([sys.executable, sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4]], "
+    "stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, "
+    "start_new_session=True, close_fds=True); "
+    "print(p.pid)"
 )
-(_jdir / "pid").write_text(str(_proc.pid), encoding="utf-8")
-print("__COLABHUB_JOB_START__=" + json.dumps({{"job_id": "{job_id}", "pid": _proc.pid, "log_path": str(_jdir / "output.log")}}))
+_res = subprocess.run(
+    [sys.executable, "-c", _launcher, str(_runner), str(_jdir), "{kind}", "{auto_flag}"],
+    capture_output=True,
+    text=True,
+    check=True,
+    timeout=15,
+)
+_pid = int((_res.stdout or "").strip().splitlines()[-1].strip())
+(_jdir / "pid").write_text(str(_pid), encoding="utf-8")
+print("__COLABHUB_JOB_START__=" + json.dumps({{"job_id": "{job_id}", "pid": _pid, "log_path": str(_jdir / "output.log")}}))
 """
 
 
@@ -403,22 +416,38 @@ _log_bytes = b""
 _total_size = 0
 _line_offset = 0
 
-if _exists:
-    _pf = _jdir / "pid"
-    if _pf.is_file():
+def _pid_is_live(_p):
+    if _p <= 0:
+        return False
+    _sp = Path(f"/proc/{{_p}}/stat")
+    if _sp.is_file():
         try:
-            _pid = int(_pf.read_text(encoding="utf-8").strip())
-            os.kill(_pid, 0)
-            _alive = True
-        except Exception:
-            _alive = False
+            _raw = _sp.read_text(encoding="utf-8", errors="replace")
+            _rp = _raw.rfind(")")
+            if _rp >= 0 and _raw[_rp + 1 :].lstrip().split(" ", 1)[0] in ("Z", "X", "x"):
+                return False
+        except OSError:
+            pass
+    try:
+        os.kill(_p, 0)
+        return True
+    except OSError:
+        return False
+
+if _exists:
     _ef = _jdir / "exit_code"
     if _ef.is_file():
         try:
             _exit_code = int(_ef.read_text(encoding="utf-8").strip())
-            _alive = False
         except Exception:
             pass
+    _pf = _jdir / "pid"
+    if _pf.is_file():
+        try:
+            _pid = int(_pf.read_text(encoding="utf-8").strip())
+            _alive = (_exit_code is None) and _pid_is_live(_pid)
+        except Exception:
+            _alive = False
     _df = _jdir / "finished_at"
     if _df.is_file():
         _finished_at = _df.read_text(encoding="utf-8").strip()
@@ -441,12 +470,13 @@ if _exists:
                 if _total_size > _maxb:
                     _fh.seek(_total_size - _maxb)
                 _chunk = _fh.read(_maxb)
-                _lines = _chunk.splitlines(keepends=True)
+                _norm_txt = _chunk.decode("utf-8", errors="replace").replace("\\r\\n", "\\n").replace("\\r", "\\n")
+                _lines = _norm_txt.split("\\n")
                 if _tail > 0 and len(_lines) > _tail:
                     _line_offset = len(_lines) - _tail
-                    _log_bytes = b"".join(_lines[-_tail:])
+                    _log_bytes = "\\n".join(_lines[-_tail:]).encode("utf-8")
                 else:
-                    _log_bytes = _chunk
+                    _log_bytes = _norm_txt.encode("utf-8")
 
 print("__COLABHUB_JOB_POLL__=" + json.dumps({{
     "exists": _exists,
@@ -470,28 +500,46 @@ from pathlib import Path
 _jdir = Path("/tmp/colabhub_jobs/{job_id}")
 _killed = False
 _pid = None
+
+def _pid_is_live(_p):
+    if _p <= 0:
+        return False
+    _sp = Path(f"/proc/{{_p}}/stat")
+    if _sp.is_file():
+        try:
+            _raw = _sp.read_text(encoding="utf-8", errors="replace")
+            _rp = _raw.rfind(")")
+            if _rp >= 0 and _raw[_rp + 1 :].lstrip().split(" ", 1)[0] in ("Z", "X", "x"):
+                return False
+        except OSError:
+            pass
+    try:
+        os.kill(_p, 0)
+        return True
+    except OSError:
+        return False
+
 if _jdir.is_dir():
     _pf = _jdir / "pid"
     if _pf.is_file():
         try:
             _pid = int(_pf.read_text(encoding="utf-8").strip())
-            try:
-                os.killpg(_pid, signal.SIGTERM)
-            except Exception:
-                os.kill(_pid, signal.SIGTERM)
-            time.sleep(1.5)
-            try:
-                os.kill(_pid, 0)
+            if _pid_is_live(_pid):
                 try:
-                    os.killpg(_pid, signal.SIGKILL)
+                    os.killpg(_pid, signal.SIGTERM)
                 except Exception:
-                    os.kill(_pid, signal.SIGKILL)
-            except Exception:
-                pass
-            _killed = True
+                    os.kill(_pid, signal.SIGTERM)
+                time.sleep(1.5)
+                if _pid_is_live(_pid):
+                    try:
+                        os.killpg(_pid, signal.SIGKILL)
+                    except Exception:
+                        os.kill(_pid, signal.SIGKILL)
+                    time.sleep(0.3)
+            _killed = not _pid_is_live(_pid)
         except Exception:
-            pass
-    if not (_jdir / "exit_code").is_file():
+            _killed = False
+    if _killed and not (_jdir / "exit_code").is_file():
         (_jdir / "exit_code").write_text("-15", encoding="utf-8")
         (_jdir / "finished_at").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 print("__COLABHUB_JOB_STOP__=" + json.dumps({{"job_id": "{job_id}", "pid": _pid, "killed": _killed}}))
@@ -537,6 +585,70 @@ class DetachedJobManager:
                 if it.get("job_id") == jid:
                     return dict(it)
         return None
+
+    def _exec_vm(
+        self,
+        s: Any,
+        code: str,
+        *,
+        label: str,
+        timeout: float,
+        account: str = "",
+        env_prelude: str = "",
+        no_history: bool = True,
+    ) -> list[dict[str, Any]]:
+        fn = self._engine._execute_on_session
+        kwargs: dict[str, Any] = {"label": label, "timeout": timeout, "account": account}
+        try:
+            params = inspect.signature(fn).parameters
+            has_var = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+            if env_prelude and (has_var or "env_prelude" in params):
+                kwargs["env_prelude"] = env_prelude
+            if no_history and (has_var or "no_history" in params):
+                kwargs["no_history"] = True
+        except (TypeError, ValueError):
+            pass
+        return fn(s, code, **kwargs)
+
+    @staticmethod
+    def _merge_incremental_telemetry(
+        prev: Optional[dict[str, Any]], delta: dict[str, Any]
+    ) -> dict[str, Any]:
+        if not isinstance(prev, dict):
+            return delta
+        merged = dict(prev)
+        if delta.get("progress_pct") is not None:
+            for k in (
+                "progress_pct",
+                "current",
+                "total",
+                "unit",
+                "rate",
+                "eta_seconds",
+                "eta_human",
+                "eta_iso",
+                "eta_until_epoch",
+            ):
+                merged[k] = delta.get(k)
+        merged_metrics = dict(prev.get("latest_metrics") or {})
+        merged_metrics.update(delta.get("latest_metrics") or {})
+        merged["latest_metrics"] = merged_metrics
+        combined_series = [
+            *(prev.get("loss_series") or []),
+            *(delta.get("loss_series") or []),
+        ]
+        merged["loss_series"] = _downsample_series(combined_series)
+        merged["loss_points_total"] = int(prev.get("loss_points_total") or 0) + int(
+            delta.get("loss_points_total") or 0
+        )
+        prev_errs = list(prev.get("error_lines") or [])
+        seen = {e.get("text") for e in prev_errs if isinstance(e, dict)}
+        for err in delta.get("error_lines") or []:
+            if isinstance(err, dict) and err.get("text") not in seen:
+                prev_errs.append(err)
+                seen.add(err.get("text"))
+        merged["error_lines"] = prev_errs[:MAX_ERROR_HIGHLIGHTS]
+        return merged
 
     def start_job(
         self,
@@ -588,17 +700,23 @@ class DetachedJobManager:
             kind,
             payload_text,
             auto_stop_on_complete,
-            vault_secrets=get_enabled_secrets(),
         )
-        outs = self._engine._execute_on_session(
-            s, start_code, label=f"start-{job_id}", timeout=45.0, account=account
+        env_prelude = build_env_prelude(get_enabled_secrets())
+        outs = self._exec_vm(
+            s,
+            start_code,
+            label=f"start-{job_id}",
+            timeout=45.0,
+            account=account,
+            env_prelude=env_prelude,
+            no_history=True,
         )
         text = "".join(
             str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
         )
         m = re.search(r"__COLABHUB_JOB_START__=(\{.*\})", text)
         if not m:
-            raise RuntimeError(f"云端启动后台任务失败：{text[:300]}")
+            raise RuntimeError(f"云端启动后台任务失败：{scrub_secrets(text[:300])}")
         vm_meta = json.loads(m.group(1))
 
         now_epoch = time.time()
@@ -661,26 +779,29 @@ class DetachedJobManager:
             }
 
         prev_eta = ((rec.get("telemetry") or {}).get("eta_until_epoch"))
+        off_bytes = max(0, int(offset_bytes or 0))
         poll_code = _build_poll_job_code(
             job_id,
             tail_lines=max(1, min(1000, int(tail_lines or 120))),
-            offset_bytes=max(0, int(offset_bytes or 0)),
+            offset_bytes=off_bytes,
             eta_until_epoch=prev_eta if isinstance(prev_eta, (int, float)) else None,
         )
-        outs = self._engine._execute_on_session(
-            s, poll_code, label=f"poll-{job_id}", timeout=30.0, account=acct
+        outs = self._exec_vm(
+            s, poll_code, label=f"poll-{job_id}", timeout=30.0, account=acct, no_history=True
         )
         text = "".join(
             str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
         )
         m = re.search(r"__COLABHUB_JOB_POLL__=(\{.*\})", text)
         if not m:
-            raise RuntimeError(f"读取云端任务日志失败：{text[:300]}")
+            raise RuntimeError(f"读取云端任务日志失败：{scrub_secrets(text[:300])}")
         vm_data = json.loads(m.group(1))
 
-        raw_log = scrub_secrets(
-            base64.b64decode(vm_data.get("log_b64") or "").decode("utf-8", errors="replace")
+        decoded_log = base64.b64decode(vm_data.get("log_b64") or "").decode(
+            "utf-8", errors="replace"
         )
+        # Strip ANSI escape codes BEFORE scrubbing secrets so colored tokens cannot bypass redaction
+        clean_log = scrub_secrets(strip_ansi(decoded_log))
         exit_code = vm_data.get("exit_code")
         alive = bool(vm_data.get("alive"))
         if not vm_data.get("exists"):
@@ -696,13 +817,36 @@ class DetachedJobManager:
         else:
             status = "stopped"
 
-        telemetry = parse_training_telemetry(
-            raw_log,
+        line_offset = int(vm_data.get("line_offset") or 0)
+        delta_telemetry = parse_training_telemetry(
+            clean_log,
             started_epoch=rec.get("started_epoch"),
-            line_offset=int(vm_data.get("line_offset") or 0),
+            line_offset=line_offset,
+        )
+        telemetry = (
+            self._merge_incremental_telemetry(rec.get("telemetry"), delta_telemetry)
+            if off_bytes > 0
+            else delta_telemetry
         )
 
-        # If we freshly estimated an ETA while still running, push eta_until to VM watchdog on next tick
+        # Push freshly computed ETA back to VM watchdog immediately when changed
+        new_eta = telemetry.get("eta_until_epoch")
+        if (
+            status == "running"
+            and isinstance(new_eta, (int, float))
+            and (not isinstance(prev_eta, (int, float)) or abs(new_eta - prev_eta) >= 15.0)
+        ):
+            try:
+                eta_code = (
+                    "from pathlib import Path\n"
+                    f"Path('/tmp/colabhub_jobs/{job_id}/eta_until').write_text('{new_eta:.1f}', encoding='utf-8')\n"
+                )
+                self._exec_vm(
+                    s, eta_code, label=f"eta-{job_id}", timeout=10.0, account=acct, no_history=True
+                )
+            except Exception:
+                pass
+
         rec["status"] = status
         rec["exit_code"] = exit_code
         rec["pid"] = vm_data.get("pid") or rec.get("pid")
@@ -715,7 +859,8 @@ class DetachedJobManager:
         return {
             "ok": True,
             **rec,
-            "log_text": strip_ansi(raw_log),
+            "log_text": clean_log,
+            "line_offset": line_offset,
             "next_offset_bytes": int(vm_data.get("total_size") or 0),
         }
 
@@ -730,18 +875,26 @@ class DetachedJobManager:
             auto_create=False,
             account=acct,
         )
-        outs = self._engine._execute_on_session(
-            s, _build_stop_job_code(job_id), label=f"stop-{job_id}", timeout=30.0, account=acct
+        outs = self._exec_vm(
+            s, _build_stop_job_code(job_id), label=f"stop-{job_id}", timeout=30.0, account=acct, no_history=True
         )
         text = "".join(
             str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
         )
-        rec["status"] = "stopped"
-        rec["exit_code"] = -15
-        rec["finished_at"] = datetime.now(timezone.utc).isoformat()
-        self._upsert_job(rec)
-        append_hub_log("info", "detached-job", f"stopped {job_id} on {s.name}")
-        return {"ok": True, **rec, "raw": text[:200]}
+        m = re.search(r"__COLABHUB_JOB_STOP__=(\{.*\})", text)
+        killed = True
+        if m:
+            try:
+                killed = bool(json.loads(m.group(1)).get("killed", True))
+            except ValueError:
+                pass
+        if killed:
+            rec["status"] = "stopped"
+            rec["exit_code"] = -15
+            rec["finished_at"] = datetime.now(timezone.utc).isoformat()
+            self._upsert_job(rec)
+            append_hub_log("info", "detached-job", f"stopped {job_id} on {s.name}")
+        return {"ok": killed, "killed": killed, **rec, "raw": scrub_secrets(text[:200])}
 
     def list_jobs(
         self, *, session: str = "", account: str = "", limit: int = 20

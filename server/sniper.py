@@ -208,7 +208,7 @@ def _send_macos_notification(title: str, body: str) -> None:
     try:
         safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
         safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 "osascript",
                 "-e",
@@ -217,6 +217,7 @@ def _send_macos_notification(title: str, body: str) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        threading.Thread(target=proc.wait, name="colabhub-notify-reap", daemon=True).start()
     except Exception:
         pass
 
@@ -464,9 +465,9 @@ class SniperQueueManager:
                 specs = None
         if not specs and hasattr(sess, "specs"):
             specs = getattr(sess, "specs", None)
-        if not specs and hasattr(self._engine, "inspect_runtime"):
+        if not specs and hasattr(self._engine, "probe_runtime_specs"):
             try:
-                insp = self._engine.inspect_runtime(session=sess.endpoint, account=account_id)
+                insp = self._engine.probe_runtime_specs(session=sess.endpoint, account=account_id)
                 specs = insp.get("specs") if isinstance(insp, dict) else None
             except Exception:
                 specs = None
@@ -556,8 +557,11 @@ class SniperQueueManager:
                             sess, _ = self._engine.resolve_or_create_session(
                                 session=adopted_ep, auto_create=False, account=aid
                             )
-                            if min_vram_gb > 0 and hasattr(self._engine, "inspect_runtime"):
-                                self._engine.inspect_runtime(session=adopted_ep, account=aid)
+                            if min_vram_gb > 0 and hasattr(self._engine, "probe_runtime_specs"):
+                                try:
+                                    self._engine.probe_runtime_specs(session=adopted_ep, account=aid)
+                                except Exception:
+                                    pass
                         except Exception:
                             return None, None, exc, False
             if sess is None:
@@ -619,13 +623,19 @@ class SniperQueueManager:
             round_errors: list[str] = []
             saw_429 = False
             max_retry_after: Optional[int] = None
+            rate_limited_accounts: set[str] = set()
+            abort_round = False
 
             # Strict priority order: try highest-priority hardware across accounts before falling back
             for target in targets:
+                if abort_round:
+                    break
                 hw_name = target["accelerator"]
                 for acct in acct_pool:
                     if stop_ev.is_set():
                         return
+                    if acct["id"] in rate_limited_accounts:
+                        continue
                     with self._lock:
                         if run_id != self._run_id:
                             return
@@ -682,13 +692,16 @@ class SniperQueueManager:
                     if exc is not None:
                         if _is_rate_limit_error(exc):
                             saw_429 = True
+                            rate_limited_accounts.add(acct["id"])
                             ra = _extract_retry_after_seconds(exc)
                             if ra is not None:
                                 max_retry_after = max(max_retry_after or 0, ra)
                         tag = f"{hw_name}/{acct['label']}"
                         round_errors.append(f"[{tag}] {str(exc)[:140]}")
-                        # If VRAM was rejected for a high-tier card (e.g. A100 40G < 80G), don't immediately downgrade to L4 on the same tick
-                        if rejected_vram and len(targets) == 1:
+                        # If VRAM was rejected for a high-tier card (e.g. A100 40G < 80G), end this round
+                        # instead of immediately downgrading to lower-VRAM fallback GPUs on the same tick.
+                        if rejected_vram:
+                            abort_round = True
                             break
 
             err_summary = "; ".join(round_errors[:2]) or "未获得分配"

@@ -12,8 +12,10 @@ Continues running in the MCP Server background even after the MCP App panel clos
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
+import os
 import threading
 import time
 import uuid
@@ -34,6 +36,7 @@ from settings import (
     list_registered_accounts,
     load_settings,
     log_file_path,
+    resolve_account_id,
     update_settings,
 )
 
@@ -41,6 +44,9 @@ logger = logging.getLogger("colabhub.keepalive")
 
 KEEPALIVE_INTERVAL_SECONDS = 240  # 4 minutes
 MAX_RECENT_EVENTS = 25
+MAX_LOG_FILE_BYTES = 5 * 1024 * 1024  # Rotate colabhub.log at 5 MiB
+MAX_TELEMETRY_CACHE_SIZE = 64
+_log_rotate_lock = threading.Lock()
 
 
 def append_hub_log(level: str, tag: str, message: str) -> None:
@@ -54,8 +60,15 @@ def append_hub_log(level: str, tag: str, message: str) -> None:
     line = f"[{ts}] [{level.upper()}] [{tag}] {safe_msg}\n"
     try:
         lp = log_file_path()
-        with lp.open("a", encoding="utf-8") as fh:
-            fh.write(line)
+        with _log_rotate_lock:
+            try:
+                if lp.is_file() and lp.stat().st_size >= MAX_LOG_FILE_BYTES:
+                    rotated = lp.with_suffix(".log.1")
+                    os.replace(lp, rotated)
+            except OSError:
+                pass
+            with lp.open("a", encoding="utf-8") as fh:
+                fh.write(line)
     except OSError:
         pass
 
@@ -90,17 +103,27 @@ def touch_kernel_via_websocket(
 
     ws = None
     try:
-        ws = ws_opener(
-            ws_url,
-            proxy_url=proxy_url,
-            bypass_csv=bypass_csv,
-            headers={
+        ws_kwargs: dict[str, Any] = {
+            "proxy_url": proxy_url,
+            "bypass_csv": bypass_csv,
+            "headers": {
                 "X-Colab-Runtime-Proxy-Token": proxy_token,
                 "X-Colab-Client-Agent": "colab-cli",
             },
-            timeout=timeout,
-            fallback_direct_on_error=(eff["mode"] in ("system", "auto_local")),
-        )
+            "timeout": timeout,
+            "fallback_direct_on_error": (eff["mode"] in ("system", "auto_local")),
+        }
+        fb_proxies = eff.get("fallback_proxies") or []
+        if fb_proxies:
+            try:
+                params = inspect.signature(ws_opener).parameters
+                if "fallback_proxies" in params or any(
+                    p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+                ):
+                    ws_kwargs["fallback_proxies"] = fb_proxies
+            except (TypeError, ValueError):
+                pass
+        ws = ws_opener(ws_url, **ws_kwargs)
         msg_id = str(uuid.uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()
         if is_idle:
@@ -192,10 +215,14 @@ def ping_runtime_keepalive(
     ws_result: Optional[dict[str, Any]] = None
     jupyter_status: Optional[dict[str, Any]] = None
     resources: Optional[dict[str, Any]] = None
+    k_http_ok = False
+    st_http_ok = False
+    http_err = ""
 
     try:
         k_res = sess.get(f"{base}/api/kernels", headers=headers, timeout=7.0)
         if k_res.ok:
+            k_http_ok = True
             parsed = k_res.json()
             if isinstance(parsed, list):
                 kernels = parsed
@@ -210,6 +237,8 @@ def ping_runtime_keepalive(
                     k_obj = created.json()
                     if isinstance(k_obj, dict) and k_obj.get("id"):
                         kernels = [k_obj]
+        else:
+            http_err = f"kernels HTTP {getattr(k_res, 'status_code', '?')}"
 
         try:
             r_res = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=7.0)
@@ -236,11 +265,18 @@ def ping_runtime_keepalive(
 
         st_res = sess.get(f"{base}/api/status", headers=headers, timeout=7.0)
         if st_res.ok:
+            st_http_ok = True
             st_json = st_res.json()
             if isinstance(st_json, dict):
                 jupyter_status = st_json
+        elif not http_err:
+            http_err = f"status HTTP {getattr(st_res, 'status_code', '?')}"
 
-        if endpoint:
+        http_ok = k_http_ok or st_http_ok
+        ws_ok = (ws_result is None) or bool(ws_result.get("ok"))
+        overall_ok = http_ok and ws_ok
+
+        if overall_ok and endpoint:
             mark_endpoint_active(endpoint, account_id=account_id)
 
         last_act = (jupyter_status or {}).get("last_activity")
@@ -250,12 +286,18 @@ def ping_runtime_keepalive(
             else "none"
         )
         append_hub_log(
-            "info",
+            "info" if overall_ok else "warn",
             "keepalive",
-            f"endpoint={endpoint or base} kernels={len(kernels)} ws={ws_tag} last_activity={last_act or 'n/a'}",
+            f"endpoint={endpoint or base} ok={overall_ok} kernels={len(kernels)} ws={ws_tag} last_activity={last_act or 'n/a'}",
         )
-        return {
-            "ok": True,
+        err_msg = ""
+        if not http_ok:
+            err_msg = http_err or "http_keepalive_failed"
+        elif not ws_ok:
+            err_msg = f"ws:{ws_result.get('error') or 'failed'}" if ws_result else "ws_failed"
+
+        res_dict: dict[str, Any] = {
+            "ok": overall_ok,
             "endpoint": endpoint,
             "kernels": len(kernels),
             "ws": ws_result,
@@ -263,9 +305,19 @@ def ping_runtime_keepalive(
             "resources": resources,
             "last_activity": last_act,
         }
+        if err_msg:
+            res_dict["error"] = err_msg
+        return res_dict
     except Exception as exc:
         append_hub_log("warn", "keepalive", f"endpoint={endpoint or base} failed: {exc}")
         return {"ok": False, "endpoint": endpoint, "error": str(exc)}
+    finally:
+        close_fn = getattr(sess, "close", None)
+        if callable(close_fn):
+            try:
+                close_fn()
+            except Exception:
+                pass
 
 
 class KeepAliveManager:
@@ -395,14 +447,8 @@ class KeepAliveManager:
             settings = load_settings()
             accounts = list_registered_accounts(settings)
             if account.strip():
-                low = account.strip().lower()
-                accounts = [
-                    a
-                    for a in accounts
-                    if a["id"] == low
-                    or a["email"].lower() == low
-                    or (a["label"] and a["label"].lower() == low)
-                ]
+                resolved_aid = resolve_account_id(settings, account.strip(), strict=True)
+                accounts = [a for a in accounts if a["id"] == resolved_aid]
 
             for idx, acc in enumerate(accounts):
                 if idx > 0:
@@ -437,6 +483,9 @@ class KeepAliveManager:
                                         "ws": res.get("ws"),
                                         "updated_at": datetime.now(timezone.utc).isoformat(),
                                     }
+                                    if len(self._telemetry_cache) > MAX_TELEMETRY_CACHE_SIZE:
+                                        oldest_key = next(iter(self._telemetry_cache))
+                                        self._telemetry_cache.pop(oldest_key, None)
                             else:
                                 errors.append(f"{a.endpoint}: {res.get('error')}")
                     hook = self._cost_breaker_hook

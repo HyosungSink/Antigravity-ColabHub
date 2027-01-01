@@ -31,6 +31,7 @@ from engine_utils import (
     apply_proxy_info,
     build_colab_web_url,
     build_env_prelude,
+    execute_no_history,
     format_assignment_error,
     get_endpoint_lock,
     hardware_label,
@@ -43,6 +44,7 @@ from settings import (
     get_account_settings,
     get_mutable_account_bucket,
     resolve_account_id,
+    update_settings,
 )
 
 logger = logging.getLogger("colabhub.engine.runtime")
@@ -59,27 +61,27 @@ def fetch_jupyter_telemetry(
         "X-Colab-Runtime-Proxy-Token": proxy_token,
         "X-Colab-Client-Agent": "colab-cli",
     }
-    sess = create_proxied_session()
     out: dict[str, Any] = {}
-    try:
-        st = sess.get(f"{base}/api/status", headers=headers, timeout=timeout)
-        if st.ok:
-            st_json = st.json()
-            if isinstance(st_json, dict):
-                out["jupyter_status"] = st_json
-    except Exception:
-        pass
-    try:
-        rs = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=timeout)
-        if rs.ok:
-            raw_text = rs.text.lstrip()
-            if raw_text.startswith(")]}'"):
-                raw_text = raw_text[4:].lstrip()
-            res_json = json.loads(raw_text)
-            if isinstance(res_json, dict):
-                out["resources"] = res_json
-    except Exception:
-        pass
+    with create_proxied_session() as sess:
+        try:
+            st = sess.get(f"{base}/api/status", headers=headers, timeout=timeout)
+            if st.ok:
+                st_json = st.json()
+                if isinstance(st_json, dict):
+                    out["jupyter_status"] = st_json
+        except Exception:
+            pass
+        try:
+            rs = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=timeout)
+            if rs.ok:
+                raw_text = rs.text.lstrip()
+                if raw_text.startswith(")]}'"):
+                    raw_text = raw_text[4:].lstrip()
+                res_json = json.loads(raw_text)
+                if isinstance(res_json, dict):
+                    out["resources"] = res_json
+        except Exception:
+            pass
     return out
 
 
@@ -165,11 +167,11 @@ class RuntimeManagerMixin:
         self, name: str, account_id: Optional[str] = None
     ) -> None:
         try:
-            settings = self._load_settings()
-            bucket = get_mutable_account_bucket(settings, account_id)
-            if bucket.get("active_session") != name:
+            def _mut(settings: dict[str, Any]) -> None:
+                bucket = get_mutable_account_bucket(settings, account_id)
                 bucket["active_session"] = name
-                self._save_settings(settings)
+
+            update_settings(_mut)
         except Exception as exc:
             logger.debug("Failed saving active_session setting: %s", exc)
 
@@ -197,12 +199,13 @@ class RuntimeManagerMixin:
         self, endpoint: str, specs: dict[str, Any], account_id: Optional[str] = None
     ) -> None:
         try:
-            settings = self._load_settings()
-            bucket = get_mutable_account_bucket(settings, account_id)
-            cache = dict(bucket.get("runtime_specs_cache") or {})
-            cache[endpoint] = specs
-            bucket["runtime_specs_cache"] = cache
-            self._save_settings(settings)
+            def _mut(settings: dict[str, Any]) -> None:
+                bucket = get_mutable_account_bucket(settings, account_id)
+                cache = dict(bucket.get("runtime_specs_cache") or {})
+                cache[endpoint] = specs
+                bucket["runtime_specs_cache"] = cache
+
+            update_settings(_mut)
         except Exception as exc:
             logger.debug("Failed saving runtime specs cache: %s", exc)
 
@@ -210,15 +213,17 @@ class RuntimeManagerMixin:
         self, active_endpoints: set[str], account_id: Optional[str] = None
     ) -> None:
         try:
-            settings = self._load_settings()
-            bucket = get_mutable_account_bucket(settings, account_id)
-            cache = bucket.get("runtime_specs_cache")
-            if not isinstance(cache, dict) or not cache:
+            current_cache = (get_account_settings(self._load_settings(), account_id).get("runtime_specs_cache") or {})
+            if not isinstance(current_cache, dict) or not any(ep not in active_endpoints for ep in current_cache):
                 return
-            pruned = {ep: val for ep, val in cache.items() if ep in active_endpoints}
-            if len(pruned) != len(cache):
-                bucket["runtime_specs_cache"] = pruned
-                self._save_settings(settings)
+
+            def _mut(settings: dict[str, Any]) -> None:
+                bucket = get_mutable_account_bucket(settings, account_id)
+                cache = bucket.get("runtime_specs_cache")
+                if isinstance(cache, dict) and cache:
+                    bucket["runtime_specs_cache"] = {ep: val for ep, val in cache.items() if ep in active_endpoints}
+
+            update_settings(_mut)
         except Exception as exc:
             logger.debug("Failed pruning runtime specs cache: %s", exc)
 
@@ -362,6 +367,14 @@ class RuntimeManagerMixin:
             clean_workdir = f"/content/{clean_workdir.lstrip('./')}"
         clean_startup = (startup_code or "").strip()
 
+        # Snapshot existing endpoints so uncertain 503/SSL/Proxy timeouts reconcile instead of leaking an orphan VM.
+        before_eps: Optional[set[str]] = None
+        try:
+            before_eps = {str(a.endpoint) for a in client.list_assignments() if getattr(a, "endpoint", None)}
+        except Exception:
+            before_eps = None
+
+        adopted_from_reconcile: Optional[ListedAssignment] = None
         try:
             res = client.assign(
                 uuid.uuid4(),
@@ -370,9 +383,32 @@ class RuntimeManagerMixin:
                 shape=shape,
             )
         except Exception as exc:
-            raise RuntimeError(format_assignment_error(exc, accel)) from exc
+            msg_l = str(exc or "").lower()
+            is_uncertain = any(
+                k in msg_l
+                for k in ("timeout", "timed out", "connection", "eof", "reset", "ssl", "proxy", "502", "503", "504")
+            ) or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+            if before_eps is not None and is_uncertain:
+                try:
+                    after = client.list_assignments()
+                    newly = [a for a in after if str(getattr(a, "endpoint", "")) not in before_eps]
+                    if newly:
+                        adopted_from_reconcile = newly[0]
+                        logger.warning(
+                            "Reconciled timed-out assign() -> adopting cloud VM %s instead of leaking orphan",
+                            adopted_from_reconcile.endpoint,
+                        )
+                except Exception:
+                    pass
+            if adopted_from_reconcile is None:
+                raise RuntimeError(format_assignment_error(exc, accel)) from exc
 
-        if isinstance(res, PostAssignmentResponse):
+        if adopted_from_reconcile is not None:
+            token = adopted_from_reconcile.runtime_proxy_info.token
+            url = adopted_from_reconcile.runtime_proxy_info.url
+            endpoint = adopted_from_reconcile.endpoint
+            expires_at = adopted_from_reconcile.runtime_proxy_info.expires_at()
+        elif isinstance(res, PostAssignmentResponse):
             token = res.runtime_proxy_info.token
             url = res.runtime_proxy_info.url
             endpoint = res.endpoint
@@ -382,6 +418,11 @@ class RuntimeManagerMixin:
             url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
             endpoint = res.endpoint
             expires_at = res.runtime_proxy_info.expires_at() if hasattr(res, "runtime_proxy_info") else None
+
+        store = self._state_store(aid)
+        existing_same_name = store.get(session_name)
+        if existing_same_name is not None and existing_same_name.endpoint != endpoint:
+            session_name = f"{session_name}-{uuid.uuid4().hex[:4]}"
 
         s = SessionState(
             name=session_name,
@@ -393,7 +434,6 @@ class RuntimeManagerMixin:
             accelerator=accel.value,
             machine_shape=(Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name),
         )
-        store = self._state_store(aid)
         store.add(s)
         self._set_active_session_name(s.name, account_id=aid)
 
@@ -462,9 +502,10 @@ class RuntimeManagerMixin:
                     f"os.makedirs({work_dir!r}, exist_ok=True)",
                     f"os.chdir({work_dir!r})",
                 ]
+                execute_no_history(rt, "\n".join(init_lines), silent=True, timeout=60.0)
                 if env_prelude:
-                    init_lines.append(env_prelude)
-                rt.execute_code("\n".join(init_lines), timeout=60.0)
+                    # Inject secrets silently with store_history=False so nothing hits remote IPython history.sqlite.
+                    execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
 
                 if packages:
                     s.running = f"installing({len(packages)} pkgs)"
@@ -476,17 +517,23 @@ class RuntimeManagerMixin:
                         "else [sys.executable, '-m', 'pip', 'install', '-q', *_args]\n"
                         "subprocess.run(cmd, check=True)\n"
                     )
-                    rt.execute_code(pkg_code, timeout=300.0)
+                    pkg_outs = execute_no_history(rt, pkg_code, silent=False, timeout=300.0)
+                    pkg_errs = [o for o in pkg_outs if o.get("output_type") == "error"]
+                    if pkg_errs:
+                        logger.warning("Bootstrap packages error on %s: %s", s.endpoint, pkg_errs[0].get("evalue"))
 
                 if startup_code:
                     s.running = "startup_script"
                     store.add(s)
-                    rt.execute_code(startup_code, timeout=180.0)
+                    st_outs = rt.execute_code(startup_code, timeout=180.0)
+                    st_errs = [o for o in st_outs if o.get("output_type") == "error"]
+                    if st_errs:
+                        logger.warning("Bootstrap startup_code error on %s: %s", s.endpoint, st_errs[0].get("evalue"))
 
                 if probe_specs:
                     s.running = "probing_specs"
                     store.add(s)
-                    raw_out = rt.execute_code(SPECS_PROBE_CODE, timeout=30.0)
+                    raw_out = execute_no_history(rt, SPECS_PROBE_CODE, silent=False, timeout=30.0)
                     specs = parse_specs_outputs(raw_out)
                     if specs:
                         self._save_cached_specs(s.endpoint, specs, account_id=account_id)
@@ -635,6 +682,23 @@ class RuntimeManagerMixin:
         store.add(s)
         return s
 
+    def resolve_endpoint_id(self, endpoint_or_name: str, account: str = "") -> str:
+        """Resolve a session name OR endpoint ID to the canonical Colab endpoint ID."""
+        target = (endpoint_or_name or "").strip()
+        if not target:
+            return ""
+        try:
+            aid = self._resolve_account_scope(account)
+            local_sessions = self._state_store(aid).list()
+            if target in local_sessions:
+                return str(local_sessions[target].endpoint)
+            for sess in local_sessions.values():
+                if sess.endpoint == target:
+                    return str(sess.endpoint)
+        except Exception:
+            pass
+        return target
+
     def stop_runtime(self, endpoint_or_name: str, account: str = "") -> str:
         sync_process_proxy_env()
         target = (endpoint_or_name or "").strip()
@@ -662,15 +726,22 @@ class RuntimeManagerMixin:
                     matched_session = sess
                     break
 
-        if matched_session is not None:
+        if matched_session is not None and matched_session.kernel_id and matched_session.url and matched_session.token:
             try:
-                rt = ColabRuntime(
-                    matched_session.url,
-                    matched_session.token,
-                    kernel_id=matched_session.kernel_id,
-                    session_id=matched_session.session_id,
+                del_url = urljoin(
+                    matched_session.url.rstrip("/") + "/",
+                    f"api/kernels/{matched_session.kernel_id}",
                 )
-                rt.stop(shutdown_kernel=True)
+                with create_proxied_session() as sess_http:
+                    sess_http.delete(
+                        del_url,
+                        params={"authuser": "0", "colab-runtime-proxy-token": matched_session.token},
+                        headers={
+                            "X-Colab-Runtime-Proxy-Token": matched_session.token,
+                            "X-Colab-Client-Agent": "colab-cli",
+                        },
+                        timeout=3.0,
+                    )
             except Exception:
                 pass
 
@@ -683,13 +754,14 @@ class RuntimeManagerMixin:
                 pass
 
         try:
-            settings = self._load_settings()
-            bucket = get_mutable_account_bucket(settings, aid)
-            cache = bucket.get("runtime_specs_cache")
-            if isinstance(cache, dict) and endpoint in cache:
-                del cache[endpoint]
-                bucket["runtime_specs_cache"] = cache
-                self._save_settings(settings)
+            def _prune_spec(settings: dict[str, Any]) -> None:
+                bucket = get_mutable_account_bucket(settings, aid)
+                cache = bucket.get("runtime_specs_cache")
+                if isinstance(cache, dict) and endpoint in cache:
+                    del cache[endpoint]
+                    bucket["runtime_specs_cache"] = cache
+
+            update_settings(_prune_spec)
         except Exception:
             pass
 
@@ -754,20 +826,20 @@ class RuntimeManagerMixin:
         interrupt_url = urljoin(
             s.url.rstrip("/") + "/", f"api/kernels/{s.kernel_id}/interrupt"
         )
-        sess = create_proxied_session()
-        resp = sess.post(
-            interrupt_url,
-            params={"authuser": "0", "colab-runtime-proxy-token": s.token},
-            headers={
-                "X-Colab-Runtime-Proxy-Token": s.token,
-                "X-Colab-Client-Agent": "colab-cli",
-            },
-            timeout=15,
-        )
-        if not resp.ok:
-            raise RuntimeError(
-                f"内核中断请求失败 (HTTP {resp.status_code}): {resp.text[:200]}"
+        with create_proxied_session() as sess:
+            resp = sess.post(
+                interrupt_url,
+                params={"authuser": "0", "colab-runtime-proxy-token": s.token},
+                headers={
+                    "X-Colab-Runtime-Proxy-Token": s.token,
+                    "X-Colab-Client-Agent": "colab-cli",
+                },
+                timeout=15,
             )
+            if not resp.ok:
+                raise RuntimeError(
+                    f"内核中断请求失败 (HTTP {resp.status_code}): {resp.text[:200]}"
+                )
         return {
             "ok": True,
             "session": s.name,

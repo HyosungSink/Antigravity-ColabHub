@@ -28,7 +28,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from engine_utils import hardware_label
+from engine_utils import get_endpoint_lock, hardware_label
 from keepalive import append_hub_log
 from settings import SERVER_DIR, get_data_dir, normalize_account_id
 from ssh_bridge import ensure_ssh_keypair
@@ -51,10 +51,10 @@ def _safe_alias(name: str) -> str:
 
 
 def build_control_socket_path(endpoint: str) -> Path:
-    """Return a short Unix domain socket path (<96 bytes to satisfy macOS 104-byte sun_path limit)."""
+    """Return a short Unix domain socket path (<=86 UTF-8 bytes for macOS 104-byte sun_path + OpenSSH 17-byte suffix)."""
     digest = hashlib.sha256((endpoint or "default").encode("utf-8")).hexdigest()[:12]
     preferred = get_data_dir() / "ssh" / f"cm-{digest}.sock"
-    if len(str(preferred)) <= 92:
+    if len(str(preferred).encode("utf-8")) <= 86:
         preferred.parent.mkdir(parents=True, exist_ok=True)
         try:
             os.chmod(preferred.parent, 0o700)
@@ -135,7 +135,7 @@ def upsert_ssh_config_block(
         flags=re.MULTILINE,
     )
     if pattern.search(existing):
-        updated = pattern.sub(marked, existing, count=1)
+        updated = pattern.sub(lambda _m: marked, existing, count=1)
     else:
         sep = "\n" if existing and not existing.endswith("\n") else ""
         pad = "\n" if existing.strip() else ""
@@ -215,63 +215,78 @@ class SshTunnelManager:
         priv_key, _pubkey = ensure_ssh_keypair(identity)
         control_path = build_control_socket_path(session_state.endpoint)
 
-        if not force and self._is_master_alive(control_path):
+        # Serialize master creation per endpoint so concurrent forwards never race or trigger 429
+        with get_endpoint_lock(session_state.endpoint):
+            if not force and self._is_master_alive(control_path):
+                with self._lock:
+                    self._masters[session_state.endpoint] = control_path
+                return control_path, priv_key
+
+            # Remove stale dead socket file if present
+            if control_path.exists():
+                try:
+                    control_path.unlink()
+                except OSError:
+                    pass
+
+            if force:
+                self.kill_stale_sshd(session_state, account=account)
+
+            proxy_cmd = build_proxy_command(
+                session_state.name or session_state.endpoint,
+                account=account,
+                identity=priv_key,
+                mode="proxy",
+            )
+            cmd = [
+                ssh_bin,
+                "-f",
+                "-N",
+                "-M",
+                "-S",
+                str(control_path),
+                "-o",
+                "ControlPersist=10m",
+                "-o",
+                "ExitOnForwardFailure=yes",
+                "-o",
+                "ServerAliveInterval=30",
+                "-o",
+                "ServerAliveCountMax=3",
+                "-o",
+                "StrictHostKeyChecking=no",
+                "-o",
+                "UserKnownHostsFile=/dev/null",
+                "-o",
+                "LogLevel=ERROR",
+                "-o",
+                f"ProxyCommand={proxy_cmd}",
+                "-i",
+                str(priv_key),
+                SSH_TARGET_HOST,
+            ]
+            run_kwargs: dict[str, Any] = {
+                "capture_output": True,
+                "text": True,
+                "timeout": 30,
+                "check": False,
+            }
+            if self._run_cmd is subprocess.run:
+                try:
+                    from proxy_tunnel import build_child_proxy_env
+
+                    run_kwargs["env"] = build_child_proxy_env()
+                except Exception:
+                    pass
+            proc = self._run_cmd(cmd, **run_kwargs)
+            if proc.returncode != 0:
+                err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+                raise RuntimeError(f"建立 Colab SSH ControlMaster 隧道失败：{err[:260]}")
+
             with self._lock:
                 self._masters[session_state.endpoint] = control_path
+            append_hub_log("info", "ssh", f"ControlMaster started for {session_state.name} ({control_path})")
             return control_path, priv_key
-
-        # Remove stale dead socket file if present
-        if control_path.exists():
-            try:
-                control_path.unlink()
-            except OSError:
-                pass
-
-        if force:
-            self.kill_stale_sshd(session_state, account=account)
-
-        proxy_cmd = build_proxy_command(
-            session_state.name or session_state.endpoint,
-            account=account,
-            identity=priv_key,
-            mode="proxy",
-        )
-        cmd = [
-            ssh_bin,
-            "-f",
-            "-N",
-            "-M",
-            "-S",
-            str(control_path),
-            "-o",
-            "ControlPersist=10m",
-            "-o",
-            "ExitOnForwardFailure=yes",
-            "-o",
-            "ServerAliveInterval=30",
-            "-o",
-            "ServerAliveCountMax=3",
-            "-o",
-            "StrictHostKeyChecking=no",
-            "-o",
-            "UserKnownHostsFile=/dev/null",
-            "-o",
-            "LogLevel=ERROR",
-            "-o",
-            f"ProxyCommand={proxy_cmd}",
-            "-i",
-            str(priv_key),
-            SSH_TARGET_HOST,
-        ]
-        proc = self._run_cmd(cmd, capture_output=True, text=True, timeout=30, check=False)
-        if proc.returncode != 0:
-            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
-            raise RuntimeError(f"建立 Colab SSH ControlMaster 隧道失败：{err[:260]}")
-
-        with self._lock:
-            self._masters[session_state.endpoint] = control_path
-        append_hub_log("info", "ssh", f"ControlMaster started for {session_state.name} ({control_path})")
-        return control_path, priv_key
 
     def get_ssh_config(
         self,
@@ -302,10 +317,10 @@ class SshTunnelManager:
                 f"Host {alias}",
                 "    HostName colab-runtime",
                 "    User root",
-                f"    IdentityFile {priv_key}",
+                f'    IdentityFile "{priv_key}"',
                 "    IdentitiesOnly yes",
                 "    ControlMaster auto",
-                f"    ControlPath {control_path}",
+                f'    ControlPath "{control_path}"',
                 "    ControlPersist 10m",
                 "    StrictHostKeyChecking no",
                 "    UserKnownHostsFile /dev/null",

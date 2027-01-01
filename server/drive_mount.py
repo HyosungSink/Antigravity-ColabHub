@@ -110,6 +110,7 @@ class DriveMountJob:
     confirm_event: threading.Event = field(default_factory=threading.Event, repr=False)
     cancel_event: threading.Event = field(default_factory=threading.Event, repr=False)
     done_event: threading.Event = field(default_factory=threading.Event, repr=False)
+    _runtime: Any = field(default=None, repr=False)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -153,11 +154,15 @@ class DriveMountManager:
         self._lock = threading.RLock()
         self._jobs_by_id: dict[str, DriveMountJob] = {}
         self._active_by_endpoint: dict[str, DriveMountJob] = {}
-        self._mounted_by_endpoint: dict[str, str] = {}
+        # endpoint -> (mount_path, account_id)
+        self._mounted_by_endpoint: dict[str, tuple[str, str]] = {}
 
     def get_mounted_path(self, endpoint: str) -> Optional[str]:
         with self._lock:
-            return self._mounted_by_endpoint.get(endpoint)
+            entry = self._mounted_by_endpoint.get(endpoint)
+            if isinstance(entry, tuple):
+                return entry[0]
+            return entry if isinstance(entry, str) else None
 
     def get_job_for_endpoint(self, endpoint: str) -> Optional[dict[str, Any]]:
         with self._lock:
@@ -193,11 +198,11 @@ class DriveMountManager:
             for ep, job in list(self._active_by_endpoint.items()):
                 if ep not in active_endpoints and (not scope or job.account_id == scope):
                     self.clear_endpoint(ep)
-            # Only remove mounted cache for endpoints we know disappeared in this scope
-            for ep in list(self._mounted_by_endpoint.keys()):
+            # Only remove mounted cache for endpoints belonging to this account scope
+            for ep, entry in list(self._mounted_by_endpoint.items()):
                 if ep not in active_endpoints:
-                    job = self._active_by_endpoint.get(ep)
-                    if job is None or not scope or job.account_id == scope:
+                    rec_scope = entry[1] if isinstance(entry, tuple) else ""
+                    if not scope or rec_scope == scope:
                         self._mounted_by_endpoint.pop(ep, None)
 
     def cancel_for_account(self, account_id: str) -> None:
@@ -246,6 +251,14 @@ class DriveMountManager:
                 message=f"正在向云端实例 {s.name} 请求{'原地重挂' if force_remount else '挂载'} {clean_path}…",
             )
             self._jobs_by_id[job.job_id] = job
+            if len(self._jobs_by_id) > 64:
+                finished_ids = [
+                    jid
+                    for jid, j in self._jobs_by_id.items()
+                    if j.done_event.is_set() and jid != job.job_id
+                ]
+                for old_id in finished_ids[: len(self._jobs_by_id) - 64]:
+                    self._jobs_by_id.pop(old_id, None)
             self._active_by_endpoint[s.endpoint] = job
 
         threading.Thread(
@@ -304,8 +317,9 @@ class DriveMountManager:
         m = re.search(r"__CM_DRIVE_HEAL__=(\{.*\})", text)
         probe = json.loads(m.group(1)) if m else {"status": "stale", "detail": "probe_inconclusive"}
         if probe.get("status") == "healthy":
+            aid_scope = (account or "").strip().lower()
             with self._lock:
-                self._mounted_by_endpoint[s.endpoint] = clean_path
+                self._mounted_by_endpoint[s.endpoint] = (clean_path, aid_scope)
             return {
                 "ok": True,
                 "healthy": True,
@@ -316,6 +330,9 @@ class DriveMountManager:
                 "mount_path": clean_path,
                 "message": f"Google Drive FUSE 健康正常（{clean_path}/MyDrive，{probe.get('detail', '')}），无需修复",
             }
+
+        with self._lock:
+            self._mounted_by_endpoint.pop(s.endpoint, None)
 
         remount = self.start_mount(
             session=s.name or s.endpoint,
@@ -349,6 +366,7 @@ class DriveMountManager:
             return job.to_dict()
 
     def cancel_mount(self, job_id: str = "", endpoint: str = "") -> dict[str, Any]:
+        rt_to_stop = None
         with self._lock:
             job: Optional[DriveMountJob] = None
             if job_id:
@@ -364,9 +382,17 @@ class DriveMountManager:
                 job.message = "已取消挂载 Google Drive"
                 job.finished_at = time.time()
                 job.ready_event.set()
+                job.done_event.set()
+                rt_to_stop = job._runtime
             if self._active_by_endpoint.get(job.endpoint) is job:
                 self._active_by_endpoint.pop(job.endpoint, None)
-            return job.to_dict()
+            snap = job.to_dict()
+        if rt_to_stop is not None:
+            try:
+                rt_to_stop.stop(shutdown_kernel=False)
+            except Exception:
+                pass
+        return snap
 
     def _run_mount_worker(self, job: DriveMountJob, s: Any, creds: Any) -> None:
         aid = job.account_id
@@ -400,6 +426,8 @@ class DriveMountManager:
                 on_kernel_started=on_started,
                 on_session_started=on_sess_started,
             )
+            with self._lock:
+                job._runtime = rt
 
             def drivefs_hook(deserialize_msg: dict[str, Any], wsclient: Any) -> bool:
                 content = deserialize_msg.get("content", {})
@@ -416,6 +444,46 @@ class DriveMountManager:
                     "propagate": "true",
                     "record": "false",
                 }
+
+                def _finish_propagation(headers: dict[str, str], needs_wait: bool) -> None:
+                    try:
+                        if needs_wait:
+                            confirmed = job.confirm_event.wait(timeout=self._auth_wait_timeout)
+                            if not confirmed or job.cancel_event.is_set():
+                                if not job.cancel_event.is_set():
+                                    prop_error.append("等待浏览器授权超时（超过 5 分钟），请重试")
+                                return
+
+                        with self._lock:
+                            job.status = "mounting"
+                            job.message = f"正在将 Google Drive 挂载至 {job.mount_path}…"
+
+                        prop_params = {**params, "dryrun": "false"}
+                        r_prop = auth_session.request(
+                            "POST",
+                            url,
+                            params=prop_params,
+                            headers=headers,
+                            files={"file_id": (None, "empty.ipynb")},
+                            timeout=20,
+                        )
+                        prop_status = get_status_code(r_prop)
+                        if prop_status != 200:
+                            prop_error.append(
+                                _format_propagation_error(
+                                    prop_status,
+                                    parse_propagation_response(r_prop),
+                                    job.account_email,
+                                )
+                            )
+                    except Exception as exc:
+                        prop_error.append(f"Drive 凭证交互异常：{exc}")
+                    finally:
+                        try:
+                            _send_colab_reply(wsclient, deserialize_msg, msg_id)
+                        except Exception as reply_exc:
+                            logger.debug("Failed sending colab_reply: %s", reply_exc)
+
                 try:
                     r_get = auth_session.request("GET", url, params=params, timeout=15)
                     d_get = parse_propagation_response(r_get)
@@ -426,6 +494,10 @@ class DriveMountManager:
                                 get_status_code(r_get), d_get, job.account_email
                             )
                         )
+                        try:
+                            _send_colab_reply(wsclient, deserialize_msg, msg_id)
+                        except Exception:
+                            pass
                         return True
 
                     headers = {"x-goog-colab-token": token}
@@ -447,10 +519,18 @@ class DriveMountManager:
                                     get_status_code(r_dry), d_dry, job.account_email
                                 )
                             )
+                            try:
+                                _send_colab_reply(wsclient, deserialize_msg, msg_id)
+                            except Exception:
+                                pass
                             return True
 
                         with self._lock:
                             if job.cancel_event.is_set():
+                                try:
+                                    _send_colab_reply(wsclient, deserialize_msg, msg_id)
+                                except Exception:
+                                    pass
                                 return True
                             job.status = "awaiting_auth"
                             job.auth_url = str(uri)
@@ -459,42 +539,22 @@ class DriveMountManager:
                                 "完成后回到此面板点「我已允许，完成挂载」"
                             )
                         job.ready_event.set()
+                        # Wait on a separate thread so WebSocketApp.on_message keeps pumping PING/PONG frames
+                        threading.Thread(
+                            target=_finish_propagation,
+                            args=(headers, True),
+                            name=f"colab-drive-wait-{job.job_id}",
+                            daemon=True,
+                        ).start()
+                        return True
 
-                        confirmed = job.confirm_event.wait(timeout=self._auth_wait_timeout)
-                        if not confirmed or job.cancel_event.is_set():
-                            if not job.cancel_event.is_set():
-                                prop_error.append("等待浏览器授权超时（超过 5 分钟），请重试")
-                            return True
-
-                    with self._lock:
-                        job.status = "mounting"
-                        job.message = f"正在将 Google Drive 挂载至 {job.mount_path}…"
-
-                    params["dryrun"] = "false"
-                    r_prop = auth_session.request(
-                        "POST",
-                        url,
-                        params=params,
-                        headers=headers,
-                        files={"file_id": (None, "empty.ipynb")},
-                        timeout=20,
-                    )
-                    prop_status = get_status_code(r_prop)
-                    if prop_status != 200:
-                        prop_error.append(
-                            _format_propagation_error(
-                                prop_status,
-                                parse_propagation_response(r_prop),
-                                job.account_email,
-                            )
-                        )
+                    _finish_propagation(headers, False)
                 except Exception as exc:
                     prop_error.append(f"Drive 凭证交互异常：{exc}")
-                finally:
                     try:
                         _send_colab_reply(wsclient, deserialize_msg, msg_id)
-                    except Exception as reply_exc:
-                        logger.debug("Failed sending colab_reply: %s", reply_exc)
+                    except Exception:
+                        pass
                 return True
 
             rt.colab_request_hook = drivefs_hook
@@ -568,6 +628,8 @@ class DriveMountManager:
                 self._fail_job(job, err_msg)
             finally:
                 s.running = None
+                with self._lock:
+                    job._runtime = None
                 try:
                     store.add(s)
                 except Exception:
@@ -586,7 +648,7 @@ class DriveMountManager:
             job.error = None
             job.message = message
             job.finished_at = time.time()
-            self._mounted_by_endpoint[job.endpoint] = job.mount_path
+            self._mounted_by_endpoint[job.endpoint] = (job.mount_path, job.account_id)
             if self._active_by_endpoint.get(job.endpoint) is job:
                 self._active_by_endpoint.pop(job.endpoint, None)
         if self._on_mounted is not None:

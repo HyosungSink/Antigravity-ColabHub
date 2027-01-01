@@ -1,12 +1,11 @@
 """Standalone detached local background daemon for ColabHub (P1-3).
 
-Runs independently of Antigravity / MCP Server lifecycle (`start_new_session=True`):
+Runs independently of Antigravity / MCP Server lifecycle:
 - Continues 4-minute silent WebSocket keep-alive sweeps after Antigravity closes or reloads.
 - Continues enforcing local CU Spending Cap, Balance Floor, and scheduled deadlines.
 - Continues updating the persistent CU Ledger (`cu_ledger.json`) in the background.
-- Enforces single-instance execution via non-blocking file lock (`daemon.lock`).
-- Auto-exits cleanly after `max_empty_sweeps` consecutive sweeps with 0 active runtimes
-  so no idle background process lingers unnecessarily.
+- Enforces single-instance execution via cross-platform non-blocking file lock (`daemon.lock`).
+- Auto-exits cleanly after `max_empty_sweeps` consecutive error-free sweeps with 0 active runtimes.
 """
 
 from __future__ import annotations
@@ -27,7 +26,7 @@ _SERVER_DIR = Path(__file__).resolve().parent
 if str(_SERVER_DIR) not in sys.path:
     sys.path.insert(0, str(_SERVER_DIR))
 
-from settings import atomic_write_json, get_data_dir, logs_dir, set_data_dir  # noqa: E402
+from settings import atomic_write_json, get_data_dir, load_settings, logs_dir, save_settings, set_data_dir  # noqa: E402
 
 logger = logging.getLogger("colabhub.daemon")
 
@@ -52,17 +51,65 @@ def reload_trigger_path() -> Path:
 
 
 def _is_pid_alive(pid: int) -> bool:
+    """Cross-platform PID liveness probe that handles Windows processes AND excludes POSIX zombies."""
     if pid <= 0:
         return False
+    if sys.platform == "win32":
+        try:
+            import ctypes
+
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            STILL_ACTIVE = 259
+            k32 = ctypes.windll.kernel32
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            try:
+                code = ctypes.c_ulong(0)
+                if k32.GetExitCodeProcess(handle, ctypes.byref(code)):
+                    return int(code.value) == STILL_ACTIVE
+                return False
+            finally:
+                k32.CloseHandle(handle)
+        except Exception:
+            return False
+
     try:
         os.kill(pid, 0)
-        return True
     except ProcessLookupError:
         return False
     except PermissionError:
         return True
     except (OSError, SystemError, ValueError):
         return False
+
+    # Exclude zombie ('Z') processes on Linux & macOS where os.kill(pid, 0) still succeeds.
+    proc_stat = Path(f"/proc/{pid}/stat")
+    if proc_stat.is_file():
+        try:
+            content = proc_stat.read_text(encoding="ascii", errors="ignore")
+            rparen = content.rfind(")")
+            if rparen != -1:
+                state = content[rparen + 2 : rparen + 3]
+                if state == "Z":
+                    return False
+        except OSError:
+            pass
+    elif sys.platform == "darwin":
+        try:
+            out = subprocess.run(
+                ["ps", "-o", "stat=", "-p", str(pid)],
+                capture_output=True,
+                text=True,
+                timeout=1.5,
+                check=False,
+            )
+            st = (out.stdout or "").strip()
+            if not st or st.startswith("Z"):
+                return False
+        except Exception:
+            pass
+    return True
 
 
 def get_daemon_status() -> dict[str, Any]:
@@ -85,7 +132,7 @@ def get_daemon_status() -> dict[str, Any]:
         except Exception:
             pass
 
-    if pid <= 0 and isinstance(raw_status.get("pid"), int):
+    if pid <= 0 and raw_status.get("running") and isinstance(raw_status.get("pid"), int):
         pid = int(raw_status["pid"])
 
     alive = _is_pid_alive(pid) if pid > 0 else False
@@ -105,12 +152,23 @@ def get_daemon_status() -> dict[str, Any]:
     }
 
 
-def is_daemon_alive_and_fresh(max_age_sec: float = 360.0) -> bool:
+def is_daemon_alive_and_fresh(max_age_sec: Optional[float] = None) -> bool:
     st = get_daemon_status()
     if not st["running"]:
         return False
     hb = float(st.get("last_heartbeat_epoch") or 0.0)
-    return hb > 0 and (time.time() - hb) <= max_age_sec
+    interval = max(60.0, float(st.get("interval_seconds") or DEFAULT_DAEMON_INTERVAL_SEC))
+    limit = float(max_age_sec) if max_age_sec is not None else max(360.0, interval * 1.6)
+    return hb > 0 and (time.time() - hb) <= limit
+
+
+def _child_env_preserving_external_proxy() -> dict[str, str]:
+    try:
+        from proxy_tunnel import build_child_proxy_env
+
+        return build_child_proxy_env()
+    except Exception:
+        return dict(os.environ)
 
 
 def start_detached_daemon(
@@ -118,7 +176,7 @@ def start_detached_daemon(
     interval_sec: int = DEFAULT_DAEMON_INTERVAL_SEC,
     max_empty_sweeps: int = DEFAULT_MAX_EMPTY_SWEEPS,
 ) -> dict[str, Any]:
-    """Launch the standalone detached daemon (idempotent if already running)."""
+    """Launch the standalone detached daemon (idempotent if already running; zero-zombie double-fork on POSIX)."""
     cur = get_daemon_status()
     if cur["running"]:
         return {"ok": True, "already_running": True, **cur}
@@ -127,35 +185,57 @@ def start_detached_daemon(
     data_dir.mkdir(parents=True, exist_ok=True)
     log_path = logs_dir() / "daemon.log"
     daemon_script = str((_SERVER_DIR / "daemon.py").resolve())
+    child_cmd = [
+        sys.executable,
+        daemon_script,
+        "--data-dir",
+        str(data_dir.resolve()),
+        "--interval",
+        str(max(1, int(interval_sec))),
+        "--max-empty-sweeps",
+        str(max(1, int(max_empty_sweeps))),
+    ]
+    child_env = _child_env_preserving_external_proxy()
 
-    popen_kwargs: dict[str, Any] = {
-        "stdin": subprocess.DEVNULL,
-        "close_fds": True,
-    }
+    spawned_pid: Optional[int] = None
     if sys.platform == "win32":
-        popen_kwargs["creationflags"] = (
-            getattr(subprocess, "DETACHED_PROCESS", 0)
-            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
-        )
+        with open(log_path, "a", encoding="utf-8") as log_fh:
+            proc = subprocess.Popen(
+                child_cmd,
+                stdin=subprocess.DEVNULL,
+                stdout=log_fh,
+                stderr=log_fh,
+                env=child_env,
+                creationflags=(
+                    getattr(subprocess, "DETACHED_PROCESS", 0)
+                    | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+                ),
+                close_fds=True,
+            )
+            spawned_pid = proc.pid
     else:
-        popen_kwargs["start_new_session"] = True
-
-    with open(log_path, "a", encoding="utf-8") as log_fh:
-        proc = subprocess.Popen(
-            [
-                sys.executable,
-                daemon_script,
-                "--data-dir",
-                str(data_dir.resolve()),
-                "--interval",
-                str(max(1, int(interval_sec))),
-                "--max-empty-sweeps",
-                str(max(1, int(max_empty_sweeps))),
-            ],
-            stdout=log_fh,
-            stderr=log_fh,
-            **popen_kwargs,
+        # Use a short-lived launcher subprocess that spawns the grandchild with start_new_session=True
+        # and immediately exits; we wait() the launcher so PID 1 adopts the daemon (zero zombies!).
+        launcher_code = (
+            "import json, subprocess, sys\n"
+            "cmd = json.loads(sys.argv[1])\n"
+            "log_p = sys.argv[2]\n"
+            "with open(log_p, 'a', encoding='utf-8') as lf:\n"
+            "    p = subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=lf, stderr=lf, start_new_session=True, close_fds=True)\n"
+            "    print(p.pid)\n"
         )
+        res = subprocess.run(
+            [sys.executable, "-c", launcher_code, json.dumps(child_cmd), str(log_path)],
+            capture_output=True,
+            text=True,
+            env=child_env,
+            timeout=5.0,
+            check=False,
+        )
+        try:
+            spawned_pid = int((res.stdout or "").strip().splitlines()[-1])
+        except Exception:
+            spawned_pid = None
 
     # Wait briefly for child to write pid/status
     deadline = time.monotonic() + 2.5
@@ -163,11 +243,12 @@ def start_detached_daemon(
         st = get_daemon_status()
         if st["running"]:
             return {"ok": True, "already_running": False, **st}
-        if proc.poll() is not None:
-            break
         time.sleep(0.1)
 
-    return {"ok": _is_pid_alive(proc.pid), "pid": proc.pid, **get_daemon_status()}
+    st = get_daemon_status()
+    effective_pid = st.get("pid") or spawned_pid
+    ok = bool(st["running"]) or (isinstance(effective_pid, int) and _is_pid_alive(effective_pid))
+    return {**st, "ok": ok, "pid": effective_pid}
 
 
 def stop_detached_daemon() -> dict[str, Any]:
@@ -183,6 +264,7 @@ def stop_detached_daemon() -> dict[str, Any]:
                 time.sleep(0.1)
             if _is_pid_alive(pid):
                 os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
+                time.sleep(0.15)
             stopped = True
         except OSError:
             pass
@@ -283,8 +365,6 @@ def _run_daemon_loop(
 
     pid = os.getpid()
     started_at = datetime.now(timezone.utc).isoformat()
-    daemon_pid_path().write_text(str(pid), encoding="utf-8")
-
     sweeps = 0
     empty_streak = 0
     last_error = ""
@@ -311,72 +391,128 @@ def _run_daemon_loop(
         except OSError:
             pass
 
-    _write_status(0, running=True)
-
-    # Lazy imports for real sweep mode
-    keepalive_mgr = None
-    if not dry_run:
-        from auth_adapter import create_colab_client, fetch_raw_ccu_info
-        from colab_engine import ColabEngine
-        from cu_ledger import CuLedgerManager
-        from engine_utils import hardware_label
-        from keepalive import KeepAliveManager
-        from proxy_tunnel import sync_process_proxy_env
-        from watchdog import WatchdogManager
-
-        sync_process_proxy_env()
-        eng = ColabEngine(get_data_dir)
-        wd_mgr = WatchdogManager(engine=eng)
-        ledger_mgr = CuLedgerManager()
-        keepalive_mgr = KeepAliveManager(interval_seconds=interval_sec)
-
-        def _hook(account_id: str, creds: Any, assignments: list[Any]) -> None:
-            try:
-                sess, _cl = create_colab_client(creds, account_id=account_id)
-                raw_ccu = fetch_raw_ccu_info(
-                    sess, timeout=6.0, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
-                )
-                usage_d = {
-                    "balance": raw_ccu.get("currentBalance"),
-                    "rate_hourly": raw_ccu.get("consumptionRateHourly"),
-                }
-                items = [
-                    {
-                        "endpoint": a.endpoint,
-                        "name": a.endpoint,
-                        "hardware": hardware_label(a.accelerator.value),
-                        "rate_hourly": (
-                            float(raw_ccu.get("consumptionRateHourly")) / max(1, len(assignments))
-                            if isinstance(raw_ccu.get("consumptionRateHourly"), (int, float))
-                            else None
-                        ),
-                    }
-                    for a in assignments
-                ]
-                ledger_mgr.record_heartbeat(items, usage_d, account_id=account_id)
-                wd_eval = wd_mgr.evaluate_cost_breakers(items, usage_d, account_id=account_id)
-                for trig in wd_eval.get("triggered") or []:
-                    if trig.get("stopped"):
-                        ledger_mgr.close_runtime(
-                            str(trig.get("endpoint") or ""),
-                            stop_reason="cost_breaker",
-                            balance_val=usage_d.get("balance"),
-                        )
-            except Exception as exc:
-                logger.debug("Daemon cost/ledger hook error: %s", exc)
-
-        keepalive_mgr.set_cost_breaker_hook(_hook)
-
     try:
+        daemon_pid_path().write_text(str(pid), encoding="utf-8")
+        _write_status(0, running=True)
+
+        keepalive_mgr = None
+        if not dry_run:
+            from auth_adapter import (
+                create_colab_client,
+                fetch_raw_ccu_info,
+                load_credentials_for_account,
+                load_credentials_silent,
+            )
+            from colab_engine import ColabEngine
+            from cu_ledger import CuLedgerManager
+            from detached_jobs import DetachedJobManager
+            from engine_utils import hardware_label
+            from keepalive import KeepAliveManager
+            from proxy_tunnel import sync_process_proxy_env
+            from runtime_manager import fetch_jupyter_telemetry, parse_colab_resources_to_specs
+            from watchdog import WatchdogManager
+
+            sync_process_proxy_env()
+            eng = ColabEngine(
+                get_credentials=load_credentials_silent,
+                get_data_dir=get_data_dir,
+                load_settings=load_settings,
+                save_settings=save_settings,
+                get_credentials_for_account=load_credentials_for_account,
+            )
+            wd_mgr = WatchdogManager(engine=eng)
+            ledger_mgr = CuLedgerManager()
+            jobs_mgr = DetachedJobManager(engine=eng)
+            keepalive_mgr = KeepAliveManager(interval_seconds=interval_sec)
+
+            def _hook(account_id: str, creds: Any, assignments: list[Any]) -> None:
+                try:
+                    sess, _cl = create_colab_client(creds, account_id=account_id)
+                    raw_ccu = fetch_raw_ccu_info(
+                        sess, timeout=6.0, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
+                    )
+                    usage_d = {
+                        "balance": raw_ccu.get("currentBalance"),
+                        "rate_hourly": raw_ccu.get("consumptionRateHourly"),
+                    }
+                    total_rate = (
+                        float(raw_ccu["consumptionRateHourly"])
+                        if isinstance(raw_ccu.get("consumptionRateHourly"), (int, float))
+                        else None
+                    )
+                    non_cpu_count = sum(
+                        1 for a in assignments if hardware_label(a.accelerator.value) != "CPU"
+                    )
+                    items: list[dict[str, Any]] = []
+                    for a in assignments:
+                        hw = hardware_label(a.accelerator.value)
+                        # Attribute burn rate fairly: don't assign half an H100's rate to a free/cheap CPU VM.
+                        if total_rate is not None:
+                            if non_cpu_count > 0:
+                                est_rate = (
+                                    total_rate / non_cpu_count if hw != "CPU" else 0.0
+                                )
+                            else:
+                                est_rate = total_rate / max(1, len(assignments))
+                        else:
+                            est_rate = None
+
+                        specs = None
+                        kernel_status = None
+                        rpi = getattr(a, "runtime_proxy_info", None)
+                        if rpi and getattr(rpi, "url", None) and getattr(rpi, "token", None):
+                            telem = fetch_jupyter_telemetry(rpi.url, rpi.token, timeout=3.0)
+                            specs = parse_colab_resources_to_specs(telem.get("resources") or {}) or None
+                            jst = telem.get("jupyter_status") or {}
+                            if isinstance(jst.get("execution_state"), str):
+                                kernel_status = jst["execution_state"]
+
+                        items.append(
+                            {
+                                "endpoint": a.endpoint,
+                                "name": a.endpoint,
+                                "hardware": hw,
+                                "rate_hourly": est_rate,
+                                "specs": specs,
+                                "kernel_status": kernel_status,
+                            }
+                        )
+
+                    active_job_eps = {
+                        str(j.get("endpoint") or "")
+                        for j in jobs_mgr.list_jobs(account=account_id, limit=20)
+                        if j.get("status") == "running"
+                    }
+                    ledger_mgr.record_heartbeat(
+                        items,
+                        usage_d,
+                        account_id=account_id,
+                        active_job_endpoints=active_job_eps,
+                    )
+                    res = wd_mgr.evaluate_cost_breakers(items, usage_d, account_id=account_id)
+                    for trig in res.get("triggered") or []:
+                        if trig.get("stopped"):
+                            ledger_mgr.close_runtime(
+                                str(trig.get("endpoint") or ""),
+                                stop_reason="cost_breaker",
+                                balance_val=usage_d.get("balance"),
+                            )
+                except Exception as exc:
+                    logger.debug("Daemon cost-breaker hook skipped for %s: %s", account_id, exc)
+
+            keepalive_mgr.set_cost_breaker_hook(_hook)
+
         while not stop_requested["flag"]:
             active_cnt = 0
+            had_sweep_error = False
             try:
                 if dry_run:
                     sweeps += 1
                     active_cnt = 0
+                    last_error = ""
                 else:
                     assert keepalive_mgr is not None
-                    keep_on = keepalive_mgr.is_enabled()
+                    keep_on = bool(keepalive_mgr.is_enabled())
                     res = keepalive_mgr.run_sweep(
                         reason="daemon",
                         skip_keepalive=not keep_on,
@@ -384,14 +520,17 @@ def _run_daemon_loop(
                     sweeps += 1
                     active_cnt = int(res.get("active_runtimes") or 0)
                     errs = res.get("errors") or []
+                    had_sweep_error = bool(errs)
                     last_error = "; ".join(str(e) for e in errs[:2]) if errs else ""
             except Exception as exc:
                 sweeps += 1
+                had_sweep_error = True
                 last_error = str(exc)[:200]
 
-            if active_cnt == 0:
+            # Do NOT count transient network/proxy errors toward idle auto-exit streak.
+            if active_cnt == 0 and not had_sweep_error:
                 empty_streak += 1
-            else:
+            elif active_cnt > 0:
                 empty_streak = 0
 
             _write_status(active_cnt, running=True)
@@ -400,10 +539,14 @@ def _run_daemon_loop(
                 exit_reason = f"auto_exit_idle_{empty_streak}_sweeps"
                 break
 
-            # Interruptible sleep so SIGTERM responds promptly
             sleep_until = time.monotonic() + float(interval_sec)
             while not stop_requested["flag"] and time.monotonic() < sleep_until:
                 time.sleep(min(0.5, max(0.05, sleep_until - time.monotonic())))
+    except Exception as exc:
+        last_error = str(exc)[:200]
+        exit_reason = f"crash:{type(exc).__name__}"
+        logger.exception("Standalone daemon crashed: %s", exc)
+        return 1
     finally:
         _write_status(0, running=False, reason=exit_reason)
         try:

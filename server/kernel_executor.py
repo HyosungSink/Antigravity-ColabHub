@@ -4,9 +4,10 @@ from __future__ import annotations
 
 import base64
 import logging
+import os
 import time
 import uuid
-from datetime import datetime
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
@@ -25,6 +26,7 @@ from engine_utils import (
     TITLE_REGEX,
     build_colab_web_url,
     build_env_prelude,
+    execute_no_history,
     get_endpoint_lock,
     hardware_label,
     strip_ansi,
@@ -138,6 +140,8 @@ class KernelExecutorMixin:
         timeout: Optional[float] = 180.0,
         output_hook: Optional[Callable[[dict[str, Any]], None]] = None,
         account: str = "",
+        env_prelude: str = "",
+        no_history: bool = False,
     ) -> list[dict[str, Any]]:
         """Execute code on a SessionState with automatic kernel-loss self-healing."""
         sync_process_proxy_env()
@@ -145,6 +149,9 @@ class KernelExecutorMixin:
         store = self._state_store(aid)  # type: ignore[attr-defined]
         lock = get_endpoint_lock(s.endpoint)
         with lock:
+            fresh_s = store.get(s.name)
+            if fresh_s is not None and fresh_s.endpoint == s.endpoint:
+                s = fresh_s
             s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
 
             def _run_once(is_retry: bool) -> list[dict[str, Any]]:
@@ -171,14 +178,22 @@ class KernelExecutorMixin:
                 s.last_execution = (
                     label,
                     None,
-                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    datetime.now(timezone.utc).isoformat(),
                 )
                 store.add(s)
                 try:
                     if was_fresh:
-                        rt.execute_code(
+                        execute_no_history(
+                            rt,
                             "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                            silent=True,
                             timeout=60.0,
+                        )
+                    if env_prelude:
+                        execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
+                    if no_history and output_hook is None:
+                        return execute_no_history(
+                            rt, code, silent=False, timeout=timeout or 180.0
                         )
                     return rt.execute_code(
                         code, output_hook=output_hook, timeout=timeout
@@ -236,7 +251,7 @@ class KernelExecutorMixin:
         if not source_code.strip():
             raise ValueError("请提供要执行的 code 或 file_path")
 
-        full_code = build_env_prelude(merge_vault_env(env)) + source_code
+        env_prelude = build_env_prelude(merge_vault_env(env))
         t0 = time.monotonic()
         s, was_created = self.resolve_or_create_session(  # type: ignore[attr-defined]
             session=session,
@@ -255,11 +270,12 @@ class KernelExecutorMixin:
         try:
             raw_outputs = self._execute_on_session(
                 s,
-                full_code,
+                source_code,
                 label=label,
                 timeout=None if timeout <= 0 else float(timeout),
                 output_hook=output_hook,
                 account=account,
+                env_prelude=env_prelude,
             )
             extracted = self._extract_outputs(
                 raw_outputs,
@@ -272,6 +288,9 @@ class KernelExecutorMixin:
                 try:
                     self.stop_runtime(s.endpoint, account=account)  # type: ignore[attr-defined]
                     stopped_after = True
+                    cb = getattr(self, "_on_auto_stop", None)
+                    if callable(cb):
+                        cb(s.endpoint, account)
                 except Exception as exc:
                     logger.warning("auto_stop failed for %s: %s", s.endpoint, exc)
 
@@ -306,14 +325,15 @@ class KernelExecutorMixin:
             raise ValueError("请提供要执行的 Shell 命令")
 
         wrapper_code = (
-            "import json as _cm_json, os as _cm_os, subprocess as _cm_sub, sys as _cm_sys\n"
+            "import os as _cm_os, subprocess as _cm_sub, sys as _cm_sys\n"
             f"_cm_cwd = {cwd!r} or _cm_os.getcwd()\n"
-            f"_cm_proc = _cm_sub.run(['bash', '-lc', {cmd!r}], cwd=_cm_cwd, capture_output=True, text=True)\n"
-            "if _cm_proc.stdout:\n"
-            "    _cm_sys.stdout.write(_cm_proc.stdout)\n"
-            "if _cm_proc.stderr:\n"
-            "    _cm_sys.stderr.write(_cm_proc.stderr)\n"
-            "print(f'\\n__COLAB_EXIT_CODE__={_cm_proc.returncode}')\n"
+            f"_cm_proc = _cm_sub.Popen(['bash', '-lc', {cmd!r}], cwd=_cm_cwd, stdout=_cm_sub.PIPE, stderr=_cm_sub.STDOUT, text=True, errors='replace', bufsize=1)\n"
+            "assert _cm_proc.stdout is not None\n"
+            "for _cm_line in _cm_proc.stdout:\n"
+            "    _cm_sys.stdout.write(_cm_line)\n"
+            "    _cm_sys.stdout.flush()\n"
+            "_cm_rc = _cm_proc.wait()\n"
+            "print(f'\\n__COLAB_EXIT_CODE__={_cm_rc}')\n"
         )
 
         res = self.run_code(
@@ -380,6 +400,7 @@ class KernelExecutorMixin:
         else:
             selected = code_cells
 
+        sync_process_proxy_env()
         t0 = time.monotonic()
         aid = self._resolve_account_scope(account)  # type: ignore[attr-defined]
         s, was_created = self.resolve_or_create_session(  # type: ignore[attr-defined]
@@ -390,15 +411,32 @@ class KernelExecutorMixin:
             account=account,
         )
 
+        env_prelude = build_env_prelude(merge_vault_env())
         cell_reports: list[dict[str, Any]] = []
         overall_ok = True
         stopped_after = False
         exec_count = 0
 
+        def _scrub_nb_data(data_obj: Any) -> Any:
+            if not isinstance(data_obj, dict):
+                return data_obj
+            cleaned: dict[str, Any] = {}
+            for mime, val in data_obj.items():
+                if isinstance(val, str):
+                    cleaned[mime] = scrub_secrets(val)
+                elif isinstance(val, list):
+                    cleaned[mime] = [scrub_secrets(x) if isinstance(x, str) else x for x in val]
+                else:
+                    cleaned[mime] = val
+            return cleaned
+
         store = self._state_store(aid)  # type: ignore[attr-defined]
         lock = get_endpoint_lock(s.endpoint)
         try:
             with lock:
+                fresh_s = store.get(s.name)
+                if fresh_s is not None and fresh_s.endpoint == s.endpoint:
+                    s = fresh_s
                 s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
                 was_fresh = not bool(s.kernel_id)
 
@@ -421,10 +459,14 @@ class KernelExecutorMixin:
                 )
                 try:
                     if was_fresh:
-                        rt.execute_code(
+                        execute_no_history(
+                            rt,
                             "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                            silent=True,
                             timeout=60.0,
                         )
+                    if env_prelude:
+                        execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
 
                     for cell_idx, cell in selected:
                         src = cell.source or ""
@@ -438,7 +480,7 @@ class KernelExecutorMixin:
                         s.last_execution = (
                             label,
                             title or None,
-                            datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                            datetime.now(timezone.utc).isoformat(),
                         )
                         store.add(s)
 
@@ -464,10 +506,14 @@ class KernelExecutorMixin:
                                     on_kernel_started=on_started,
                                     on_session_started=on_sess_started,
                                 )
-                                rt.execute_code(
+                                execute_no_history(
+                                    rt,
                                     "import os; os.makedirs('/content', exist_ok=True); os.chdir('/content')",
+                                    silent=True,
                                     timeout=60.0,
                                 )
+                                if env_prelude:
+                                    execute_no_history(rt, env_prelude, silent=True, timeout=30.0)
                                 raw_outputs = rt.execute_code(
                                     src,
                                     timeout=None if timeout <= 0 else float(timeout),
@@ -484,7 +530,7 @@ class KernelExecutorMixin:
                                     new_output(
                                         output_type="stream",
                                         name=out.get("name", "stdout"),
-                                        text=out.get("text", ""),
+                                        text=scrub_secrets(str(out.get("text", ""))),
                                     )
                                 )
                             elif "data" in out:
@@ -495,19 +541,23 @@ class KernelExecutorMixin:
                                 )
                                 kwargs: dict[str, Any] = {
                                     "output_type": nb_otype,
-                                    "data": out["data"],
+                                    "data": _scrub_nb_data(out["data"]),
                                     "metadata": out.get("metadata", {}),
                                 }
                                 if nb_otype == "execute_result":
                                     kwargs["execution_count"] = exec_count
                                 cell.outputs.append(new_output(**kwargs))
                             elif otype == "error":
+                                raw_tb = out.get("traceback") or []
+                                scrubbed_tb = [
+                                    scrub_secrets(str(line)) for line in raw_tb
+                                ]
                                 cell.outputs.append(
                                     new_output(
                                         output_type="error",
                                         ename=out.get("ename", "Error"),
-                                        evalue=out.get("evalue", ""),
-                                        traceback=out.get("traceback", []),
+                                        evalue=scrub_secrets(str(out.get("evalue", ""))),
+                                        traceback=scrubbed_tb,
                                     )
                                 )
 
@@ -543,14 +593,29 @@ class KernelExecutorMixin:
                 out_file = nb_path
             else:
                 out_file = nb_path.with_name(f"{nb_path.stem}_output.ipynb")
-            out_file.parent.mkdir(parents=True, exist_ok=True)
-            with out_file.open("w", encoding="utf-8") as f:
-                nbformat.write(nb, f)
+            if exec_count > 0:
+                out_file.parent.mkdir(parents=True, exist_ok=True)
+                tmp_nb = out_file.parent / f".{out_file.name}.{os.getpid()}.tmp"
+                try:
+                    with tmp_nb.open("w", encoding="utf-8") as f:
+                        nbformat.write(nb, f)
+                        f.flush()
+                    os.replace(tmp_nb, out_file)
+                except Exception:
+                    try:
+                        if tmp_nb.exists():
+                            tmp_nb.unlink()
+                    except OSError:
+                        pass
+                    raise
 
             if auto_stop:
                 try:
                     self.stop_runtime(s.endpoint, account=account)  # type: ignore[attr-defined]
                     stopped_after = True
+                    cb = getattr(self, "_on_auto_stop", None)
+                    if callable(cb):
+                        cb(s.endpoint, account)
                 except Exception as exc:
                     logger.warning("auto_stop failed for %s: %s", s.endpoint, exc)
 

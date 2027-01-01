@@ -124,19 +124,19 @@ class ConsoleJobManager:
                 if job.status == "starting":
                     job.status = "running"
                 if otype == "stream":
-                    text = scrub_secrets(strip_ansi(str(out.get("text") or "")))
+                    text = strip_ansi(str(out.get("text") or ""))
                     if out.get("name") == "stderr":
-                        job.stderr = _append_capped(job.stderr, text)
+                        job.stderr = scrub_secrets(_append_capped(job.stderr, text))
                     else:
-                        job.stdout = _append_capped(job.stdout, text)
+                        job.stdout = scrub_secrets(_append_capped(job.stdout, text))
                 elif "data" in out:
                     data = out.get("data") or {}
                     plain = data.get("text/plain")
                     if isinstance(plain, list):
                         plain = "".join(plain)
                     if plain:
-                        job.display = _append_capped(
-                            job.display, scrub_secrets(strip_ansi(str(plain))) + "\n"
+                        job.display = scrub_secrets(
+                            _append_capped(job.display, strip_ansi(str(plain)) + "\n")
                         )
                 elif otype == "error":
                     tb = [scrub_secrets(strip_ansi(line)) for line in (out.get("traceback") or [])]
@@ -182,9 +182,10 @@ class ConsoleJobManager:
                     else:
                         job.status = "done" if res.get("ok") else "error"
             except Exception as exc:
-                logger.warning("Console job %s failed: %s", job.job_id, exc)
+                safe_err = scrub_secrets(str(exc))
+                logger.warning("Console job %s failed: %s", job.job_id, safe_err)
                 with self._lock:
-                    job.error_message = str(exc)
+                    job.error_message = safe_err
                     job.finished_at = time.monotonic()
                     job.status = "interrupted" if job.interrupt_requested else "error"
             finally:

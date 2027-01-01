@@ -19,6 +19,7 @@ Provides a complete closed-loop safety net alongside the 4-minute keep-alive dae
 from __future__ import annotations
 
 import base64
+import inspect
 import json
 import logging
 import re
@@ -33,8 +34,11 @@ from keepalive import append_hub_log
 from settings import (
     DEFAULT_KEEP_DEST_DIR,
     collect_preferences,
+    get_account_settings,
+    get_mutable_account_bucket,
     load_settings,
     normalize_account_id,
+    resolve_account_id,
     update_settings,
 )
 
@@ -80,18 +84,41 @@ def load_state() -> dict:
         return {}
 
 
+def _is_pid_live(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rparen = raw.rfind(")")
+            if rparen >= 0:
+                state = raw[rparen + 1 :].lstrip().split(" ", 1)[0]
+                if state in ("Z", "X", "x"):
+                    return False
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
 def has_active_detached_job(now: float) -> bool:
     if not JOBS_DIR.is_dir():
         return False
     for job_dir in JOBS_DIR.iterdir():
         if not job_dir.is_dir():
             continue
+        if (job_dir / "exit_code").is_file():
+            continue
         pid_file = job_dir / "pid"
         if pid_file.is_file():
             try:
                 pid = int(pid_file.read_text(encoding="utf-8").strip())
-                os.kill(pid, 0)
-                return True
+                if _is_pid_live(pid):
+                    return True
             except Exception:
                 pass
         eta_file = job_dir / "eta_until"
@@ -196,7 +223,17 @@ def sync_keep_paths(state: dict) -> list[str]:
         dst = target_dir / src.name
         try:
             if shutil.which("rsync"):
-                subprocess.run(["rsync", "-a", str(src), str(target_dir) + "/"], timeout=180, check=False)
+                res = subprocess.run(
+                    ["rsync", "-a", str(src), str(target_dir) + "/"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+                if res.returncode != 0:
+                    err_txt = (res.stderr or res.stdout or f"rc={res.returncode}").strip()[:200]
+                    log(f"Keep Plan rsync failed for {src}: {err_txt}")
+                    continue
             elif src.is_dir():
                 shutil.copytree(src, dst, dirs_exist_ok=True)
             else:
@@ -256,6 +293,7 @@ def main() -> None:
     PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
     log(f"ColabHub VM watchdog started (pid={os.getpid()})")
     last_active = time.time()
+    prev_idle_stop_min = 0
 
     while True:
         state = load_state()
@@ -270,11 +308,22 @@ def main() -> None:
             return
 
         idle_stop_min = int(state.get("idle_stop_minutes") or 0)
+        if idle_stop_min > 0 and prev_idle_stop_min <= 0:
+            # Reset idle timer when idle_stop_minutes is freshly enabled
+            last_active = now
+        prev_idle_stop_min = idle_stop_min
+
         if idle_stop_min > 0:
             gpu_thresh = int(state.get("gpu_idle_threshold_pct") or 5)
             gpu_u = max_gpu_utilization()
             if gpu_u >= 0:
-                busy = has_active_detached_job(now) or (gpu_u >= gpu_thresh)
+                busy = (
+                    has_active_detached_job(now)
+                    or (gpu_u >= gpu_thresh)
+                    or has_busy_jupyter_kernel()
+                )
+                if not busy:
+                    busy = cpu_utilization_pct() >= 25.0
             else:
                 # CPU-only VM fallback: check detached jobs, busy Jupyter kernel, or >=15% CPU load
                 busy = has_active_detached_job(now) or has_busy_jupyter_kernel() or (cpu_utilization_pct() >= 15.0)
@@ -298,7 +347,7 @@ def _send_macos_notification(title: str, body: str) -> None:
     try:
         safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
         safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
-        subprocess.Popen(
+        proc = subprocess.Popen(
             [
                 "osascript",
                 "-e",
@@ -307,6 +356,7 @@ def _send_macos_notification(title: str, body: str) -> None:
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
         )
+        threading.Thread(target=proc.wait, name="colabhub-notify-reap", daemon=True).start()
     except Exception:
         pass
 
@@ -346,7 +396,7 @@ def normalize_keep_dest_dir(raw: str = "") -> str:
 
 
 def build_deploy_watchdog_code(state_payload: dict[str, Any]) -> str:
-    """Build safe Python snippet to deploy/update and start the detached VM watchdog."""
+    """Build safe Python snippet to deploy/update and start the detached VM watchdog (double-forked)."""
     script_b64 = base64.b64encode(VM_WATCHDOG_SCRIPT.encode("utf-8")).decode("ascii")
     state_b64 = base64.b64encode(
         json.dumps(state_payload, ensure_ascii=False, indent=2).encode("utf-8")
@@ -367,30 +417,58 @@ _state_tmp = _wd_dir / "state.json.tmp"
 _state_tmp.write_bytes(base64.b64decode("{state_b64}"))
 os.replace(_state_tmp, _state)
 
+def _pid_is_live(_p):
+    if _p <= 0:
+        return False
+    _sp = Path(f"/proc/{{_p}}/stat")
+    if _sp.is_file():
+        try:
+            _raw = _sp.read_text(encoding="utf-8", errors="replace")
+            _rp = _raw.rfind(")")
+            if _rp >= 0 and _raw[_rp + 1 :].lstrip().split(" ", 1)[0] in ("Z", "X", "x"):
+                return False
+        except OSError:
+            pass
+    try:
+        os.kill(_p, 0)
+        return True
+    except OSError:
+        return False
+
 _alive_pid = None
 if _pid_f.is_file():
     try:
         _p = int(_pid_f.read_text(encoding="utf-8").strip())
-        os.kill(_p, 0)
-        _alive_pid = _p
+        if _pid_is_live(_p):
+            _alive_pid = _p
     except Exception:
         _alive_pid = None
 
 _enabled = bool(json.loads(_state.read_text(encoding="utf-8")).get("enabled", True))
 if _enabled and _alive_pid is None:
-    _fh = open(_log_f, "a", encoding="utf-8")
-    _proc = subprocess.Popen(
-        [sys.executable, str(_script)],
-        stdin=subprocess.DEVNULL,
-        stdout=_fh,
-        stderr=_fh,
-        start_new_session=True,
-        close_fds=True,
+    _launcher = (
+        "import subprocess, sys; "
+        "fh = open(sys.argv[2], 'a', encoding='utf-8'); "
+        "p = subprocess.Popen([sys.executable, sys.argv[1]], stdin=subprocess.DEVNULL, "
+        "stdout=fh, stderr=fh, start_new_session=True, close_fds=True); "
+        "print(p.pid)"
     )
-    _alive_pid = _proc.pid
+    _res = subprocess.run(
+        [sys.executable, "-c", _launcher, str(_script), str(_log_f)],
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=15,
+    )
+    _pid_txt = (_res.stdout or "").strip().splitlines()[-1].strip()
+    _alive_pid = int(_pid_txt) if _pid_txt.isdigit() else None
 elif (not _enabled) and _alive_pid is not None:
     try:
         os.kill(_alive_pid, signal.SIGTERM)
+    except Exception:
+        pass
+    try:
+        _pid_f.unlink(missing_ok=True)
     except Exception:
         pass
     _alive_pid = None
@@ -428,7 +506,10 @@ if _paths and (not _dest.startswith("/content/drive") or Path("/content/drive/My
             continue
         try:
             if shutil.which("rsync"):
-                subprocess.run(["rsync", "-a", str(_src), str(_target) + "/"], timeout=120, check=False)
+                _r = subprocess.run(["rsync", "-a", str(_src), str(_target) + "/"], capture_output=True, text=True, timeout=120, check=False)
+                if _r.returncode != 0:
+                    _errors.append(f"{{_src}}: rsync rc={{_r.returncode}} {{(_r.stderr or _r.stdout or '').strip()[:120]}}")
+                    continue
             elif _src.is_dir():
                 shutil.copytree(_src, _target / _src.name, dirs_exist_ok=True)
             else:
@@ -455,7 +536,46 @@ class WatchdogManager:
         self._events: list[dict[str, Any]] = []
         # Track first-seen timestamp & starting balance per active endpoint for Spending Cap math
         self._runtime_baselines: dict[str, dict[str, Any]] = {}
-        self._tripped_endpoints: set[str] = set()
+        # endpoint -> account_id scope
+        self._tripped_endpoints: dict[str, str] = {}
+
+    def _exec_vm(
+        self,
+        session_state: Any,
+        code: str,
+        *,
+        label: str,
+        timeout: float,
+        account: str = "",
+    ) -> list[dict[str, Any]]:
+        fn = self._engine._execute_on_session
+        try:
+            params = inspect.signature(fn).parameters
+            if "no_history" in params or any(
+                p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+            ):
+                return fn(
+                    session_state,
+                    code,
+                    label=label,
+                    timeout=timeout,
+                    account=account,
+                    no_history=True,
+                )
+        except (TypeError, ValueError):
+            pass
+        return fn(session_state, code, label=label, timeout=timeout, account=account)
+
+    @staticmethod
+    def _get_balance_floor(settings: dict[str, Any], account_id: str = "") -> float:
+        acct_cfg = get_account_settings(settings, account_id)
+        if "balance_floor_cu" in acct_cfg:
+            raw = acct_cfg.get("balance_floor_cu")
+        else:
+            raw = settings.get("balance_floor_cu")
+        if isinstance(raw, (int, float)) and 0.0 <= float(raw) <= 100000.0:
+            return round(float(raw), 2)
+        return 0.0
 
     def _record_event(self, message: str, level: str = "info") -> None:
         ev = {
@@ -491,7 +611,7 @@ class WatchdogManager:
             return
         with self._lock:
             self._runtime_baselines.pop(ep, None)
-            self._tripped_endpoints.discard(ep)
+            self._tripped_endpoints.pop(ep, None)
         try:
             self._save_policy(ep, None)
         except OSError:
@@ -505,7 +625,7 @@ class WatchdogManager:
         account: str = "",
     ) -> dict[str, Any]:
         code = build_deploy_watchdog_code(policy)
-        raw_outputs = self._engine._execute_on_session(
+        raw_outputs = self._exec_vm(
             session_state,
             code,
             label="watchdog-deploy",
@@ -541,13 +661,21 @@ class WatchdogManager:
     ) -> dict[str, Any]:
         """Configure cloud-side VM watchdog and/or account cost circuit breakers."""
         now = now_ts if now_ts is not None else time.time()
+        settings_now = load_settings()
+        acct_scope = (
+            resolve_account_id(settings_now, account)
+            or normalize_account_id(account)
+        )
 
-        # Update global/account balance floor if provided
+        # Update account-scoped balance floor if provided (falls back to top-level when no accounts exist)
         if balance_floor_cu is not None:
             floor_val = round(max(0.0, min(100000.0, float(balance_floor_cu))), 2)
 
             def _mut_floor(s: dict[str, Any]) -> None:
-                s["balance_floor_cu"] = floor_val
+                bucket = get_mutable_account_bucket(s, acct_scope)
+                bucket["balance_floor_cu"] = floor_val
+                if not s.get("accounts"):
+                    s["balance_floor_cu"] = floor_val
 
             update_settings(_mut_floor)
             self._record_event(
@@ -569,7 +697,7 @@ class WatchdogManager:
             )
         )
         if not has_runtime_cfg and not (session or "").strip():
-            return {"ok": True, **self.get_status()}
+            return {"ok": True, **self.get_status(account_id=acct_scope)}
 
         s, _ = self._engine.resolve_or_create_session(
             session=session, auto_create=False, account=account
@@ -608,13 +736,19 @@ class WatchdogManager:
             else str(existing.get("keep_local_dir") or prefs.get("default_keep_local_dir") or "").strip()
         )
 
-        deadline_epoch = (now + max_min * 60.0) if max_min > 0 else 0.0
+        if max_runtime_minutes is not None:
+            deadline_epoch = (now + max_min * 60.0) if max_min > 0 else 0.0
+        else:
+            existing_dl = float(existing.get("deadline_epoch") or 0.0)
+            deadline_epoch = existing_dl if (max_min > 0 and existing_dl > 0) else (
+                (now + max_min * 60.0) if max_min > 0 else 0.0
+            )
         enabled = bool(max_min > 0 or idle_min > 0 or cap_cu > 0)
 
         policy: dict[str, Any] = {
             "endpoint": s.endpoint,
             "session": s.name,
-            "account_id": normalize_account_id(account),
+            "account_id": acct_scope,
             "enabled": enabled,
             "max_runtime_minutes": max_min,
             "deadline_epoch": deadline_epoch,
@@ -639,13 +773,15 @@ class WatchdogManager:
 
         self._save_policy(s.endpoint, policy if enabled else None)
         with self._lock:
-            self._tripped_endpoints.discard(s.endpoint)
+            self._tripped_endpoints.pop(s.endpoint, None)
             if s.endpoint not in self._runtime_baselines:
                 self._runtime_baselines[s.endpoint] = {
+                    "account_id": acct_scope,
                     "started_ts": now,
                     "start_balance": None,
                     "last_ts": now,
                     "estimated_spent_cu": 0.0,
+                    "had_concurrent_siblings": False,
                 }
 
         parts = []
@@ -666,7 +802,7 @@ class WatchdogManager:
             "endpoint": s.endpoint,
             "policy": self._format_policy_view(policy, now=now),
             "vm": vm_result,
-            **self.get_status(now_ts=now),
+            **self.get_status(now_ts=now, account_id=acct_scope),
         }
 
     def extend(
@@ -778,7 +914,7 @@ class WatchdogManager:
                     session=session_name or endpoint, auto_create=False, account=account_id
                 )
                 code = build_keep_plan_sync_code(keep_paths, keep_dest_dir, s.name)
-                outs = self._engine._execute_on_session(
+                outs = self._exec_vm(
                     s, code, label="keep-plan-sync", timeout=90.0, account=account_id
                 )
                 text = "".join(
@@ -829,9 +965,10 @@ class WatchdogManager:
         """Annotate assignments with watchdog status & enforce Spending Cap / Balance Floor hard stops."""
         now = now_ts if now_ts is not None else time.time()
         settings = load_settings()
+        scope = normalize_account_id(account_id)
         prefs = collect_preferences(settings)
         policies = self._load_policies()
-        balance_floor = float(prefs.get("balance_floor_cu") or 0.0)
+        balance_floor = self._get_balance_floor(settings, scope)
         default_cap = float(prefs.get("default_spending_cap_cu") or 0.0)
         default_keep_paths = normalize_keep_paths(prefs.get("default_keep_paths") or "")
         default_keep_dest = str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
@@ -842,11 +979,18 @@ class WatchdogManager:
         balance_val = float(balance) if has_balance else None
 
         active_eps = {str(a.get("endpoint") or "") for a in assignments_data}
+        has_concurrent = len(active_eps) > 1
         with self._lock:
-            for ep in list(self._runtime_baselines.keys()):
+            for ep, base_rec in list(self._runtime_baselines.items()):
+                rec_scope = normalize_account_id(base_rec.get("account_id"))
+                if rec_scope != scope:
+                    continue
                 if ep not in active_eps:
                     self._runtime_baselines.pop(ep, None)
-                    self._tripped_endpoints.discard(ep)
+                    self._tripped_endpoints.pop(ep, None)
+            for ep, trip_scope in list(self._tripped_endpoints.items()):
+                if trip_scope == scope and ep not in active_eps:
+                    self._tripped_endpoints.pop(ep, None)
 
         triggered: list[dict[str, Any]] = []
         do_stop = stop_fn or (lambda ep, aid: self._engine.stop_runtime(ep, account=aid))
@@ -865,13 +1009,19 @@ class WatchdogManager:
                 base = self._runtime_baselines.get(ep)
                 if base is None:
                     base = {
+                        "account_id": scope,
                         "started_ts": now,
                         "start_balance": balance_val,
                         "last_ts": now,
                         "estimated_spent_cu": 0.0,
+                        "had_concurrent_siblings": has_concurrent,
                     }
                     self._runtime_baselines[ep] = base
                 else:
+                    if scope:
+                        base["account_id"] = scope
+                    if has_concurrent:
+                        base["had_concurrent_siblings"] = True
                     if base.get("start_balance") is None and balance_val is not None:
                         base["start_balance"] = balance_val
                     dt_hr = max(0.0, (now - float(base.get("last_ts") or now)) / 3600.0)
@@ -881,6 +1031,7 @@ class WatchdogManager:
                 est_spent = float(base["estimated_spent_cu"])
                 if (
                     len(assignments_data) == 1
+                    and not base.get("had_concurrent_siblings")
                     and balance_val is not None
                     and base.get("start_balance") is not None
                 ):
@@ -933,7 +1084,7 @@ class WatchdogManager:
 
             if reason:
                 with self._lock:
-                    self._tripped_endpoints.add(ep)
+                    self._tripped_endpoints[ep] = scope
                 synced = self._run_keep_plan_best_effort(
                     ep, sess_name, keep_paths, keep_dest, account_id, keep_local_dir=keep_local
                 )
@@ -951,7 +1102,7 @@ class WatchdogManager:
                     err_msg = f"[{sess_name}/{hw}] {reason}，自动停机执行失败：{exc}"
                     self._record_event(err_msg, "error")
                     with self._lock:
-                        self._tripped_endpoints.discard(ep)
+                        self._tripped_endpoints.pop(ep, None)
                     triggered.append(
                         {"endpoint": ep, "session": sess_name, "reason": reason, "stopped": False, "error": str(exc)}
                     )
@@ -980,9 +1131,10 @@ class WatchdogManager:
             "vm_pid": pol.get("vm_pid"),
         }
 
-    def get_status(self, *, now_ts: Optional[float] = None) -> dict[str, Any]:
+    def get_status(self, *, now_ts: Optional[float] = None, account_id: str = "") -> dict[str, Any]:
         now = now_ts if now_ts is not None else time.time()
-        prefs = collect_preferences(load_settings())
+        settings = load_settings()
+        prefs = collect_preferences(settings)
         policies = self._load_policies()
         active_views = {
             ep: self._format_policy_view(p, now=now)
@@ -992,7 +1144,7 @@ class WatchdogManager:
         with self._lock:
             events = list(self._events[:15])
         return {
-            "balance_floor_cu": float(prefs.get("balance_floor_cu") or 0.0),
+            "balance_floor_cu": self._get_balance_floor(settings, account_id),
             "default_spending_cap_cu": float(prefs.get("default_spending_cap_cu") or 0.0),
             "default_keep_paths": str(prefs.get("default_keep_paths") or ""),
             "default_keep_dest_dir": str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
