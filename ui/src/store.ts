@@ -180,6 +180,35 @@ export const state: AppState = {
   filesLastDownloaded: null,
   confirmingDeleteFile: null,
   deletingFile: null,
+
+  uiLocale: "zh",
+  publicApiBusy: false,
+  publicApiTosUrl: null,
+  settingsApiBackendDraft: "auto",
+  settingsQuietEnabledDraft: false,
+  settingsQuietStartDraft: "02:00",
+  settingsQuietEndDraft: "07:00",
+  settingsHotPoolDraft: true,
+  settingsRsyncThresholdDraft: 16,
+
+  editorPath: null,
+  editorSession: null,
+  editorContent: "",
+  editorOriginalContent: "",
+  editorSha256: "",
+  editorLoading: false,
+  editorSaving: false,
+  editorError: null,
+  editorConflict: false,
+
+  showTerminal: false,
+  terminalId: null,
+  terminalSession: null,
+  terminalOpening: false,
+  terminalConnected: false,
+  terminalError: null,
+
+  leaseBusyEndpoint: null,
 };
 
 export function escapeHtml(value: unknown): string {

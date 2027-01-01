@@ -1,6 +1,8 @@
 # 界面说明
 
-ColabHub 通过 MCP App（`ui://colabhub/dashboard.html`）在 Antigravity 里展示交互面板，跟随宿主深浅色主题。面板分为三个主标签页和一个设置抽屉。
+ColabHub 通过 MCP App（`ui://colabhub/dashboard.html`）在 Antigravity 里展示交互面板，跟随宿主深浅色主题，并支持顶栏 `中文 / EN` 实时切换。面板分为三个主标签页和一个设置抽屉。
+
+![ColabHub 监控与实例面板](/screenshots/dashboard-overview.png)
 
 ## 概览
 

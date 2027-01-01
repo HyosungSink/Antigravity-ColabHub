@@ -3,8 +3,11 @@ import {
   applyDocumentTheme,
   applyHostStyleVariables,
 } from "@modelcontextprotocol/ext-apps";
+import { FitAddon } from "@xterm/addon-fit";
+import { Terminal } from "@xterm/xterm";
 
 import { ICONS } from "./constants.js";
+import { setLocale, t } from "./i18n.js";
 import {
   buildCombinedOutput,
   escapeHtml,
@@ -28,7 +31,382 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.2.0" }, {});
+const app = new App({ name: "ColabHub", version: "1.3.0" }, {});
+
+// Persistent xterm.js instance + host element preserved across full dashboard re-renders
+let xtermInstance: Terminal | null = null;
+let xtermFitAddon: FitAddon | null = null;
+let xtermHostEl: HTMLDivElement | null = null;
+let xtermResizeObserver: ResizeObserver | null = null;
+let terminalPollRunning = false;
+let terminalPollEpoch = 0;
+
+function ensureXtermInstance(): { term: Terminal; fit: FitAddon; host: HTMLDivElement } {
+  if (!xtermInstance || !xtermFitAddon || !xtermHostEl) {
+    xtermHostEl = document.createElement("div");
+    xtermHostEl.style.width = "100%";
+    xtermHostEl.style.height = "100%";
+    xtermInstance = new Terminal({
+      cursorBlink: true,
+      fontSize: 12,
+      fontFamily: "Menlo, Monaco, 'SFMono-Regular', 'JetBrains Mono', monospace",
+      theme: {
+        background: "#111318",
+        foreground: "#e6edf3",
+        cursor: "#f9ab00",
+      },
+      scrollback: 3000,
+    });
+    xtermFitAddon = new FitAddon();
+    xtermInstance.loadAddon(xtermFitAddon);
+    xtermInstance.open(xtermHostEl);
+
+    xtermInstance.onData((data) => {
+      if (!state.terminalId || !state.terminalConnected) return;
+      const tid = state.terminalId;
+      void app
+        .callServerTool({
+          name: "app_terminal",
+          arguments: { action: "write", term_id: tid, data },
+        })
+        .then((res) => {
+          const sc: any = res.structuredContent;
+          if (sc?.output && xtermInstance) {
+            xtermInstance.write(String(sc.output));
+          }
+          if (sc?.closed) {
+            state.terminalConnected = false;
+            state.terminalId = null;
+            terminalPollEpoch++;
+            render();
+          }
+        })
+        .catch(() => {});
+    });
+
+    xtermInstance.onResize(({ cols, rows }) => {
+      if (!state.terminalId || !state.terminalConnected) return;
+      void app
+        .callServerTool({
+          name: "app_terminal",
+          arguments: { action: "resize", term_id: state.terminalId, cols, rows },
+        })
+        .catch(() => {});
+    });
+  }
+  return { term: xtermInstance, fit: xtermFitAddon, host: xtermHostEl };
+}
+
+function attachXtermToDom() {
+  if (!state.showTerminal) return;
+  const mount = document.getElementById("xterm-mount");
+  if (!mount) return;
+  const { fit, host } = ensureXtermInstance();
+  if (host.parentElement !== mount) {
+    mount.innerHTML = "";
+    mount.appendChild(host);
+  }
+  try {
+    fit.fit();
+  } catch {}
+  if (xtermResizeObserver) {
+    xtermResizeObserver.disconnect();
+  }
+  if (typeof ResizeObserver !== "undefined") {
+    xtermResizeObserver = new ResizeObserver(() => {
+      try {
+        xtermFitAddon?.fit();
+      } catch {}
+    });
+    xtermResizeObserver.observe(mount);
+  }
+}
+
+async function startTerminalPollLoop(termId: string) {
+  if (terminalPollRunning) return;
+  const myEpoch = ++terminalPollEpoch;
+  terminalPollRunning = true;
+  try {
+    while (
+      myEpoch === terminalPollEpoch &&
+      state.terminalConnected &&
+      state.terminalId === termId &&
+      state.showTerminal
+    ) {
+      const res = await app.callServerTool({
+        name: "app_terminal",
+        arguments: { action: "poll", term_id: termId, wait_ms: 350 },
+      });
+      if (myEpoch !== terminalPollEpoch) break;
+      const sc: any = res.structuredContent;
+      if (sc?.output && xtermInstance) {
+        xtermInstance.write(String(sc.output));
+      }
+      if (res.isError || sc?.closed) {
+        state.terminalConnected = false;
+        state.terminalId = null;
+        if (xtermInstance) {
+          xtermInstance.write(
+            `\r\n\x1b[33m[ColabHub SSH PTY closed${sc?.exit_code != null ? ` (exit ${sc.exit_code})` : ""}]\x1b[0m\r\n`
+          );
+        }
+        render();
+        break;
+      }
+    }
+  } catch {
+    if (myEpoch === terminalPollEpoch) {
+      state.terminalConnected = false;
+      render();
+    }
+  } finally {
+    terminalPollRunning = false;
+  }
+}
+
+async function handleOpenTerminal(sessionOverride?: string) {
+  if (state.terminalOpening) return;
+  const targetSession = sessionOverride || getActiveFileSession();
+  if (!targetSession) {
+    showToast(t("请先创建或选择一个运行中的实例", "Select or create a running runtime first"), "error");
+    return;
+  }
+  state.showTerminal = true;
+  state.terminalOpening = true;
+  state.terminalError = null;
+  state.terminalSession = targetSession;
+  render();
+  const { term, fit } = ensureXtermInstance();
+  try {
+    fit.fit();
+  } catch {}
+  try {
+    const res = await app.callServerTool({
+      name: "app_terminal",
+      arguments: {
+        action: "open",
+        session: targetSession,
+        cols: term.cols || 100,
+        rows: term.rows || 26,
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false || !sc?.term_id) {
+      state.terminalError = sc?.error || t("启动 SSH 终端失败", "Failed to open SSH terminal");
+      state.terminalConnected = false;
+    } else {
+      state.terminalId = String(sc.term_id);
+      state.terminalSession = String(sc.session || targetSession);
+      state.terminalConnected = true;
+      state.terminalError = null;
+      if (!sc.reused) {
+        term.reset();
+        term.write(`\x1b[36m[ColabHub] Connected to ${state.terminalSession} via ControlMaster SSH...\x1b[0m\r\n`);
+      }
+      void startTerminalPollLoop(state.terminalId);
+      term.focus();
+    }
+  } catch (err: any) {
+    state.terminalError = `${t("启动终端失败", "Terminal error")}: ${err?.message || err}`;
+    state.terminalConnected = false;
+  } finally {
+    state.terminalOpening = false;
+    render();
+  }
+}
+
+async function handleCloseTerminal() {
+  terminalPollEpoch++;
+  const tid = state.terminalId;
+  state.terminalId = null;
+  state.terminalConnected = false;
+  state.showTerminal = false;
+  render();
+  if (tid) {
+    try {
+      await app.callServerTool({
+        name: "app_terminal",
+        arguments: { action: "close", term_id: tid },
+      });
+    } catch {}
+  }
+}
+
+async function handleToggleLocale() {
+  const nextLoc = state.uiLocale === "en" ? "zh" : "en";
+  state.uiLocale = nextLoc;
+  setLocale(nextLoc);
+  render();
+  try {
+    await app.callServerTool({
+      name: "app_settings",
+      arguments: { action: "save", ui_locale: nextLoc },
+    });
+  } catch {}
+}
+
+async function handlePublicApiAction(action: "init_quota_project" | "check_specs" | "set_backend") {
+  if (state.publicApiBusy) return;
+  state.publicApiBusy = true;
+  state.publicApiTosUrl = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_public_api",
+      arguments: { action, backend: state.settingsApiBackendDraft },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      if (sc?.code === "TOS_NOT_ACCEPTED" && sc?.tos_url) {
+        state.publicApiTosUrl = String(sc.tos_url);
+      }
+      showToast(sc?.error || t("Public API 操作失败", "Public API action failed"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("Public API 操作失败", "Public API error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.publicApiBusy = false;
+    render();
+  }
+}
+
+async function handleCancelPendingShutdown(sessionOrEp: string, ep: string) {
+  state.watchdogBusyEndpoint = ep;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_watchdog",
+      arguments: { action: "cancel_shutdown", session: sessionOrEp, snooze_minutes: 30 },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("取消关机失败", "Failed to cancel shutdown"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("取消关机失败", "Cancel shutdown error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.watchdogBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleGpuLeaseAction(
+  action: "acquire" | "release",
+  endpoint: string,
+  sessionName = ""
+) {
+  if (state.leaseBusyEndpoint) return;
+  state.leaseBusyEndpoint = endpoint;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_gpu_lease",
+      arguments:
+        action === "acquire"
+          ? {
+              action: "acquire",
+              endpoint_or_name: sessionName || endpoint,
+              owner: "dashboard-user",
+              note: "Locked from ColabHub dashboard",
+              ttl_minutes: 120,
+            }
+          : {
+              action: "release",
+              endpoint_or_name: endpoint,
+              force: true,
+            },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("租约操作失败", "Lease action failed"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("租约操作失败", "Lease error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.leaseBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleOpenFileEditor(remotePath: string) {
+  const targetSession = state.filesSession || getActiveFileSession();
+  if (!targetSession) return;
+  state.editorPath = remotePath;
+  state.editorSession = targetSession;
+  state.editorLoading = true;
+  state.editorError = null;
+  state.editorConflict = false;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_file_editor",
+      arguments: { action: "read", remote_path: remotePath, session: targetSession },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      state.editorError = sc?.error || t("读取文件失败", "Failed to read file");
+      state.editorContent = "";
+      state.editorOriginalContent = "";
+      state.editorSha256 = "";
+    } else {
+      state.editorContent = String(sc.content ?? "");
+      state.editorOriginalContent = state.editorContent;
+      state.editorSha256 = String(sc.sha256 || "");
+      state.editorError = null;
+    }
+  } catch (err: any) {
+    state.editorError = `${t("读取文件失败", "Read error")}: ${err?.message || err}`;
+  } finally {
+    state.editorLoading = false;
+    render();
+  }
+}
+
+async function handleSaveFileEditor(force = false) {
+  if (!state.editorPath || state.editorSaving) return;
+  const targetSession = state.editorSession || state.filesSession || getActiveFileSession();
+  if (!targetSession) return;
+  state.editorSaving = true;
+  state.editorError = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_file_editor",
+      arguments: {
+        action: "write",
+        remote_path: state.editorPath,
+        content: state.editorContent,
+        expected_sha256: state.editorSha256,
+        force,
+        session: targetSession,
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (sc?.conflict) {
+      state.editorConflict = true;
+      state.editorError = sc.error || t("远端文件已被修改（SHA-256 冲突）", "Remote file modified (SHA-256 conflict)");
+    } else if (res.isError || sc?.ok === false) {
+      state.editorError = sc?.error || t("保存文件失败", "Failed to save file");
+    } else {
+      state.editorConflict = false;
+      state.editorError = null;
+      state.editorSha256 = String(sc.sha256 || "");
+      state.editorOriginalContent = state.editorContent;
+      showToast(`${t("已保存", "Saved")} ${state.editorPath}`, "success");
+    }
+  } catch (err: any) {
+    state.editorError = `${t("保存失败", "Save error")}: ${err?.message || err}`;
+  } finally {
+    state.editorSaving = false;
+    render();
+  }
+}
 
 function showToast(msg: string, type: "info" | "error" | "success" = "info") {
   state.toastMessage = msg;
@@ -257,6 +635,10 @@ function syncPreferencesFromSnapshot(snap: Snapshot) {
     state.pollIntervalSeconds = prefs.poll_interval_seconds;
     syncPolling();
   }
+  if (prefs.ui_locale && (prefs.ui_locale === "zh" || prefs.ui_locale === "en")) {
+    state.uiLocale = prefs.ui_locale;
+    setLocale(prefs.ui_locale);
+  }
   if (!state.prefsInitialized) {
     state.prefsInitialized = true;
     state.createHwDraft = prefs.default_accelerator || "CPU";
@@ -291,6 +673,14 @@ function openSettingsDrawer() {
     prefs?.default_keep_dest_dir || "/content/drive/MyDrive/colabhub_keep";
   state.settingsKeepLocalDirDraft = prefs?.default_keep_local_dir ?? "";
   state.settingsHistoryLimitDraft = prefs?.console_history_limit ?? 10;
+  state.settingsApiBackendDraft =
+    prefs?.api_backend === "public" || prefs?.api_backend === "tunnel" ? prefs.api_backend : "auto";
+  state.settingsQuietEnabledDraft = Boolean(prefs?.quiet_hours_enabled ?? false);
+  state.settingsQuietStartDraft = prefs?.quiet_hours_start || "02:00";
+  state.settingsQuietEndDraft = prefs?.quiet_hours_end || "07:00";
+  state.settingsHotPoolDraft = prefs?.hot_pool_focus ?? true;
+  state.settingsRsyncThresholdDraft = prefs?.rsync_threshold_mb ?? 16;
+  state.publicApiTosUrl = null;
   state.proxyEnabledDraft = proxy?.proxy_enabled ?? prefs?.proxy_enabled ?? false;
   state.proxyUrlDraft = proxy?.proxy_url ?? "";
   state.proxyFallbackDraft = proxy?.proxy_fallback_urls ?? "";
@@ -497,6 +887,12 @@ async function handleSaveSettings(
       args.default_keep_dest_dir = state.settingsKeepDestDraft.trim();
       args.default_keep_local_dir = state.settingsKeepLocalDirDraft.trim();
       args.console_history_limit = Math.round(state.settingsHistoryLimitDraft);
+      args.api_backend = state.settingsApiBackendDraft;
+      args.quiet_hours_enabled = state.settingsQuietEnabledDraft;
+      args.quiet_hours_start = state.settingsQuietStartDraft.trim();
+      args.quiet_hours_end = state.settingsQuietEndDraft.trim();
+      args.hot_pool_focus = state.settingsHotPoolDraft;
+      args.rsync_threshold_mb = Math.max(1, Math.min(1024, Math.round(Number(state.settingsRsyncThresholdDraft || 16))));
     }
 
     const res = await app.callServerTool({
@@ -1962,7 +2358,8 @@ async function handleDownloadRemoteFile(remotePath: string) {
       showToast(sc?.error || "下载云端文件失败", "error");
     } else {
       state.filesLastDownloaded = sc?.local_path || null;
-      showToast(`已下载到 ${sc?.local_path || "本机 Downloads 目录"}`, "success");
+      const trTag = sc?.transport === "rsync" ? " (SSH rsync)" : "";
+      showToast(`${t("已下载到", "Downloaded to")} ${sc?.local_path || "Downloads"}${trTag}`, "success");
     }
   } catch (err: any) {
     showToast(`下载失败: ${err?.message || err}`, "error");
@@ -2039,14 +2436,14 @@ function render() {
     snap?.update?.has_update && !snap?.update?.dismissed
   );
 
-  let headerStatusHtml = `<span class="pill pill-muted">连接中...</span>`;
+  let headerStatusHtml = `<span class="pill pill-muted">${escapeHtml(t("连接中...", "Connecting..."))}</span>`;
   if (snap) {
     if (!auth) {
-      headerStatusHtml = `<span class="pill pill-warn">未授权</span>`;
+      headerStatusHtml = `<span class="pill pill-warn">${escapeHtml(t("未授权", "Signed Out"))}</span>`;
     } else if (rate > 0 || activeCount > 0) {
-      headerStatusHtml = `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${activeCount} 台运行 · ${rate.toFixed(2)}/hr</span>`;
+      headerStatusHtml = `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${activeCount} ${escapeHtml(t("台运行", "active"))} · ${rate.toFixed(2)}/hr</span>`;
     } else {
-      headerStatusHtml = `<span class="pill pill-ok"><span class="pulse-dot pulse-ok"></span>直连就绪</span>`;
+      headerStatusHtml = `<span class="pill pill-ok"><span class="pulse-dot pulse-ok"></span>${escapeHtml(t("直连就绪", "Ready"))}</span>`;
     }
   }
 
@@ -2061,7 +2458,7 @@ function render() {
           class="tab-btn ${state.activeTab === "overview" ? "tab-active" : ""}"
         >
           ${ICONS.server}
-          <span>监控与实例</span>
+          <span>${escapeHtml(t("监控与实例", "Overview"))}</span>
           ${activeCount > 0 ? `<span class="tab-badge">${activeCount}</span>` : ""}
         </button>
         <button
@@ -2071,7 +2468,7 @@ function render() {
           class="tab-btn ${state.activeTab === "sniper" ? "tab-active" : ""}"
         >
           ${ICONS.chip}
-          <span>排队抢卡</span>
+          <span>${escapeHtml(t("排队抢卡", "GPU Sniper"))}</span>
           ${
             snap?.sniper?.running || snap?.web_sniper?.watching || snap?.web_sniper?.paused_human
               ? `<span class="pulse-dot pulse-warn"></span>`
@@ -2085,8 +2482,8 @@ function render() {
           class="tab-btn ${state.activeTab === "console" ? "tab-active" : ""}"
         >
           ${ICONS.terminal}
-          <span>直连控制台</span>
-          ${state.consoleRunning ? `<span class="pulse-dot pulse-warn"></span>` : ""}
+          <span>${escapeHtml(t("控制台与终端", "Console & SSH"))}</span>
+          ${state.consoleRunning || state.terminalConnected ? `<span class="pulse-dot pulse-warn"></span>` : ""}
         </button>
       </nav>
     `
@@ -2117,15 +2514,18 @@ function render() {
               <span class="brand-title">ColabHub</span>
               ${headerStatusHtml}
             </div>
-            <div class="brand-sub">同步于 <span id="sync-time-label">${formatLocalTime(snap?.updated_at)}</span></div>
+            <div class="brand-sub">${escapeHtml(t("同步于", "Synced"))} <span id="sync-time-label">${formatLocalTime(snap?.updated_at)}</span></div>
           </div>
         </div>
         <div class="controls">
           ${renderAccountTrigger(snap)}
-          <button id="btn-refresh" class="btn btn-secondary btn-sm ${state.isRefreshing ? "is-spinning" : ""}" ${state.isRefreshing ? "disabled" : ""} title="立即刷新">
+          <button id="btn-toggle-locale" class="btn btn-secondary btn-sm locale-btn" title="${escapeHtml(t("切换界面语言 (中文 / EN)", "Switch UI Language (EN / 中文)"))}">
+            ${state.uiLocale === "en" ? "中文" : "EN"}
+          </button>
+          <button id="btn-refresh" class="btn btn-secondary btn-sm ${state.isRefreshing ? "is-spinning" : ""}" ${state.isRefreshing ? "disabled" : ""} title="${escapeHtml(t("立即刷新", "Refresh now"))}">
             ${ICONS.refresh}
           </button>
-          <button id="btn-settings" class="btn btn-secondary btn-sm btn-icon-rel ${state.showSettings ? "btn-settings-active" : ""}" title="插件设置与更新检查">
+          <button id="btn-settings" class="btn btn-secondary btn-sm btn-icon-rel ${state.showSettings ? "btn-settings-active" : ""}" title="${escapeHtml(t("插件设置与更新检查", "Settings & updates"))}">
             ${ICONS.gear}
             ${hasVisibleUpdate ? `<span class="update-dot" aria-label="有新版本"></span>` : ""}
           </button>
@@ -2161,6 +2561,7 @@ function render() {
   `;
 
   bindEvents();
+  attachXtermToDom();
 
   const nextPre = document.getElementById("console-live-pre");
   if (nextPre) {
@@ -2176,6 +2577,119 @@ function render() {
 function bindEvents() {
   const root = document.getElementById("app");
   if (!root) return;
+
+  document.getElementById("btn-toggle-locale")?.addEventListener("click", () => {
+    void handleToggleLocale();
+  });
+  document.getElementById("btn-pubapi-init")?.addEventListener("click", () => {
+    void handlePublicApiAction("init_quota_project");
+  });
+  document.getElementById("btn-pubapi-specs")?.addEventListener("click", () => {
+    void handlePublicApiAction("check_specs");
+  });
+  document.getElementById("btn-open-gcp-tos")?.addEventListener("click", () => {
+    if (state.publicApiTosUrl) void openExternalLink(state.publicApiTosUrl, "gcp_tos");
+  });
+  document.getElementById("set-api-backend")?.addEventListener("change", (e) => {
+    const v = (e.target as HTMLSelectElement).value;
+    if (v === "auto" || v === "public" || v === "tunnel") {
+      state.settingsApiBackendDraft = v;
+    }
+  });
+  document.getElementById("set-quiet-enabled")?.addEventListener("change", (e) => {
+    state.settingsQuietEnabledDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("set-quiet-start")?.addEventListener("input", (e) => {
+    state.settingsQuietStartDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("set-quiet-end")?.addEventListener("input", (e) => {
+    state.settingsQuietEndDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("set-hot-pool")?.addEventListener("change", (e) => {
+    state.settingsHotPoolDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("set-rsync-mb")?.addEventListener("input", (e) => {
+    state.settingsRsyncThresholdDraft = Number((e.target as HTMLInputElement).value || 16);
+  });
+
+  // 60s Pre-Shutdown Cancel Buffer
+  root.querySelectorAll<HTMLButtonElement>("[data-cancel-shutdown]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.cancelShutdown;
+      const ep = btn.dataset.cancelEp || target || "";
+      if (target) void handleCancelPendingShutdown(target, ep);
+    });
+  });
+
+  // Multi-Agent GPU Leases
+  root.querySelectorAll<HTMLButtonElement>("[data-lease-acquire]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ep = btn.dataset.leaseAcquire;
+      const sess = btn.dataset.leaseSession || ep || "";
+      if (ep) void handleGpuLeaseAction("acquire", ep, sess);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-lease-release]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ep = btn.dataset.leaseRelease;
+      if (ep) void handleGpuLeaseAction("release", ep);
+    });
+  });
+
+  // Embedded xterm.js SSH Terminal
+  root.querySelectorAll<HTMLButtonElement>("[data-open-terminal]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.openTerminal;
+      if (key) {
+        state.consoleTarget = `session:${key}`;
+        state.activeTab = "console";
+        void handleOpenTerminal(key);
+      }
+    });
+  });
+  document.getElementById("btn-term-open")?.addEventListener("click", () => {
+    void handleOpenTerminal();
+  });
+  document.getElementById("btn-term-close")?.addEventListener("click", () => {
+    void handleCloseTerminal();
+  });
+  document.getElementById("btn-term-clear")?.addEventListener("click", () => {
+    xtermInstance?.clear();
+  });
+  document.getElementById("btn-term-ctrlc")?.addEventListener("click", () => {
+    if (state.terminalId && state.terminalConnected) {
+      void app.callServerTool({
+        name: "app_terminal",
+        arguments: { action: "write", term_id: state.terminalId, data: "\x03" },
+      });
+    }
+  });
+
+  // Inline Remote Text File Viewer / Editor
+  root.querySelectorAll<HTMLButtonElement>("[data-edit-file]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const rp = btn.dataset.editFile;
+      if (rp) void handleOpenFileEditor(rp);
+    });
+  });
+  document.getElementById("file-editor-textarea")?.addEventListener("input", (e) => {
+    state.editorContent = (e.target as HTMLTextAreaElement).value;
+  });
+  document.getElementById("btn-editor-reload")?.addEventListener("click", () => {
+    if (state.editorPath) void handleOpenFileEditor(state.editorPath);
+  });
+  document.getElementById("btn-editor-save")?.addEventListener("click", () => {
+    void handleSaveFileEditor(false);
+  });
+  document.getElementById("btn-editor-force-save")?.addEventListener("click", () => {
+    void handleSaveFileEditor(true);
+  });
+  document.getElementById("btn-editor-close")?.addEventListener("click", () => {
+    state.editorPath = null;
+    state.editorError = null;
+    state.editorConflict = false;
+    render();
+  });
 
   document.getElementById("btn-account-switcher")?.addEventListener("click", () => {
     state.showAccountDrawer = !state.showAccountDrawer;
@@ -3297,6 +3811,16 @@ app.onteardown = async () => {
     state.sniperPollTimer = null;
   }
   stopConsolePolling();
+  terminalPollEpoch++;
+  if (state.terminalId) {
+    const tid = state.terminalId;
+    state.terminalId = null;
+    void app.callServerTool({ name: "app_terminal", arguments: { action: "close", term_id: tid } }).catch(() => {});
+  }
+  if (xtermResizeObserver) {
+    xtermResizeObserver.disconnect();
+    xtermResizeObserver = null;
+  }
   if (state.toastTimer !== null) {
     window.clearTimeout(state.toastTimer);
     state.toastTimer = null;
@@ -3314,6 +3838,11 @@ async function init() {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
+  if (ctx?.locale && !state.prefsInitialized) {
+    const det = setLocale(ctx.locale);
+    state.uiLocale = det;
+    render();
+  }
   syncPolling();
 }
 

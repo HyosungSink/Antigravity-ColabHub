@@ -96,8 +96,82 @@ export interface DriveMountJobInfo {
   finished: boolean;
 }
 
+export interface GpuLeaseInfo {
+  endpoint: string;
+  runtime_name?: string;
+  session: string;
+  account_id?: string;
+  hardware?: string;
+  owner: string;
+  state: "in_use" | "ready" | string;
+  shard_index: number;
+  shard_total: number;
+  note?: string;
+  ttl_minutes?: number;
+  remaining_minutes?: number | null;
+  expires_at?: string;
+}
+
+export interface PublicApiInfo {
+  account_id: string;
+  quota_project_id: string;
+  colab_api_enabled: boolean;
+  ready: boolean;
+  api_backend: "auto" | "public" | "tunnel" | string;
+  tos_url: string;
+  eligible_specs_count: number;
+  eligible_specs?: Array<{
+    variant: string;
+    accelerator: string;
+    shape: string;
+    high_mem: boolean;
+    eligible: boolean;
+  }>;
+}
+
+export interface HeatmapCell {
+  hour: number;
+  attempts: number;
+  hits: number;
+  rate: number;
+}
+
+export interface HeatmapSummaryInfo {
+  window_days: number;
+  total_attempts: number;
+  total_hits: number;
+  overall_hit_rate: number;
+  hardwares: string[];
+  matrix: Record<string, HeatmapCell[]>;
+  best_windows: Array<{
+    hardware: string;
+    hour: number;
+    hour_label: string;
+    attempts: number;
+    hits: number;
+    rate: number;
+  }>;
+}
+
+export interface PendingShutdownInfo {
+  endpoint: string;
+  session: string;
+  hardware: string;
+  kind: "deadline" | "quiet_hours" | string;
+  reason: string;
+  remaining_sec: number;
+}
+
+export interface QuietHoursInfo {
+  enabled: boolean;
+  start: string;
+  end: string;
+  active_now: boolean;
+}
+
 export interface AssignmentItem {
   endpoint: string;
+  runtime_name?: string | null;
   name: string | null;
   hardware: string;
   variant: string;
@@ -121,6 +195,7 @@ export interface AssignmentItem {
   drive_mounted?: string | null;
   drive_mount_job?: DriveMountJobInfo | null;
   watchdog?: RuntimeWatchdogInfo | null;
+  lease?: GpuLeaseInfo | null;
 }
 
 export interface RuntimeWatchdogInfo {
@@ -137,6 +212,8 @@ export interface RuntimeWatchdogInfo {
   keep_dest_dir: string;
   keep_local_dir?: string;
   vm_pid?: number | null;
+  warning_countdown_sec?: number | null;
+  warning_reason?: string | null;
 }
 
 export interface WatchdogStatusInfo {
@@ -145,6 +222,8 @@ export interface WatchdogStatusInfo {
   default_keep_paths: string;
   default_keep_dest_dir: string;
   default_keep_local_dir?: string;
+  quiet_hours?: QuietHoursInfo;
+  pending_shutdowns?: PendingShutdownInfo[];
   policies: Record<string, RuntimeWatchdogInfo>;
   recent_events: KeepAliveEvent[];
 }
@@ -297,6 +376,13 @@ export interface PreferencesInfo {
   sniper_interval_sec?: number;
   sniper_accelerator?: string;
   sniper_high_mem?: boolean;
+  hot_pool_focus?: boolean;
+  api_backend?: "auto" | "public" | "tunnel" | string;
+  ui_locale?: "zh" | "en" | string;
+  rsync_threshold_mb?: number;
+  quiet_hours_enabled?: boolean;
+  quiet_hours_start?: string;
+  quiet_hours_end?: string;
   proxy_enabled?: boolean;
   proxy_url?: string;
   proxy_fallback_urls?: string;
@@ -419,6 +505,12 @@ export interface SniperInfo {
   status_text: string;
   last_error: string;
   acquired_runtime: SniperAcquiredRuntime | null;
+  hot_pool_focus?: boolean;
+  cold_streak_threshold?: number;
+  card_miss_streak?: Record<string, number>;
+  throttled_cards?: string[];
+  ineligible_skipped?: string[];
+  heatmap?: HeatmapSummaryInfo;
   logs: SniperLogEntry[];
 }
 
@@ -572,6 +664,9 @@ export interface Snapshot {
   daemon?: DaemonStatusInfo;
   detached_jobs?: DetachedJobItem[];
   ssh?: SshStatusInfo;
+  public_api?: PublicApiInfo;
+  gpu_leases?: Record<string, GpuLeaseInfo>;
+  heatmap?: HeatmapSummaryInfo;
   sniper?: SniperInfo;
   web_sniper?: WebSniperInfo;
   proxy?: ProxyStateInfo;
@@ -783,4 +878,34 @@ export interface AppState {
   filesLastDownloaded: string | null;
   confirmingDeleteFile: string | null;
   deletingFile: string | null;
+
+  // v1.3.0: Bilingual UI, Public API v1beta, Quiet Hours, File Editor, xterm.js PTY & GPU Leases
+  uiLocale: "zh" | "en";
+  publicApiBusy: boolean;
+  publicApiTosUrl: string | null;
+  settingsApiBackendDraft: "auto" | "public" | "tunnel";
+  settingsQuietEnabledDraft: boolean;
+  settingsQuietStartDraft: string;
+  settingsQuietEndDraft: string;
+  settingsHotPoolDraft: boolean;
+  settingsRsyncThresholdDraft: number;
+
+  editorPath: string | null;
+  editorSession: string | null;
+  editorContent: string;
+  editorOriginalContent: string;
+  editorSha256: string;
+  editorLoading: boolean;
+  editorSaving: boolean;
+  editorError: string | null;
+  editorConflict: boolean;
+
+  showTerminal: boolean;
+  terminalId: string | null;
+  terminalSession: string | null;
+  terminalOpening: boolean;
+  terminalConnected: boolean;
+  terminalError: string | null;
+
+  leaseBusyEndpoint: string | null;
 }

@@ -1,6 +1,6 @@
 # MCP 工具参考
 
-`colabhub_hub` 服务共注册了 **39 个 MCP 工具**：32 个供 Agent 和面板共同使用（`["model", "app"]`），7 个仅限面板内部使用（`["app"]`）。
+`colabhub_hub` 服务共注册了 **43 个 MCP 工具**：34 个供 Agent 和面板共同使用（`["model", "app"]`），9 个仅限面板内部使用（`["app"]`）。
 
 ::: info 工具前缀
 在 Antigravity 中调用时，工具名会自动加上服务前缀 `colabhub_hub_`（最长 36 字符，满足 64 字符限制）。下面统一列出注册时的短名称。
@@ -38,6 +38,16 @@
 
 返回消费账单汇总：今日 / 7 天 / 30 天用量、活跃与闲置拆分、按天趋势数组以及最近会话流水。
 
+### `colab_public_api` <span class="api-badge api-badge-agent">Agent + App</span>
+<div class="api-sig">colab_public_api(action="status", backend="auto", project_id="", account="")</div>
+
+管理官方 Colab Public API (`v1beta/runtimes`) 与免费 GCP 配额项目：`action` 支持 `"status"`、`"init_quota_project"`（免 `gcloud` 自动发现/创建免费配额项目并启用 `colaboratory.googleapis.com`）、`"check_specs"`（预检 `/v1beta/runtimespecs`）、`"set_backend"`（切换 `"auto" | "public" | "tunnel"`）与 `"reset_quota_project"`。
+
+### `colab_gpu_lease` <span class="api-badge api-badge-agent">Agent + App</span>
+<div class="api-sig">colab_gpu_lease(action="list", endpoint_or_name="", owner="", shard_index=1, shard_total=1, preferred_hardware="", note="", ttl_minutes=120, force=False, account="")</div>
+
+多 Agent 共享卡池租约管理（`action`: `"list" | "acquire" | "renew" | "release" | "claim_shard"`），支持 1–4 卡分片分配与跨 Agent 停机/重启防误杀锁。
+
 ## 自动关机、保活与守护进程
 
 ### `colab_watchdog` <span class="api-badge api-badge-agent">Agent + App</span>
@@ -45,7 +55,7 @@
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `action` | `"status" \| "configure" \| "extend" \| "disable"` | `"status"` | 查看、配置、延长或关闭 |
+| `action` | `"status" \| "configure" \| "extend" \| "cancel_shutdown" \| "disable"` | `"status"` | 查看、配置、延长、取消即将执行的关机（+30m 缓冲）或关闭 |
 | `session` | `str` | `""` | 目标实例名或 Endpoint ID |
 | `max_runtime_minutes` | `int \| None` | `None` | 最长运行时长（分钟，`0` 表示不限） |
 | `idle_stop_minutes` | `int \| None` | `None` | 闲置自动停机时长（分钟） |
@@ -139,8 +149,8 @@
 | :--- | :--- | :--- |
 | `create_colab_runtime` | `accelerator="CPU", name="", high_mem=False, init_kernel=True, work_dir="", packages=None, env=None, startup_code="", account=""` | 申请新实例、初始化内核并探测硬件信息 |
 | `inspect_colab_runtime` | `session="", account=""` | 探测 GPU 型号/显存/温度/利用率、内存、磁盘、GCP 区域和 CUDA/PyTorch 版本 |
-| `stop_colab_runtime` | `endpoint_or_name, account=""` | 停止并释放实例，同步结算账单并清理关联看门狗和 SSH 隧道 |
-| `restart_colab_kernel` | `session="", account=""` | 重启远端 Python 内核（保留虚拟机和磁盘文件） |
+| `stop_colab_runtime` | `endpoint_or_name, account="", owner="", force=False` | 停止并释放实例（受多 Agent 租约保护，传匹配 `owner` 或 `force=True` 解锁） |
+| `restart_colab_kernel` | `session="", account="", owner="", force=False` | 重启远端 Python 内核（受多 Agent 租约保护） |
 | `interrupt_colab_kernel` | `session="", account=""` | 发送 `SIGINT` 中断当前同步执行 |
 | `get_colab_web_url` | `session="", account=""` | 获取在浏览器打开同一实例的 Colab 链接 |
 | `run_colab_code` | `code="", file_path="", session="", accelerator="", auto_create=True, auto_stop=False, timeout=180, save_images_dir="", env=None` | 同步执行 Python/IPython 代码或本地 `.py` 文件 |
@@ -148,21 +158,23 @@
 | `run_colab_notebook` | `notebook_path, in_place=True, output_path="", cell_indices=None, stop_on_error=True, auto_stop=False` | 逐格运行本地 `.ipynb` 并写回输出 |
 | `install_colab_packages` | `packages=None, requirements_file="", session="", timeout=300` | 安装 Python 包（优先使用 `uv pip`） |
 | `colab_list_files` | `path="/content", session="", account=""` | 列出远端目录内容 |
-| `colab_upload_file` | `local_path, remote_path="", session="", account=""` | 上传本地文件或目录 |
-| `colab_download_file` | `remote_path, local_path="", session="", account=""` | 下载远端文件或目录（目录自动打包） |
+| `colab_upload_file` | `local_path, remote_path="", session="", account="", use_rsync=None` | 上传本地文件或目录（大文件自动走 ControlMaster SSH `rsync` 断点续传） |
+| `colab_download_file` | `remote_path, local_path="", session="", account="", use_rsync=None` | 下载远端文件或目录（大文件/目录自动走 SSH `rsync` 断点续传） |
 | `colab_delete_file` | `remote_path, session="", account=""` | 删除远端文件 |
 | `mount_colab_drive` | `action="start"\|"confirm"\|"status"\|"cancel"\|"heal", session="", job_id="", mount_path="/content/drive"` | 挂载 Google Drive，或用 `action="heal"` 修复失效的 FUSE 挂载 |
 
 ## 仅面板可用工具（App Only）
 
-以下 7 个工具只暴露给面板前端，不会出现在模型的工具列表中：
+以下 9 个工具只暴露给面板前端，不会出现在模型的工具列表中：
 
 | 工具名 | 说明 |
 | :--- | :--- |
 | `app_auth` <span class="api-badge api-badge-app">App Only</span> | OAuth 授权流程、账号重命名与退出登录 |
-| `app_secrets` <span class="api-badge api-badge-app">App Only</span> | 读写系统钥匙串里的用户环境变量 |
-| `app_settings` <span class="api-badge api-badge-app">App Only</span> | 修改偏好设置、费用默认值、检查与安装插件更新 |
+| `app_secrets` <span class="api-badge api-badge-app">App Only</span> | 读写 macOS Keychain 里的用户环境变量 |
+| `app_settings` <span class="api-badge api-badge-app">App Only</span> | 修改偏好设置（含双语、静默时段、API 引擎、rsync 阈值）、检查与安装插件更新 |
 | `app_proxy` <span class="api-badge api-badge-app">App Only</span> | 扫描本地代理、读取带认证代理原值、测试连通、保存代理配置 |
 | `app_web_bridge` <span class="api-badge api-badge-app">App Only</span> | 获取或轮换本地 Web Bridge 完整鉴权 Token 与 Webhook URL |
 | `app_console_job` <span class="api-badge api-badge-app">App Only</span> | 面板控制台流式输出的启动、轮询和中断 |
 | `app_upload_file` <span class="api-badge api-badge-app">App Only</span> | 面板文件选择器上传小文件（20MB 以内） |
+| `app_file_editor` <span class="api-badge api-badge-app">App Only</span> | 面板文件浏览器在线读写文本文件（带 SHA-256 冲突检查） |
+| `app_terminal` <span class="api-badge api-badge-app">App Only</span> | 面板内嵌 `xterm.js` 交互式 SSH 终端的 PTY 生命周期管理 |

@@ -1,4 +1,5 @@
 import { ICONS } from "../constants.js";
+import { t } from "../i18n.js";
 import {
   buildCombinedOutput,
   buildHardwareOptions,
@@ -218,14 +219,25 @@ function renderFileBrowserCard(snap: Snapshot): string {
                     }
                   </div>
                   <div class="controls">
+                    ${
+                      !isDir
+                        ? `<button
+                            type="button"
+                            class="btn btn-ghost btn-sm"
+                            data-edit-file="${escapeHtml(fullPath)}"
+                            title="${escapeHtml(t("在线查看 / 编辑此文本文件（带 SHA-256 冲突检查）", "View / edit text file inline (with SHA-256 conflict guard)"))}"
+                            ${state.editorLoading ? "disabled" : ""}
+                          >${escapeHtml(t("编辑", "Edit"))}</button>`
+                        : ""
+                    }
                     <button
                       type="button"
                       class="icon-inline-btn"
                       data-download-file="${escapeHtml(fullPath)}"
-                      title="${isDir ? "打包下载此目录到本机" : "下载此文件到本机"}"
+                      title="${escapeHtml(isDir ? t("下载此目录（大文件自动走 SSH rsync 断点续传）", "Download directory (auto rsync over SSH)") : t("下载此文件（大文件自动走 SSH rsync 断点续传）", "Download file (auto rsync over SSH)"))}"
                       ${isDownloading ? "disabled" : ""}
                     >
-                      ${isDownloading ? `<span class="tiny-label">下载中…</span>` : ICONS.download}
+                      ${isDownloading ? `<span class="tiny-label">${escapeHtml(t("下载中…", "Downloading..."))}</span>` : ICONS.download}
                     </button>
                     <button type="button" class="icon-inline-btn" data-copy-path="${escapeHtml(fullPath)}" title="复制远程路径">
                       ${isCopied ? ICONS.check : ICONS.copy}
@@ -281,47 +293,93 @@ function renderFileBrowserCard(snap: Snapshot): string {
       `
       : "";
 
+    const editorBoxHtml = state.editorPath
+      ? `
+        <div class="file-editor-box">
+          <div class="card-head">
+            <div class="item-top">
+              <strong>${escapeHtml(state.editorPath)}</strong>
+              ${
+                state.editorSha256
+                  ? `<span class="tag" title="SHA-256">${escapeHtml(state.editorSha256.slice(0, 10))}</span>`
+                  : ""
+              }
+              ${
+                state.editorContent !== state.editorOriginalContent
+                  ? `<span class="pill pill-warn">${escapeHtml(t("未保存", "Modified"))}</span>`
+                  : ""
+              }
+            </div>
+            <div class="controls">
+              <button id="btn-editor-reload" type="button" class="btn btn-ghost btn-sm" ${state.editorLoading || state.editorSaving ? "disabled" : ""}>${escapeHtml(t("重新加载", "Reload"))}</button>
+              <button id="btn-editor-save" type="button" class="btn btn-primary btn-sm" ${state.editorLoading || state.editorSaving ? "disabled" : ""}>${state.editorSaving ? t("保存中...", "Saving...") : t("保存", "Save")}</button>
+              <button id="btn-editor-close" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("关闭", "Close"))}</button>
+            </div>
+          </div>
+          ${
+            state.editorError
+              ? `<div class="inline-error">
+                  ${escapeHtml(state.editorError)}
+                  ${
+                    state.editorConflict
+                      ? ` <button id="btn-editor-force-save" type="button" class="btn btn-danger btn-sm" ${state.editorSaving ? "disabled" : ""}>${escapeHtml(t("强制覆盖保存", "Force Overwrite"))}</button>`
+                      : ""
+                  }
+                </div>`
+              : ""
+          }
+          <textarea
+            id="file-editor-textarea"
+            class="file-editor-textarea"
+            spellcheck="false"
+            ${state.editorLoading || state.editorSaving ? "disabled" : ""}
+          >${escapeHtml(state.editorContent)}</textarea>
+        </div>
+      `
+      : "";
+
     bodyHtml = `
       <div class="files-toolbar">
         <div class="files-path-bar">
           <code class="files-path-code">${escapeHtml(curPath)}</code>
           ${
             canGoUp
-              ? `<button id="btn-files-up" class="link-btn" type="button">返回上级</button>`
+              ? `<button id="btn-files-up" class="link-btn" type="button">${escapeHtml(t("返回上级", "Up"))}</button>`
               : ""
           }
           ${
             curPath !== "/content"
-              ? `<button id="btn-files-root" class="link-btn" type="button">回 /content</button>`
+              ? `<button id="btn-files-root" class="link-btn" type="button">/content</button>`
               : ""
           }
         </div>
         <div class="controls">
           <input id="files-upload-input" type="file" hidden />
-          <button id="btn-files-pick-upload" class="btn btn-secondary btn-sm" type="button" ${state.filesUploading ? "disabled" : ""} title="选择本机文件上传到当前目录（≤20MB）">
-            ${ICONS.upload}<span>${state.filesUploading ? "上传中…" : "上传文件"}</span>
+          <button id="btn-files-pick-upload" class="btn btn-secondary btn-sm" type="button" ${state.filesUploading ? "disabled" : ""} title="${escapeHtml(t("选择本机文件上传到当前目录（≤20MB）", "Upload local file (<=20MB)"))}">
+            ${ICONS.upload}<span>${state.filesUploading ? t("上传中…", "Uploading...") : t("上传文件", "Upload")}</span>
           </button>
-          <button id="btn-files-toggle-path-upload" class="btn btn-ghost btn-sm" type="button" title="按本机路径上传大文件或整个文件夹">
-            <span>${state.filesShowPathUpload ? "收起路径上传" : "大文件/目录"}</span>
+          <button id="btn-files-toggle-path-upload" class="btn btn-ghost btn-sm" type="button" title="${escapeHtml(t("按本机路径上传大文件/目录（≥阈值自动走 SSH rsync 断点续传）", "Upload by local path (auto SSH rsync for large files/dirs)"))}">
+            <span>${state.filesShowPathUpload ? t("收起路径上传", "Hide Path Upload") : t("大文件/rsync", "Large / rsync")}</span>
           </button>
           <button id="btn-files-refresh" class="btn btn-ghost btn-sm ${state.filesLoading ? "is-spinning" : ""}" ${state.filesLoading ? "disabled" : ""} type="button">
-            ${ICONS.refresh}<span>刷新</span>
+            ${ICONS.refresh}<span>${escapeHtml(t("刷新", "Refresh"))}</span>
           </button>
         </div>
       </div>
       ${pathUploadHtml}
       <div class="files-dl-dir-row">
-        <span class="tiny-label">下载保存目录：</span>
+        <span class="tiny-label">${escapeHtml(t("下载保存目录：", "Download dir:"))}</span>
         <input
           id="files-download-dir-input"
           class="code-input files-dl-input"
           type="text"
-          placeholder="留空默认保存到系统 Downloads 目录"
+          placeholder="${escapeHtml(t("留空默认保存到系统 Downloads 目录（大文件自动走 SSH rsync 断点续传）", "Leave blank for ~/Downloads (auto SSH rsync for large files)"))}"
           value="${escapeHtml(state.filesDownloadDirDraft)}"
         />
       </div>
       ${downloadedBannerHtml}
       ${listHtml}
+      ${editorBoxHtml}
     `;
   }
 
@@ -534,6 +592,57 @@ function renderDetachedJobsCard(snap: Snapshot): string {
   `;
 }
 
+function renderInteractiveTerminalCard(snap: Snapshot): string {
+  const activeSession = resolveActiveFileSession(snap);
+  const pillCls = state.terminalConnected
+    ? "pill-ok"
+    : state.terminalOpening
+    ? "pill-warn"
+    : "pill-muted";
+  const pillTxt = state.terminalConnected
+    ? t("SSH PTY 已连接", "SSH PTY Live")
+    : state.terminalOpening
+    ? t("建连中...", "Connecting...")
+    : t("未连接", "Disconnected");
+
+  return `
+    <section class="card terminal-card">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.terminal}
+          <span class="card-title">${escapeHtml(t("交互式真终端 (xterm.js over SSH)", "Interactive Terminal (xterm.js over SSH)"))}</span>
+          <span class="pill ${pillCls}">${escapeHtml(pillTxt)}</span>
+          ${state.terminalSession ? `<span class="tag">${escapeHtml(state.terminalSession)}</span>` : ""}
+        </div>
+        <div class="controls">
+          ${
+            state.showTerminal && state.terminalConnected
+              ? `<button id="btn-term-ctrlc" type="button" class="btn btn-ghost btn-sm" title="Send Ctrl+C">Ctrl+C</button>
+                 <button id="btn-term-clear" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("清屏", "Clear"))}</button>
+                 <button id="btn-term-close" type="button" class="btn btn-outline-danger btn-sm">${escapeHtml(t("断开", "Disconnect"))}</button>`
+              : activeSession
+              ? `<button id="btn-term-open" type="button" class="btn btn-secondary btn-sm" ${state.terminalOpening ? "disabled" : ""}>${
+                  state.terminalOpening ? t("连接中...", "Connecting...") : t("打开终端", "Open Terminal")
+                }</button>`
+              : ""
+          }
+        </div>
+      </div>
+      ${
+        !activeSession
+          ? `<div class="tiny-label">${escapeHtml(t("当前没有活跃云端实例。新建或接管实例后，可直接在此运行 nvtop / htop / tmux / vim（复用 ControlMaster SSH 隧道）。", "No active runtime. Launch a runtime to use nvtop, htop, tmux, or vim over ControlMaster SSH."))}</div>`
+          : state.showTerminal
+          ? `
+            ${state.terminalError ? `<div class="inline-error">${escapeHtml(state.terminalError)}</div>` : ""}
+            <div id="xterm-mount" class="xterm-shell"></div>
+            <div class="tiny-label" style="margin-top:6px">${escapeHtml(t("支持完整 ANSI/256 色终端交互：nvtop · htop · tmux · vim · 窗口自适应缩放", "Full VT100/256-color PTY over ControlMaster SSH: nvtop · htop · tmux · vim"))}</div>
+          `
+          : `<div class="tiny-label">${escapeHtml(t("点击右侧「打开终端」即可在侧边栏直接进入交互式 Shell，支持 nvtop / htop / tmux / vim。", "Click Open Terminal to start an interactive SSH shell directly inside the side pane."))}</div>`
+      }
+    </section>
+  `;
+}
+
 export function renderConsoleTab(snap: Snapshot): string {
   const assignments = snap.cloud.assignments || [];
   const hwOpts = buildHardwareOptions(snap);
@@ -630,6 +739,7 @@ export function renderConsoleTab(snap: Snapshot): string {
       ${renderConsoleHistory(snap)}
     </section>
 
+    ${renderInteractiveTerminalCard(snap)}
     ${renderDetachedJobsCard(snap)}
     ${renderFileBrowserCard(snap)}
   `;

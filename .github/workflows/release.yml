@@ -10,7 +10,7 @@ permissions:
 
 jobs:
   release:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v5
@@ -21,13 +21,17 @@ jobs:
           node-version: "22"
       - name: Run server tests
         run: |
-          uv --directory server sync --extra dev
+          uv --directory server sync --frozen --extra dev
           uv --directory server run pytest -v
-      - name: Build UI bundle
+      - name: Build UI bundle & check extension
         run: |
           cd ui
           npm install
           npm run build
+          cd ..
+          node --check extension/background.js
+          node --check extension/content.js
+          node --check extension/popup.js
       - name: Package release ZIP and SHA256SUMS
         run: python3 scripts/package_release.py
       - name: Create GitHub Release

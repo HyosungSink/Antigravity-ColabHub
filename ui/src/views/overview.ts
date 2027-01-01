@@ -1,4 +1,5 @@
 import { ICONS } from "../constants.js";
+import { t } from "../i18n.js";
 import {
   buildHardwareOptions,
   escapeHtml,
@@ -775,10 +776,22 @@ export function renderOverviewTab(snap: Snapshot): string {
                   <div class="runtime-meta">
                     <span class="meta-chip" title="Endpoint ID">
                       <code>${escapeHtml(a.endpoint)}</code>
-                      <button class="icon-inline-btn" data-copy-ep="${escapeHtml(a.endpoint)}" title="复制 Endpoint">
+                      <button class="icon-inline-btn" data-copy-ep="${escapeHtml(a.endpoint)}" title="${escapeHtml(t("复制 Endpoint", "Copy Endpoint"))}">
                         ${isCopied ? ICONS.check : ICONS.copy}
                       </button>
                     </span>
+                    ${
+                      a.runtime_name
+                        ? `<span class="meta-chip" title="Public API v1beta runtime_name"><code>${escapeHtml(a.runtime_name)}</code></span>`
+                        : ""
+                    }
+                    ${
+                      a.lease
+                        ? `<span class="lease-chip" title="${escapeHtml(a.lease.note || "Multi-Agent GPU Lease")}">
+                            ${escapeHtml(t("租约", "Lease"))}: ${escapeHtml(a.lease.owner)}${a.lease.shard_total > 1 ? ` [${a.lease.shard_index}/${a.lease.shard_total}]` : ""}${a.lease.remaining_minutes != null ? ` · ${a.lease.remaining_minutes}m` : ""}
+                          </span>`
+                        : ""
+                    }
                     <span class="meta-chip">TTL ${escapeHtml(formatTtl(a.token_expires_in_seconds))}</span>
                     ${
                       countdownMins !== null
@@ -809,12 +822,24 @@ export function renderOverviewTab(snap: Snapshot): string {
                         `
                         : `
                           <div class="controls">
-                            <button class="btn btn-secondary btn-sm" data-use-console="${escapeHtml(targetKey)}" title="在直连控制台运行代码">
-                              ${ICONS.terminal}<span>控制台</span>
+                            <button class="btn btn-secondary btn-sm" data-use-console="${escapeHtml(targetKey)}" title="${escapeHtml(t("在直连控制台运行代码", "Run code in console"))}">
+                              ${ICONS.terminal}<span>${escapeHtml(t("控制台", "Console"))}</span>
                             </button>
-                            <button class="btn btn-ghost btn-sm" data-open-files="${escapeHtml(targetKey)}" title="查看此服务器上的 /content 文件列表">
-                              ${ICONS.folder}<span>文件</span>
+                            <button class="btn btn-secondary btn-sm" data-open-terminal="${escapeHtml(targetKey)}" title="${escapeHtml(t("打开内嵌 xterm.js 交互式 SSH 终端 (nvtop/htop/tmux/vim)", "Open embedded xterm.js SSH terminal"))}">
+                              <span>${escapeHtml(t("SSH 终端", "Terminal"))}</span>
                             </button>
+                            <button class="btn btn-ghost btn-sm" data-open-files="${escapeHtml(targetKey)}" title="${escapeHtml(t("查看与编辑服务器文件", "Browse & edit remote files"))}">
+                              ${ICONS.folder}<span>${escapeHtml(t("文件", "Files"))}</span>
+                            </button>
+                            ${
+                              a.lease
+                                ? `<button class="btn btn-ghost btn-sm" data-lease-release="${escapeHtml(a.endpoint)}" ${state.leaseBusyEndpoint === a.endpoint ? "disabled" : ""} title="${escapeHtml(t("释放多 Agent GPU 租约锁", "Release multi-agent GPU lease"))}">
+                                    <span>${escapeHtml(t("释放租约", "Unlease"))}</span>
+                                  </button>`
+                                : `<button class="btn btn-ghost btn-sm" data-lease-acquire="${escapeHtml(a.endpoint)}" data-lease-session="${escapeHtml(targetKey)}" ${state.leaseBusyEndpoint === a.endpoint ? "disabled" : ""} title="${escapeHtml(t("为当前实例加多 Agent 租约锁（防止并发子 Agent 误停）", "Acquire GPU lease lock"))}">
+                                    <span>${escapeHtml(t("加租约锁", "Lease"))}</span>
+                                  </button>`
+                            }
                             ${
                               driveMountedPath
                                 ? `<button class="btn btn-ghost btn-sm" data-open-drive-files="${escapeHtml(targetKey)}" data-drive-path="${escapeHtml(`${driveMountedPath}/MyDrive`)}" title="在文件浏览器打开 Google Drive (${escapeHtml(driveMountedPath)}/MyDrive)">
@@ -956,6 +981,28 @@ export function renderOverviewTab(snap: Snapshot): string {
 
   const alerts = snap.alerts;
   const alertItems: string[] = [];
+  const pendingShutdowns = snap.watchdog?.pending_shutdowns || [];
+  for (const ps of pendingShutdowns) {
+    alertItems.push(`
+      <div class="pending-shutdown-banner" role="alert">
+        <div class="pending-shutdown-text">
+          ${ICONS.alert}
+          <span>
+            <strong>${escapeHtml(t("关机前 60 秒预警", "60s Pre-Shutdown Warning"))}</strong> ·
+            <code>${escapeHtml(ps.session)}</code> (${escapeHtml(ps.hardware)}) —
+            ${escapeHtml(ps.reason)} (${ps.remaining_sec}s)
+          </span>
+        </div>
+        <button
+          type="button"
+          class="btn btn-danger btn-sm"
+          data-cancel-shutdown="${escapeHtml(ps.session || ps.endpoint)}"
+          data-cancel-ep="${escapeHtml(ps.endpoint)}"
+          ${state.watchdogBusyEndpoint === ps.endpoint ? "disabled" : ""}
+        >${escapeHtml(t("取消本次关机 (+30m)", "Cancel Shutdown (+30m)"))}</button>
+      </div>
+    `);
+  }
   if (alerts?.low_balance?.active && alerts.low_balance.balance !== null) {
     alertItems.push(`
       <div class="alert-banner alert-danger">
@@ -1007,8 +1054,8 @@ export function renderOverviewTab(snap: Snapshot): string {
       <div class="kpi-grid kpi-grid-hero">
         <div class="kpi kpi-balance-hero">
           <div class="kpi-label-row">
-            <span class="kpi-label">可用余额</span>
-            <span class="kpi-sub">${est !== null && est !== undefined ? `按当前速率约可用 ${est} 小时` : "无持续扣费 · 90 天有效期"}</span>
+            <span class="kpi-label">${escapeHtml(t("可用余额", "Balance"))}</span>
+            <span class="kpi-sub">${est !== null && est !== undefined ? t(`按当前速率约可用 ${est} 小时`, `~${est}h left at current rate`) : t("无持续扣费 · 90 天有效期", "No active burn · 90d validity")}</span>
           </div>
           <div class="kpi-balance-main">
             <div class="kpi-value ${balanceTone}">
@@ -1022,15 +1069,15 @@ export function renderOverviewTab(snap: Snapshot): string {
         </div>
 
         <div class="kpi ${rate && rate > 0 ? "kpi-burning" : ""}">
-          <div class="kpi-label">消耗速率</div>
+          <div class="kpi-label">${escapeHtml(t("消耗速率", "Burn Rate"))}</div>
           <div class="kpi-value ${rateTone}">
             ${rate !== null ? `${rate.toFixed(2)}<span class="kpi-unit"> /hr</span>` : "--"}
           </div>
-          <div class="kpi-sub">${rate && rate > 0 ? "闲置期间也会按时计费" : "零消耗待机"}</div>
+          <div class="kpi-sub">${rate && rate > 0 ? t("闲置期间也会按时计费", "Bills continuously while active") : t("零消耗待机", "Idle · 0 burn")}</div>
         </div>
 
         <div class="kpi">
-          <div class="kpi-label">活跃实例</div>
+          <div class="kpi-label">${escapeHtml(t("活跃实例", "Runtimes"))}</div>
           <div class="kpi-value">${count}</div>
           <div class="kpi-sub">${escapeHtml(activeHwSummary)}</div>
         </div>
@@ -1042,34 +1089,44 @@ export function renderOverviewTab(snap: Snapshot): string {
         <div class="hub-strip-left">
           <button id="btn-toggle-keepalive" class="ka-capsule ${snap.keepalive?.enabled ? "ka-on" : "ka-off"}" ${state.keepAliveBusy ? "disabled" : ""} title="关窗后仍每 4 分钟跨账号静默发送 WebSocket 心跳防 90m 断连">
             <span class="pulse-dot ${snap.keepalive?.enabled ? "pulse-ok" : ""}"></span>
-            <span>${snap.keepalive?.enabled ? "4m 后台保活已开" : "4m 后台保活已关"}</span>
+            <span>${snap.keepalive?.enabled ? t("4m 后台保活已开", "4m Keep-Alive ON") : t("4m 后台保活已关", "4m Keep-Alive OFF")}</span>
           </button>
           <button id="btn-ping-keepalive" class="btn btn-ghost btn-sm" ${state.keepAliveBusy ? "disabled" : ""}>
-            ${state.keepAliveBusy ? "心跳中..." : "立即保活"}
+            ${state.keepAliveBusy ? t("心跳中...", "Pinging...") : t("立即保活", "Ping Now")}
           </button>
           <span class="tiny-label">
-            累计 ${snap.keepalive?.runs ?? 0} 次${snap.keepalive?.last_ok_at ? ` · 最近 ${escapeHtml(formatLocalTime(snap.keepalive.last_ok_at))}` : ""}
+            ${t(`累计 ${snap.keepalive?.runs ?? 0} 次`, `Runs: ${snap.keepalive?.runs ?? 0}`)}${snap.keepalive?.last_ok_at ? ` · ${t("最近", "Last")} ${escapeHtml(formatLocalTime(snap.keepalive.last_ok_at))}` : ""}
           </span>
         </div>
         <div class="hub-strip-right">
-          <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="点击查看或配置代理路由（支持 Clash TUN / 系统代理 / 免 TUN 端口）">
-            路由: ${escapeHtml(
+          ${
+            snap.public_api?.ready
+              ? `<span class="meta-chip" title="Colab Public API v1beta (${escapeHtml(snap.public_api.quota_project_id)})">API: v1beta</span>`
+              : ""
+          }
+          ${
+            snap.watchdog?.quiet_hours?.enabled
+              ? `<span class="meta-chip ${snap.watchdog.quiet_hours.active_now ? "meta-chip-warn" : ""}" title="${escapeHtml(t("静默时段自动清场", "Quiet Hours Auto-Sweep"))}">${escapeHtml(t("静默", "Quiet"))} ${escapeHtml(snap.watchdog.quiet_hours.start)}–${escapeHtml(snap.watchdog.quiet_hours.end)}</span>`
+              : ""
+          }
+          <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="${escapeHtml(t("点击查看或配置代理路由", "Configure proxy routing"))}">
+            ${escapeHtml(t("路由", "Proxy"))}: ${escapeHtml(
               snap.proxy?.effective_mode === "direct" && snap.proxy?.tun_detected && snap.proxy?.tun_interface
                 ? `TUN (${snap.proxy.tun_interface})`
                 : snap.proxy?.effective_mode === "auto_local"
-                ? "自动免 TUN"
+                ? t("自动免 TUN", "Auto Local")
                 : snap.proxy?.effective_mode || "direct"
             )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
           </button>
           <button id="btn-goto-sniper" class="btn btn-secondary btn-sm">
             ${
               snap.web_sniper?.paused_human
-                ? `<span class="pulse-dot pulse-warn"></span>需人工验证`
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t("需人工验证", "Action Needed"))}`
                 : snap.web_sniper?.watching
-                ? `<span class="pulse-dot pulse-warn"></span>网页监听中 (${snap.web_sniper.checks})`
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`网页监听中 (${snap.web_sniper.checks})`, `Web Watch (${snap.web_sniper.checks})`))}`
                 : snap.sniper?.running
-                ? `<span class="pulse-dot pulse-warn"></span>抢卡中 (${snap.sniper.attempts})`
-                : "排队抢卡 →"
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`抢卡中 (${snap.sniper.attempts})`, `Sniping (${snap.sniper.attempts})`))}`
+                : t("排队抢卡 →", "GPU Sniper →")
             }
           </button>
         </div>

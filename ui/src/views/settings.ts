@@ -1,4 +1,5 @@
 import { ICONS } from "../constants.js";
+import { t } from "../i18n.js";
 import {
   buildHardwareOptions,
   escapeHtml,
@@ -116,9 +117,53 @@ export function renderSettingsPanel(snap: Snapshot): string {
       <div class="card-head">
         <div class="item-top">
           ${ICONS.gear}
-          <span class="card-title">ColabHub 设置</span>
+          <span class="card-title">${escapeHtml(t("ColabHub 设置", "ColabHub Settings"))}</span>
         </div>
-        <button id="btn-close-settings" class="btn btn-ghost btn-sm">返回面板</button>
+        <button id="btn-close-settings" class="btn btn-ghost btn-sm">${escapeHtml(t("返回面板", "Back"))}</button>
+      </div>
+
+      <div class="settings-group public-api-card">
+        <div class="card-head">
+          <div class="item-top">
+            <span class="settings-group-title">${escapeHtml(t("官方 Colab Public API (v1beta/runtimes) · 免 gcloud 免费配额项目", "Colab Public API (v1beta/runtimes) · Zero-gcloud Quota Project"))}</span>
+            <span class="pill ${snap.public_api?.ready ? "pill-ok" : "pill-muted"}">
+              ${snap.public_api?.ready ? escapeHtml(t("已就绪", "Ready")) : escapeHtml(t("未初始化", "Not Initialized"))}
+            </span>
+          </div>
+          <div class="controls">
+            <button id="btn-pubapi-init" type="button" class="btn btn-primary btn-sm" ${state.publicApiBusy ? "disabled" : ""}>
+              ${state.publicApiBusy ? t("初始化中...", "Initializing...") : t("自动初始化配额项目", "Auto-Init Quota Project")}
+            </button>
+            <button id="btn-pubapi-specs" type="button" class="btn btn-secondary btn-sm" ${state.publicApiBusy || !snap.public_api?.ready ? "disabled" : ""}>
+              ${escapeHtml(t("规格预检", "Check Specs"))}
+            </button>
+          </div>
+        </div>
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label" for="set-api-backend">${escapeHtml(t("无浏览器 API 分配引擎", "Headless API Engine"))}</label>
+            <select id="set-api-backend" class="select-input" ${state.savingSettings ? "disabled" : ""}>
+              <option value="auto" ${state.settingsApiBackendDraft === "auto" ? "selected" : ""}>${escapeHtml(t("自动（已初始化优先走 v1beta，否则兼容旧通道）", "Auto (prefer v1beta when initialized)")) }</option>
+              <option value="public" ${state.settingsApiBackendDraft === "public" ? "selected" : ""}>${escapeHtml(t("强制官方 Public API (v1beta/runtimes)", "Force Official Public API (v1beta)")) }</option>
+              <option value="tunnel" ${state.settingsApiBackendDraft === "tunnel" ? "selected" : ""}>${escapeHtml(t("兼容旧通道 (/tun/m/assign)", "Legacy Tunnel (/tun/m/assign)")) }</option>
+            </select>
+          </div>
+          <div class="field-col">
+            <span class="field-label">${escapeHtml(t("当前账号免费配额项目 (x-goog-user-project)", "Quota Project (x-goog-user-project)"))}</span>
+            <div class="tiny-label" style="padding-top:6px">
+              <code>${escapeHtml(snap.public_api?.quota_project_id || t("尚未初始化（无需绑卡）", "Not initialized (free, no billing)"))}</code>
+              ${snap.public_api?.eligible_specs_count ? ` · ${t(`预检可用规格 ${snap.public_api.eligible_specs_count} 项`, `${snap.public_api.eligible_specs_count} eligible specs`)}` : ""}
+            </div>
+          </div>
+        </div>
+        ${
+          state.publicApiTosUrl
+            ? `<div class="inline-error">
+                ${escapeHtml(t("该账号尚未同意免费 GCP 服务条款（无需绑卡），请先打开 Google Cloud Console 点一次同意，然后重试初始化。", "Accept the free GCP Terms of Service once (no credit card required), then retry."))}
+                <button id="btn-open-gcp-tos" type="button" class="btn btn-secondary btn-sm" style="margin-left:8px">${escapeHtml(t("打开免费 GCP 条款页", "Open GCP ToS"))}</button>
+              </div>`
+            : `<div class="tiny-label">${escapeHtml(t("官方 v1beta 采用异步 :wait 长轮询，告别旧接口 30s 503 假失败，仅消耗个人 Colab CU，不产生 GCP 费用。", "Official v1beta uses async :wait long-polling (no 30s 503 timeouts) and bills only personal Colab CU."))}</div>`
+        }
       </div>
 
       <div class="settings-group">
@@ -434,7 +479,35 @@ export function renderSettingsPanel(snap: Snapshot): string {
             ${state.savingSettings ? "disabled" : ""}
           />
         </div>
-        <div class="tiny-label">触及余额底线或消费上限时，会先自动同步 Keep Plan 路径到 Google Drive 及本机 Mac 目录，再自动释放付费 GPU/TPU 止损。单实例定时关机 / +2h 续期可在「概览」实例卡片内操作。</div>
+        <div class="settings-grid settings-grid-3" style="margin-top:8px">
+          <div class="field-col">
+            <label class="checkbox-label" style="padding-top:18px">
+              <input id="set-quiet-enabled" type="checkbox" ${state.settingsQuietEnabledDraft ? "checked" : ""} ${state.savingSettings ? "disabled" : ""} />
+              <span>${escapeHtml(t("启用静默时段清场", "Enable Quiet Hours"))}</span>
+            </label>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-quiet-start">${escapeHtml(t("静默开始 (HH:MM)", "Quiet Start (HH:MM)"))}</label>
+            <input id="set-quiet-start" class="code-input" type="text" placeholder="02:00" value="${escapeHtml(state.settingsQuietStartDraft)}" ${state.savingSettings ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-quiet-end">${escapeHtml(t("静默结束 (HH:MM)", "Quiet End (HH:MM)"))}</label>
+            <input id="set-quiet-end" class="code-input" type="text" placeholder="07:00" value="${escapeHtml(state.settingsQuietEndDraft)}" ${state.savingSettings ? "disabled" : ""} />
+          </div>
+        </div>
+        <div class="settings-grid" style="margin-top:8px">
+          <div class="field-col">
+            <label class="checkbox-label" style="padding-top:18px">
+              <input id="set-hot-pool" type="checkbox" ${state.settingsHotPoolDraft ? "checked" : ""} ${state.savingSettings ? "disabled" : ""} />
+              <span>${escapeHtml(t("抢卡动态热池（冷卡连空 12 轮自动降频为 1/3 轮）", "Dynamic Hot-Pool (throttle cold GPUs after 12 misses)"))}</span>
+            </label>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-rsync-mb">${escapeHtml(t("大文件自动切 SSH rsync 阈值 (MB)", "Auto SSH rsync Threshold (MB)"))}</label>
+            <input id="set-rsync-mb" class="code-input" type="number" min="1" max="1024" step="4" value="${state.settingsRsyncThresholdDraft}" ${state.savingSettings ? "disabled" : ""} />
+          </div>
+        </div>
+        <div class="tiny-label">触及余额底线、消费上限或静默时段时，先发出 60 秒红条预警（支持一键取消）并同步 Keep Plan 产物，再自动释放实例。</div>
       </div>
 
       <div class="settings-group">

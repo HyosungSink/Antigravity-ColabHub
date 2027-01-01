@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.3.0
+
+### 新增
+- **官方 Colab Public API (`v1beta/runtimes`) 双引擎**：新增 `server/quota_project.py`、`server/public_api.py` 与 `colab_public_api` 工具，支持免 `gcloud` 自动发现或创建免费 GCP 配额项目（`x-goog-user-project`）、检测未同意服务条款并提供直达链接、通过异步 `:wait` 长轮询创建实例（避免旧通道 30s 503 超时）、双主键（`runtime_name` / `endpoint`）持久化与 `/v1beta/runtimespecs` 规格资格预检。
+- **ControlMaster `rsync` 断点续传与远端文本在线编辑**：超过阈值（默认 16 MB）的文件和目录自动经现有 SSH `ControlMaster` 隧道走 `rsync --partial` 传输（兼容 macOS 自带 `openrsync` 与 GNU rsync 3.x）；新增 `app_file_editor` 与文件浏览器内置编辑器，支持 `.py` / `.yaml` / `.json` / `.log` 原地查看编辑与 SHA-256 冲突检查。
+- **面板内嵌交互式真终端（`xterm.js` over SSH）**：新增 `server/terminal_pty.py` 与 `app_terminal`，在单文件面板中内嵌 `@xterm/xterm` 与自适应尺寸插件，复用 `ControlMaster` SSH 隧道直接在侧边栏运行 `nvtop` / `htop` / `tmux` / `vim`。
+- **关机前 60 秒取消缓冲、静默时段与放货热力图**：定时关机与静默时段（Quiet Hours）触发前提前 60 秒弹出顶部红条和桌面通知并支持取消本次关机（`colab_watchdog(action="cancel_shutdown")`）；新增 `server/sniper_heatmap.py` 记录近 7 天 `卡型 × 24h` 放货热力图，并对连续 12 轮无货的冷卡自动降频为每 3 轮探测 1 次。
+- **多 Agent 共享卡池租约（GPU Leases）**：新增 `server/gpu_leases.py` 与 `colab_gpu_lease`，支持 1–4 卡分片分配与跨 Agent 归属锁，阻止并行子 Agent 误停或重启正在使用中的实例。
+- **中英双语界面与首个正式 GitHub Release**：面板顶栏新增 `中文 / EN` 实时切换并持久化；发布带 `antigravity-colabhub.zip` 与 `SHA256SUMS` 的正式 Release，启用内置热更新校验链路。
+
+### 修复与加固
+- **Chrome 伴生扩展实战加固**：`extension/content.js` 增加顶栏折叠自动展开与右上角连接按钮下拉箭头回退；`extension/background.js` 结合后端 `GET /api/state` 活跃实例信息识别后台标签页 WebSocket 假断连，避免重复抢卡。
+
 ## v1.2.0
 
 ### 新增

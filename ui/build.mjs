@@ -18,7 +18,11 @@ const result = await build({
 });
 
 const jsCode = result.outputFiles[0].text.replace(/<\/script>/gi, "<\\/script>");
-const cssCode = readFileSync(resolve(srcDir, "styles.css"), "utf-8");
+const xtermCss = readFileSync(
+  resolve(__dirname, "node_modules/@xterm/xterm/css/xterm.css"),
+  "utf-8"
+);
+const cssCode = xtermCss + "\n" + readFileSync(resolve(srcDir, "styles.css"), "utf-8");
 const template = readFileSync(resolve(srcDir, "template.html"), "utf-8");
 
 const html = template

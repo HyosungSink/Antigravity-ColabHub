@@ -1,5 +1,26 @@
 # Changelog
 
+## v1.3.0 (2027-01-01)
+- **Official Colab Public API (`v1beta/runtimes`) Dual Engine & Zero-`gcloud` Free GCP Quota Project**:
+  - Added `server/quota_project.py` and `server/public_api.py` (`DualEngineClient`) plus `colab_public_api` tool and Settings card: auto-discovers or creates a free GCP quota project (`x-goog-user-project`), enables `colaboratory.googleapis.com` without `gcloud` or billing, detects `TOS_NOT_ACCEPTED` with a direct consent link, uses async `POST /v1beta/runtimes` + `GET /v1/{op}:wait` long-polling (eliminating legacy 30s 503 timeouts), persists `runtime_name` / `endpoint` dual keys, and pre-checks `/v1beta/runtimespecs`.
+- **ControlMaster SSH `rsync` Resumable Transfer & Remote Text File Editor**:
+  - Large files and directories (`>= rsync_threshold_mb`, default 16 MB) automatically transfer over the existing OpenSSH `ControlMaster` tunnel using `rsync -az --partial` (compatible with both macOS `openrsync` and GNU rsync 3.x) instead of base64 Contents REST API.
+  - Added `app_file_editor` and inline file viewer/editor in the Console file browser for `.py` / `.yaml` / `.json` / `.log` files with SHA-256 optimistic-lock conflict detection and force-overwrite protection.
+- **Embedded Interactive SSH Terminal (`xterm.js` over SSH)**:
+  - Added `server/terminal_pty.py` (macOS native PTY over `ControlMaster` SSH with secret scrubbing and incremental UTF-8 decoding), `app_terminal`, and bundled `@xterm/xterm` + `@xterm/addon-fit` directly inside `ui/dist/dashboard.html` for running `nvtop`, `htop`, `tmux`, and `vim` in the side pane.
+- **60-Second Pre-Shutdown Warning Buffer, Quiet Hours & 7-Day Stock Release Heatmap**:
+  - Watchdog (`server/watchdog.py` and VM script) now issues a 60-second red dashboard banner + macOS desktop alert before timed or Quiet Hours shutdowns, with one-click cancel (`colab_watchdog(action="cancel_shutdown")`, `+30m` buffer).
+  - Added configurable Quiet Hours auto-sweep (`quiet_hours_enabled`, `quiet_hours_start`, `quiet_hours_end`).
+  - Added `server/sniper_heatmap.py` recording a 7-day rolling `Hardware × 24h` release heatmap and dynamic hot-pool throttling (cooling cards with 12+ consecutive empty rounds to 1-in-3 rounds).
+- **Companion Chrome MV3 Extension Hardening**:
+  - Added collapsed top-bar auto-expansion (`#toggle-header-button`) and top-right `colab-connect-button` dropdown fallback in `extension/content.js`.
+  - Added backend-verified WebSocket false-disconnect detection (`GET /api/state` active GPU hints + `COLABHUB_PROBE_STATE`) in `extension/background.js` so background-throttled tabs never trigger duplicate GPU grabs.
+- **Multi-Agent Shared GPU Pool Leases (`1–4` Card Sharding)**:
+  - Added `server/gpu_leases.py` and `colab_gpu_lease` (`list` / `acquire` / `renew` / `release` / `claim_shard`) protecting active runtimes from accidental `stop_colab_runtime` / `restart_colab_kernel` calls by sibling subagents.
+- **Bilingual UI (`中文 / EN`) & First Official macOS GitHub Release**:
+  - Added `ui/src/i18n.ts` with top-bar `中文 / EN` toggle persisted in settings.
+  - Published `v1.3.0` GitHub Release with `antigravity-colabhub.zip` and `SHA256SUMS` activating the built-in SHA-256 hot updater.
+
 ## v1.2.0 (2027-01-01)
 - **macOS Keychain Secrets Vault & Output Scrubbing**:
   - Encrypted secret storage in macOS Keychain via UI-only `app_secrets` (`visibility: ["app"]`, never exposed to LLM).

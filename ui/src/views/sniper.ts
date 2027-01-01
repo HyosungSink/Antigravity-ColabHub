@@ -1,4 +1,5 @@
 import { ICONS } from "../constants.js";
+import { t } from "../i18n.js";
 import {
   buildHardwareOptions,
   escapeHtml,
@@ -632,6 +633,75 @@ function renderCliSniper(snap: Snapshot): string {
   `;
 }
 
+function renderStockHeatmapCard(snap: Snapshot): string {
+  const hm = snap.heatmap || snap.sniper?.heatmap;
+  const hws = hm?.hardwares || [];
+  const throttled = snap.sniper?.throttled_cards || [];
+  const hotPoolOn = snap.preferences?.hot_pool_focus !== false;
+
+  const axisHours = Array.from({ length: 24 }, (_, h) =>
+    h % 4 === 0 ? `<span>${String(h).padStart(2, "0")}</span>` : `<span></span>`
+  ).join("");
+
+  const rowsHtml =
+    hws.length === 0
+      ? `<div class="tiny-label">${escapeHtml(t("暂无近 7 天抢卡放货样本。启动网页或后台抢卡后，将自动统计各卡型在 0–23 时的放货命中热力图。", "No 7-day sniping samples yet. Attempts and hits will automatically build the Hardware × 24h release heatmap."))}</div>`
+      : `
+        <div class="heatmap-wrap">
+          <div class="heatmap-hours-axis"><span></span>${axisHours}</div>
+          ${hws
+            .map((hw) => {
+              const cells = hm?.matrix?.[hw] || [];
+              const cellsHtml = Array.from({ length: 24 }, (_, hr) => {
+                const c = cells[hr] || { hour: hr, attempts: 0, hits: 0, rate: 0 };
+                let cls = "";
+                if (c.hits > 0 && c.rate >= 0.35) cls = "hm-lv3";
+                else if (c.hits > 0) cls = "hm-lv2";
+                else if (c.attempts > 0) cls = "hm-lv1";
+                const tip = `${hw} ${String(hr).padStart(2, "0")}:00 · ${c.hits}/${c.attempts} (${Math.round(c.rate * 100)}%)`;
+                return `<div class="heatmap-cell ${cls}" title="${escapeHtml(tip)}"></div>`;
+              }).join("");
+              return `<div class="heatmap-row"><span class="heatmap-hw">${escapeHtml(hw)}</span>${cellsHtml}</div>`;
+            })
+            .join("")}
+        </div>
+      `;
+
+  const bestWindows = hm?.best_windows || [];
+  const bestHtml =
+    bestWindows.length > 0
+      ? `<div class="preset-mini-row" style="margin-top:8px">
+          <span class="tiny-label">${escapeHtml(t("高命中窗口：", "Peak windows:"))}</span>
+          ${bestWindows
+            .slice(0, 4)
+            .map(
+              (w) =>
+                `<span class="tag">${escapeHtml(w.hardware)} ${escapeHtml(w.hour_label)} (${Math.round(w.rate * 100)}%)</span>`
+            )
+            .join("")}
+        </div>`
+      : "";
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div class="item-top">
+          <span class="card-title">${escapeHtml(t("近 7 天放货热力统计（卡型 × 24h）", "7-Day Stock Release Heatmap (GPU × 24h)"))}</span>
+          <span class="pill ${hotPoolOn ? "pill-ok" : "pill-muted"}">${escapeHtml(hotPoolOn ? t("动态热池已开", "Hot-Pool ON") : t("热池已关", "Hot-Pool OFF"))}</span>
+        </div>
+        <span class="tiny-label">${hm?.total_hits ?? 0}/${hm?.total_attempts ?? 0} (${Math.round((hm?.overall_hit_rate ?? 0) * 100)}%)</span>
+      </div>
+      ${
+        throttled.length > 0
+          ? `<div class="tiny-label" style="margin-bottom:6px">${escapeHtml(t(`冷卡自动降频（每 3 轮探测 1 次）：${throttled.join(", ")}`, `Cold cards throttled (1/3 rounds): ${throttled.join(", ")}`))}</div>`
+          : ""
+      }
+      ${rowsHtml}
+      ${bestHtml}
+    </section>
+  `;
+}
+
 export function renderSniperTab(snap: Snapshot): string {
   const webActive = Boolean(snap.web_sniper?.watching);
   const webPaused = Boolean(snap.web_sniper?.paused_human);
@@ -645,7 +715,7 @@ export function renderSniperTab(snap: Snapshot): string {
         id="btn-sniper-mode-web"
         class="sniper-mode-btn ${mode === "web" ? "sniper-mode-active" : ""}"
       >
-        <span>网页抢卡（推荐）</span>
+        <span>${escapeHtml(t("网页抢卡（推荐）", "Web Sniper (Recommended)"))}</span>
         ${webActive || webPaused ? `<span class="pulse-dot pulse-warn"></span>` : ""}
       </button>
       <button
@@ -653,11 +723,11 @@ export function renderSniperTab(snap: Snapshot): string {
         id="btn-sniper-mode-cli"
         class="sniper-mode-btn ${mode === "cli" ? "sniper-mode-active" : ""}"
       >
-        <span>后台 CLI 抢卡</span>
+        <span>${escapeHtml(t("后台 API 抢卡", "Headless API Sniper"))}</span>
         ${cliActive ? `<span class="pulse-dot pulse-warn"></span>` : ""}
       </button>
     </div>
   `;
 
-  return `${modeBar}${mode === "web" ? renderWebSniper(snap) : renderCliSniper(snap)}`;
+  return `${modeBar}${mode === "web" ? renderWebSniper(snap) : renderCliSniper(snap)}${renderStockHeatmapCard(snap)}`;
 }
