@@ -62,6 +62,7 @@ from sniper_heatmap import (
     record_sniper_outcome,
     should_probe_target_in_round,
 )
+from sniper_logs import append_sniper_log, get_sniper_log_summary
 
 logger = logging.getLogger("colabhub.sniper")
 
@@ -769,11 +770,50 @@ class SniperQueueManager:
             self._attempt_started_at = ""
             self._attempt_started_mono = 0.0
 
-    def _push_log(self, message: str, level: str = "info") -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
+    def _push_log(
+        self,
+        message: str,
+        level: str = "info",
+        *,
+        hardware: str = "",
+        hardwares: Optional[list[str]] = None,
+        attempt: Optional[int] = None,
+        account: str = "",
+    ) -> None:
+        now_local = datetime.now().astimezone()
+        ts = now_local.strftime("%H:%M:%S")
+        date_str = now_local.strftime("%Y-%m-%d")
         with self._lock:
-            self._logs.insert(0, {"time": ts, "level": level, "message": message})
+            eff_hws: list[str] = []
+            if hardwares:
+                eff_hws = [str(h) for h in hardwares if str(h).strip()]
+            elif hardware:
+                eff_hws = [str(hardware)]
+            elif self._targets_queue:
+                eff_hws = [str(t.get("accelerator") or "") for t in self._targets_queue if t.get("accelerator")]
+            elif self._target and self._target.get("accelerator"):
+                eff_hws = [str(self._target["accelerator"])]
+            eff_acct = (account or self._account_label or "").strip()
+            eff_attempt = attempt if attempt is not None else (self._attempts if self._attempts > 0 else None)
+            primary_hw = eff_hws[0] if eff_hws else ""
+            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": message}
+            if primary_hw:
+                row["hardware"] = primary_hw
+            self._logs.insert(0, row)
             del self._logs[MAX_SNIPER_LOGS:]
+        try:
+            append_sniper_log(
+                message,
+                level=level,
+                mode="poll",
+                hardware=hardware,
+                hardwares=eff_hws or None,
+                attempt=eff_attempt,
+                account=eff_acct,
+                ts_dt=now_local,
+            )
+        except Exception as exc:
+            logger.debug("Skipping sniper_logs append: %s", exc)
         append_hub_log(level, "sniper", message)
 
     def _resolve_accounts_pool(
@@ -1256,6 +1296,8 @@ class SniperQueueManager:
                         self._push_log(
                             f"防重复开卡对账命中：超时请求已在云端分配 {adopted_ep}（账号 {acct['label']}），直接接管",
                             "warn",
+                            hardware=hw_name,
+                            account=acct["label"],
                         )
                         try:
                             sess, _ = self._engine.resolve_or_create_session(
@@ -1280,6 +1322,8 @@ class SniperQueueManager:
             self._push_log(
                 f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
                 "warn",
+                hardware=hw_name,
+                account=acct["label"],
             )
             try:
                 self._engine.stop_runtime(sess.endpoint, account=aid)
@@ -1475,6 +1519,7 @@ class SniperQueueManager:
                     self._next_attempt_at = ""
 
                 round_errors: list[str] = []
+                round_failures: list[tuple[str, str, str]] = []
                 saw_429 = False
                 max_retry_after: Optional[int] = None
                 rate_limited_accounts: set[str] = set()
@@ -1557,6 +1602,9 @@ class SniperQueueManager:
                         self._push_log(
                             f"第 {attempt_no} 轮开始：经 {engine_label} 申请 {hw_name}（{acct['label']}）…",
                             "info",
+                            hardware=hw_name,
+                            attempt=attempt_no,
+                            account=acct["label"],
                         )
 
                         sess, vram_gb, exc, rejected_vram = self._try_acquire_once(
@@ -1598,6 +1646,9 @@ class SniperQueueManager:
                             self._push_log(
                                 f"成功抢到算力：{acquired['hardware']} / {acquired['shape']}{vram_note} -> {sess.name} ({acct['label']})",
                                 "success",
+                                hardware=acquired["hardware"],
+                                attempt=attempt_no,
+                                account=acct["label"],
                             )
                             self._notify_fn(
                                 "ColabHub 抢卡成功",
@@ -1630,7 +1681,9 @@ class SniperQueueManager:
                                     max_retry_after = max(max_retry_after or 0, ra)
                             tag = f"{hw_name}/{acct['label']}"
                             clean_err = _format_sniper_attempt_error(exc, hw_name)
-                            round_errors.append(f"[{tag} · {attempt_elapsed:.1f}s] {clean_err}")
+                            err_item = f"[{tag} · {attempt_elapsed:.1f}s] {clean_err}"
+                            round_errors.append(err_item)
+                            round_failures.append((hw_name, acct["label"], err_item))
                             if rejected_vram:
                                 abort_round = True
                                 break
@@ -1713,11 +1766,27 @@ class SniperQueueManager:
                     self._status_text = f"第 {attempt_no} 轮未获分配 {backoff_hint}"
 
                 if phase_log_msg:
-                    self._push_log(phase_log_msg, "info")
-                self._push_log(
-                    f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:180]}",
-                    "warn" if saw_429 else "info",
-                )
+                    self._push_log(phase_log_msg, "info", attempt=attempt_no)
+                if len(round_failures) > 1:
+                    # Archive every chip/account failure in multi-target rounds so no chip log is truncated
+                    for fail_hw, fail_acct, fail_detail in round_failures:
+                        self._push_log(
+                            f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{fail_detail}",
+                            "warn" if saw_429 else "info",
+                            hardware=fail_hw,
+                            attempt=attempt_no,
+                            account=fail_acct,
+                        )
+                else:
+                    single_hw = round_failures[0][0] if round_failures else primary_hw
+                    single_acct = round_failures[0][1] if round_failures else ""
+                    self._push_log(
+                        f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:220]}",
+                        "warn" if saw_429 else "info",
+                        hardware=single_hw,
+                        attempt=attempt_no,
+                        account=single_acct,
+                    )
                 self._save_state()
                 w = self._wait_interruptible(stop_ev, float(wait_sec))
                 if w == "stop":
@@ -1791,5 +1860,6 @@ class SniperQueueManager:
                 "throttled_cards": list(self._throttled_cards),
                 "ineligible_skipped": list(self._ineligible_skipped),
                 "heatmap": hm,
+                "log_archive": get_sniper_log_summary(),
                 "logs": list(self._logs),
             }

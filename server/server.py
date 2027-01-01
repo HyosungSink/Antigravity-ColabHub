@@ -152,6 +152,12 @@ from settings import (  # noqa: E402
 )
 from sniper import SniperQueueManager  # noqa: E402
 from sniper_heatmap import get_heatmap_summary  # noqa: E402
+from sniper_logs import (  # noqa: E402
+    backfill_from_hub_log,
+    export_sniper_logs,
+    get_sniper_log_summary,
+    query_sniper_logs,
+)
 from ssh_tunnel import SshTunnelManager  # noqa: E402
 from terminal_pty import TerminalPtyManager  # noqa: E402
 from updater import (  # noqa: E402
@@ -1042,6 +1048,7 @@ def _collect_snapshot(
         "drive_auth": get_drive_auth_summary(viewed_aid or "", settings=settings),
         "gpu_leases": live_leases,
         "heatmap": get_heatmap_summary(),
+        "sniper_log_archive": get_sniper_log_summary(),
         "sniper": sniper_manager.get_status(),
         "web_sniper": web_sniper_manager.get_status(include_secrets=False),
         "proxy": proxy_state,
@@ -1909,6 +1916,10 @@ def main() -> None:
         drive_mount_manager.restore_from_disk(reattach_tunnels=True, sync=False)
     except Exception as exc:
         logger.warning("Drive mount state restore warning: %s", exc)
+    try:
+        backfill_from_hub_log()
+    except Exception as exc:
+        logger.warning("Sniper log archive backfill warning: %s", exc)
     try:
         sniper_manager.restore_from_disk()
     except Exception as exc:

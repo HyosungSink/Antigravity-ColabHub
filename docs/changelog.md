@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.6.2
+
+- **全型号芯片排队日志全量持久化归档（`server/sniper_logs.py`）**：
+  - 彻底打破原内存 60 条截断限制，在 `<PLUGIN_DATA>/logs/sniper/` 下为所有芯片型号建立只追加 JSONL 持久化归档（`all.jsonl` + 按芯片分库 `H100.jsonl`、`G4.jsonl`、`A100.jsonl`、`L4.jsonl`、`T4.jsonl`、`V6E1.jsonl`、`V5E1.jsonl`、`CPU.jsonl`，权限 `0o600`，跨 MCP Server 与独立守护进程 `file_lock` 并发安全，自动脱敏密钥并维护 O(1) `index.json` 索引）。
+  - 完整记录后台 API 抢卡（含多卡顺位回退中每张芯片的尝试与失败详情）与网页抢卡（含 Chrome 扩展每轮未命中上报），切卡、热重载、重启与离线接管均不丢历史，并在启动时自动从 `logs/colabhub.log` 一次性无损回填历史记录。
+  - 新增 `colab_sniper(action="logs"|"export_logs")` 与抢卡面板「全量归档」查阅视图：支持按芯片快捷标签、通道（API/网页）、日志级别、关键字筛选、分页加载（`+200` / `+1000`）、复制路径及导出时间正序 `.log` 文件。
+
 ## v1.6.1
 
 ### 修复

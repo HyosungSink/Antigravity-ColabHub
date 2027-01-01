@@ -70,6 +70,7 @@ from sniper_heatmap import (
     normalize_off_peak_mode,
     record_sniper_outcome,
 )
+from sniper_logs import append_sniper_log, get_sniper_log_summary
 
 logger = logging.getLogger("colabhub.web_sniper")
 
@@ -407,7 +408,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.1"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.2"},
                     )
                     return
                 if route == "/pair":
@@ -816,11 +817,50 @@ class WebSniperManager:
             self._watching = False
         self._bridge.stop()
 
-    def _push_log(self, message: str, level: str = "info") -> None:
-        ts = datetime.now().strftime("%H:%M:%S")
+    def _push_log(
+        self,
+        message: str,
+        level: str = "info",
+        *,
+        hardware: str = "",
+        hardwares: Optional[list[str]] = None,
+        attempt: Optional[int] = None,
+        account: str = "",
+    ) -> None:
+        now_local = datetime.now().astimezone()
+        ts = now_local.strftime("%H:%M:%S")
+        date_str = now_local.strftime("%Y-%m-%d")
         with self._lock:
-            self._logs.insert(0, {"time": ts, "level": level, "message": message})
+            eff_hws: list[str] = []
+            if hardwares:
+                eff_hws = [str(h) for h in hardwares if str(h).strip()]
+            elif hardware:
+                eff_hws = [str(hardware)]
+            elif self._targets_queue:
+                eff_hws = [str(t.get("accelerator") or "") for t in self._targets_queue if t.get("accelerator")]
+            elif self._ext_target:
+                eff_hws = [str(self._ext_target)]
+            eff_acct = (account or self._account_label or "").strip()
+            eff_attempt = attempt if attempt is not None else (self._ext_attempt if self._ext_attempt > 0 else None)
+            primary_hw = eff_hws[0] if eff_hws else ""
+            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": message}
+            if primary_hw:
+                row["hardware"] = primary_hw
+            self._logs.insert(0, row)
             del self._logs[MAX_WEB_SNIPER_LOGS:]
+        try:
+            append_sniper_log(
+                message,
+                level=level,
+                mode="web",
+                hardware=hardware,
+                hardwares=eff_hws or None,
+                attempt=eff_attempt,
+                account=eff_acct,
+                ts_dt=now_local,
+            )
+        except Exception as exc:
+            logger.debug("Skipping web sniper_logs append: %s", exc)
         append_hub_log(level, "web_sniper", message)
 
     def _resolve_account(self, account: str = "") -> tuple[str, str]:
@@ -1776,6 +1816,13 @@ class WebSniperManager:
                 record_sniper_outcome(miss_target, hit=False, source="web")
             except Exception:
                 pass
+            detail_note = f"（{msg}）" if msg else ""
+            self._push_log(
+                f"Chrome 扩展第 {attempt} 轮未获分配：{miss_target}{detail_note}",
+                "info",
+                hardware=miss_target,
+                attempt=attempt,
+            )
         return self.get_extension_state()
 
     def on_extension_acquired(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1876,6 +1923,7 @@ class WebSniperManager:
                 "status_text": self._status_text,
                 "last_error": self._last_error,
                 "adopted_runtime": dict(self._adopted_runtime) if self._adopted_runtime else None,
+                "log_archive": get_sniper_log_summary(),
                 "logs": list(self._logs),
             }
             if include_secrets:

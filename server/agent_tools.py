@@ -1064,16 +1064,25 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         except Exception as exc:
             return srv._error_result(f"Google Drive 操作失败：{exc}")
 
-    # 12. colab_sniper (4 -> 1: colab_sniper_start/status/stop + colab_web_sniper)
+    # 12. colab_sniper (4 -> 1: colab_sniper_start/status/stop + colab_web_sniper + full chip log archive)
     @mcp.tool(
         name="colab_sniper",
         title="GPU/TPU Sniper (Web & Background Poll)",
-        description="Snipe scarce GPUs/TPUs via Colab Web bridge (mode='web') or headless Public API polling (mode='poll').",
+        description="Snipe GPUs/TPUs via Colab Web or headless Public API polling, and inspect/export full per-chip queue logs.",
         meta=MODEL_AND_APP_META,
     )
     async def colab_sniper(
-        mode: Literal["web", "poll"] = "web",
-        action: Literal["status", "start", "stop", "adopt_now", "resume", "pair_extension"] = "status",
+        mode: Literal["web", "poll", "all"] = "web",
+        action: Literal[
+            "status",
+            "start",
+            "stop",
+            "adopt_now",
+            "resume",
+            "pair_extension",
+            "logs",
+            "export_logs",
+        ] = "status",
         accelerator: str = "A100",
         fallback_accelerators: str = "",
         high_mem: bool = False,
@@ -1100,10 +1109,58 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         drive_account: str = "",
         drive_mode: str = "auto",
         auto_launch_chrome: bool = True,
+        log_hardware: str = "",
+        log_level: str = "",
+        log_search: str = "",
+        log_limit: int = 200,
+        log_offset: int = 0,
     ) -> types.CallToolResult:
         m = (mode or "web").strip().lower()
         act = (action or "status").strip().lower()
         try:
+            if act == "logs":
+                res = await asyncio.to_thread(
+                    srv.query_sniper_logs,
+                    hardware=log_hardware,
+                    mode=m,
+                    level=log_level,
+                    search=log_search,
+                    limit=log_limit,
+                    offset=log_offset,
+                )
+                hw_disp = res["hardware"]
+                by_hw_str = ", ".join(f"{k}:{v}" for k, v in (res.get("by_hardware") or {}).items()) or "none"
+                preview_lines = [
+                    f"[{e.get('date', '')} {e.get('time', '')}] [{e.get('hardware', '')}] "
+                    f"[{'WEB' if e.get('mode') == 'web' else 'API'}] {e.get('message', '')}"
+                    for e in (res.get("entries") or [])[:25]
+                ]
+                txt = (
+                    f"Sniper Log Archive ({hw_disp} | mode={res['mode']}): "
+                    f"showing {res['count']} of {res['total_matched']} matched "
+                    f"(total archived: {res['total_archived']} | chips: {by_hw_str})\n"
+                    f"File: {res['file_path']}"
+                    + ("\n\n" + "\n".join(preview_lines) if preview_lines else "\n(no matching entries)")
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=txt)],
+                    structuredContent=res,
+                )
+
+            if act == "export_logs":
+                res = await asyncio.to_thread(
+                    srv.export_sniper_logs,
+                    hardware=log_hardware,
+                    mode=m,
+                    level=log_level,
+                    search=log_search,
+                )
+                txt = f"Exported {res['count']} sniper log entries ({res['hardware']}) -> {res['export_path']}"
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=txt)],
+                    structuredContent=res,
+                )
+
             if m == "poll":
                 if act == "status":
                     st = srv.sniper_manager.get_status()

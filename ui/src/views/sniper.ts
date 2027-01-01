@@ -178,6 +178,249 @@ function renderSniperDrivePresetRow(snap: Snapshot, disabled: boolean): string {
   `;
 }
 
+function renderSniperLogsCard(snap: Snapshot, viewMode: "web" | "cli"): string {
+  const ws = snap.web_sniper;
+  const sniper = snap.sniper;
+  const archiveMeta =
+    snap.sniper_log_archive || sniper?.log_archive || ws?.log_archive || null;
+  const byHw = archiveMeta?.by_hardware || state.sniperArchiveByHw || {};
+  const totalArchived = archiveMeta?.total_entries ?? state.sniperArchiveTotalArchived ?? 0;
+  const archiveDir = archiveMeta?.dir || state.sniperArchiveDir || "";
+  const liveLogs = viewMode === "web" ? ws?.logs || [] : sniper?.logs || [];
+
+  const knownChips = ["H100", "G4", "A100", "L4", "T4", "V6E1", "V5E1", "V2-8", "CPU"];
+  const extraChips = Object.keys(byHw).filter((c) => !knownChips.includes(c));
+  const chipsWithCounts = [...knownChips.filter((c) => (byHw[c] || 0) > 0), ...extraChips];
+  const allChipOptions = Array.from(new Set([...knownChips, ...extraChips]));
+
+  const isArchive = state.sniperLogTab === "archive";
+  const headerStats =
+    viewMode === "web"
+      ? t(
+          `巡检 ${ws?.checks || 0} 次 · Webhook ${ws?.webhook_hits || 0} 次 · 已全量保存 ${totalArchived} 条`,
+          `Checks: ${ws?.checks || 0} · Webhooks: ${ws?.webhook_hits || 0} · Archived: ${totalArchived}`
+        )
+      : t(
+          `已尝试 ${sniper?.attempts || 0} 轮 · 已全量保存 ${totalArchived} 条`,
+          `Attempts: ${sniper?.attempts || 0} · Archived: ${totalArchived}`
+        );
+
+  const chipQuickBar = `
+    <div class="sniper-archive-chips">
+      <button
+        type="button"
+        class="preset-chip ${isArchive && !state.sniperArchiveHw ? "sniper-chip-active" : ""}"
+        data-archive-hw=""
+      >${escapeHtml(t(`全部芯片 (${totalArchived})`, `All Chips (${totalArchived})`))}</button>
+      ${chipsWithCounts
+        .map(
+          (chip) => `
+          <button
+            type="button"
+            class="preset-chip ${isArchive && state.sniperArchiveHw === chip ? "sniper-chip-active" : ""}"
+            data-archive-hw="${escapeHtml(chip)}"
+          >${escapeHtml(`${chip} (${byHw[chip] || 0})`)}</button>`
+        )
+        .join("")}
+      <select id="sniper-archive-hw-select" class="select-input select-xs" aria-label="${escapeHtml(t("按芯片筛选日志", "Filter logs by chip"))}">
+        <option value="" ${!state.sniperArchiveHw ? "selected" : ""}>${escapeHtml(t("切换芯片型号...", "All chips..."))}</option>
+        ${allChipOptions
+          .map(
+            (chip) =>
+              `<option value="${escapeHtml(chip)}" ${state.sniperArchiveHw === chip ? "selected" : ""}>${escapeHtml(
+                `${chip} (${byHw[chip] || 0})`
+              )}</option>`
+          )
+          .join("")}
+      </select>
+    </div>
+  `;
+
+  let bodyHtml = "";
+  if (!isArchive) {
+    const emptyMsg =
+      viewMode === "web"
+        ? t(
+            "暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可使用浏览器原生分配通道。",
+            "No web handoff logs yet. Connect in Chrome at colab.research.google.com, configure a colab-gpu-grabber Webhook, or load the bundled Chrome extension."
+          )
+        : t(
+            "暂无排队日志。后台无浏览器纯 API 模式，支持多账号轮询、显存验收与预约定时。",
+            "No queue logs yet. Headless API mode supports multi-account rotation, Min-VRAM checks, and scheduled starts."
+          );
+    const liveRows =
+      liveLogs.length > 0
+        ? liveLogs
+            .map(
+              (l) => `
+            <div class="sniper-log-row sniper-log-${escapeHtml(l.level)}">
+              <span class="sniper-log-time">${escapeHtml(l.time)}</span>
+              ${l.hardware ? `<span class="sniper-log-chip">${escapeHtml(l.hardware)}</span>` : ""}
+              <span class="sniper-log-msg">${escapeHtml(l.message)}</span>
+            </div>`
+            )
+            .join("")
+        : `<div class="tiny-label">${escapeHtml(emptyMsg)}</div>`;
+
+    bodyHtml = `
+      <div class="sniper-log-box">${liveRows}</div>
+      <div class="sniper-archive-footer">
+        <span class="tiny-label">
+          ${escapeHtml(
+            t(
+              `实时视图展示最近 ${liveLogs.length} 条；所有型号芯片日志均已永久全量归档（重启/切卡不丢）`,
+              `Live feed shows latest ${liveLogs.length}; full per-chip logs are archived permanently across reloads`
+            )
+          )}
+          ${archiveDir ? ` · <code>${escapeHtml(archiveDir)}</code>` : ""}
+        </span>
+        <div class="controls">
+          ${
+            archiveDir
+              ? `<button type="button" id="btn-sniper-copy-log-dir" class="btn btn-secondary btn-xs">${escapeHtml(
+                  state.copiedKey === "sniper_log_dir" ? t("已复制目录", "Copied Dir") : t("复制日志目录", "Copy Log Dir")
+                )}</button>`
+              : ""
+          }
+          <button type="button" id="btn-sniper-open-archive" class="btn btn-secondary btn-xs">${escapeHtml(
+            t(`查阅全量归档 (${totalArchived})`, `Browse Full Archive (${totalArchived})`)
+          )}</button>
+        </div>
+      </div>
+    `;
+  } else {
+    const entries = state.sniperArchiveEntries || [];
+    const archiveRows = state.sniperArchiveLoading && entries.length === 0
+      ? `<div class="tiny-label">${escapeHtml(t("正在加载全量归档日志...", "Loading archived queue logs..."))}</div>`
+      : entries.length > 0
+      ? entries
+          .map((e) => {
+            const stamp = e.date ? `${e.date} ${e.time}` : e.time;
+            const modeTag = e.mode === "web" ? "Web" : "API";
+            return `
+              <div class="sniper-log-row sniper-log-${escapeHtml(e.level)}">
+                <span class="sniper-log-time">${escapeHtml(stamp)}</span>
+                <span class="sniper-log-chip">${escapeHtml(e.hardware || "GENERAL")}</span>
+                <span class="sniper-log-mode">${modeTag}</span>
+                <span class="sniper-log-msg">${escapeHtml(e.message)}</span>
+              </div>`;
+          })
+          .join("")
+      : `<div class="tiny-label">${escapeHtml(
+          t(
+            state.sniperArchiveHw
+              ? `暂无 ${state.sniperArchiveHw} 芯片的匹配归档日志。`
+              : "暂无匹配的归档日志。",
+            state.sniperArchiveHw
+              ? `No archived queue logs matched for ${state.sniperArchiveHw}.`
+              : "No archived queue logs matched."
+          )
+        )}</div>`;
+
+    const displayPath =
+      state.sniperArchiveFilePath ||
+      (archiveDir
+        ? `${archiveDir}/${state.sniperArchiveHw || "all"}.jsonl`
+        : "");
+
+    bodyHtml = `
+      <div class="sniper-archive-filters">
+        <select id="sniper-archive-mode-select" class="select-input select-xs">
+          <option value="all" ${state.sniperArchiveMode === "all" ? "selected" : ""}>${escapeHtml(t("全部通道 (API+网页)", "All Modes (API+Web)"))}</option>
+          <option value="poll" ${state.sniperArchiveMode === "poll" ? "selected" : ""}>${escapeHtml(t("仅后台 API", "Headless API Only"))}</option>
+          <option value="web" ${state.sniperArchiveMode === "web" ? "selected" : ""}>${escapeHtml(t("仅网页抢卡", "Web Sniper Only"))}</option>
+        </select>
+        <select id="sniper-archive-level-select" class="select-input select-xs">
+          <option value="all" ${state.sniperArchiveLevel === "all" ? "selected" : ""}>${escapeHtml(t("全部级别", "All Levels"))}</option>
+          <option value="success" ${state.sniperArchiveLevel === "success" ? "selected" : ""}>${escapeHtml(t("仅成功抢到", "Success Only"))}</option>
+          <option value="warn" ${state.sniperArchiveLevel === "warn" ? "selected" : ""}>${escapeHtml(t("仅告警/429", "Warnings / 429"))}</option>
+          <option value="info" ${state.sniperArchiveLevel === "info" ? "selected" : ""}>${escapeHtml(t("仅常规轮次", "Info Only"))}</option>
+        </select>
+        <input
+          id="sniper-archive-search-input"
+          class="code-input sniper-archive-search"
+          type="text"
+          placeholder="${escapeHtml(t("搜索关键字、账号或轮次（回车筛选）", "Search keyword, account, or round (Enter)"))}"
+          value="${escapeHtml(state.sniperArchiveSearch)}"
+        />
+        <button type="button" id="btn-sniper-archive-refresh" class="btn btn-secondary btn-xs" ${state.sniperArchiveLoading ? "disabled" : ""}>${escapeHtml(
+          state.sniperArchiveLoading ? t("加载中...", "Loading...") : t("筛选/刷新", "Refresh")
+        )}</button>
+        <button type="button" id="btn-sniper-archive-export" class="btn btn-secondary btn-xs" ${state.sniperArchiveExporting ? "disabled" : ""}>${escapeHtml(
+          state.sniperArchiveExporting ? t("导出中...", "Exporting...") : t("导出 .log", "Export .log")
+        )}</button>
+        ${
+          displayPath
+            ? `<button type="button" id="btn-sniper-archive-copy-path" class="btn btn-secondary btn-xs">${escapeHtml(
+                state.copiedKey === "sniper_archive_file" ? t("已复制路径", "Copied") : t("复制文件路径", "Copy File")
+              )}</button>`
+            : ""
+        }
+      </div>
+      ${
+        state.sniperArchiveError
+          ? `<div class="tiny-label" style="color:var(--danger, #ef4444);margin-bottom:6px">${escapeHtml(state.sniperArchiveError)}</div>`
+          : ""
+      }
+      <div class="sniper-log-box sniper-log-box-archive">${archiveRows}</div>
+      <div class="sniper-archive-footer">
+        <span class="tiny-label">
+          ${escapeHtml(
+            t(
+              `已显示 ${entries.length} / ${state.sniperArchiveTotalMatched} 条匹配（总归档 ${state.sniperArchiveTotalArchived || totalArchived} 条）`,
+              `Showing ${entries.length} of ${state.sniperArchiveTotalMatched} matched (${state.sniperArchiveTotalArchived || totalArchived} total)`
+            )
+          )}
+          ${displayPath ? ` · <code>${escapeHtml(displayPath)}</code>` : ""}
+        </span>
+        <div class="controls">
+          ${
+            state.sniperArchiveHasMore
+              ? `<button type="button" id="btn-sniper-archive-more" class="btn btn-primary btn-xs" ${state.sniperArchiveLoading ? "disabled" : ""}>${escapeHtml(
+                  state.sniperArchiveLoading ? t("加载中...", "Loading...") : t("加载更早 200 条", "Load Older 200")
+                )}</button>
+                <button type="button" id="btn-sniper-archive-more-1000" class="btn btn-secondary btn-xs" ${state.sniperArchiveLoading ? "disabled" : ""}>${escapeHtml(
+                  t("加载更早 1000 条", "Load Older 1000")
+                )}</button>`
+              : ""
+          }
+        </div>
+      </div>
+      ${
+        state.sniperArchiveLastExportPath
+          ? `<div class="tiny-label" style="margin-top:6px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span>${escapeHtml(t("已导出可读日志文件：", "Exported readable log:"))} <code>${escapeHtml(state.sniperArchiveLastExportPath)}</code></span>
+              <button type="button" id="btn-sniper-copy-export" class="btn btn-secondary btn-xs">${escapeHtml(
+                state.copiedKey === "sniper_export_path" ? t("已复制", "Copied") : t("复制导出路径", "Copy Path")
+              )}</button>
+            </div>`
+          : ""
+      }
+    `;
+  }
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div class="item-top">
+          <span class="card-title">${escapeHtml(t("排队日志（全量保存）", "Queue Logs (Full Archive)"))}</span>
+          <div class="sniper-log-tabs">
+            <button type="button" id="btn-sniper-log-tab-live" class="preset-chip ${!isArchive ? "sniper-chip-active" : ""}">${escapeHtml(
+              t(`实时流 (${liveLogs.length})`, `Live (${liveLogs.length})`)
+            )}</button>
+            <button type="button" id="btn-sniper-log-tab-archive" class="preset-chip ${isArchive ? "sniper-chip-active" : ""}">${escapeHtml(
+              t(`全量归档 (${totalArchived})`, `Full Archive (${totalArchived})`)
+            )}</button>
+          </div>
+        </div>
+        <span class="tiny-label">${escapeHtml(headerStats)}</span>
+      </div>
+      ${chipQuickBar}
+      ${bodyHtml}
+    </section>
+  `;
+}
+
 function renderWebSniper(snap: Snapshot): string {
   const ws = snap.web_sniper;
   const isWatching = Boolean(ws?.watching);
@@ -285,25 +528,6 @@ function renderWebSniper(snap: Snapshot): string {
       ? rawToken
       : ws.bridge_token_masked
     : "—";
-
-  const logs = ws?.logs || [];
-  const logsHtml =
-    logs.length > 0
-      ? logs
-          .map(
-            (l) => `
-          <div class="sniper-log-row sniper-log-${escapeHtml(l.level)}">
-            <span class="sniper-log-time">${escapeHtml(l.time)}</span>
-            <span class="sniper-log-msg">${escapeHtml(l.message)}</span>
-          </div>`
-          )
-          .join("")
-      : `<div class="tiny-label">${escapeHtml(
-          t(
-            "暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可使用浏览器原生分配通道。",
-            "No web handoff logs yet. Connect in Chrome at colab.research.google.com, configure a colab-gpu-grabber Webhook, or load the bundled Chrome extension."
-          )
-        )}</div>`;
 
   return `
     <section class="card">
@@ -584,13 +808,7 @@ function renderWebSniper(snap: Snapshot): string {
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <span class="card-title">${escapeHtml(t("网页抢卡与自动接管日志", "Web Sniper & Handoff Logs"))}</span>
-        <span class="tiny-label">${escapeHtml(t(`巡检 ${ws?.checks || 0} 次 · Webhook ${ws?.webhook_hits || 0} 次`, `Checks: ${ws?.checks || 0} · Webhooks: ${ws?.webhook_hits || 0}`))}</span>
-      </div>
-      <div class="sniper-log-box">${logsHtml}</div>
-    </section>
+    ${renderSniperLogsCard(snap, "web")}
   `;
 }
 
@@ -710,20 +928,6 @@ function renderCliSniper(snap: Snapshot): string {
       </div>
     `
     : "";
-
-  const logs = sniper?.logs || [];
-  const logsHtml =
-    logs.length > 0
-      ? logs
-          .map(
-            (l) => `
-          <div class="sniper-log-row sniper-log-${escapeHtml(l.level)}">
-            <span class="sniper-log-time">${escapeHtml(l.time)}</span>
-            <span class="sniper-log-msg">${escapeHtml(l.message)}</span>
-          </div>`
-          )
-          .join("")
-      : `<div class="tiny-label">${escapeHtml(t("暂无排队日志。后台无浏览器纯 API 模式，支持多账号轮询、显存验收与预约定时。", "No queue logs yet. Headless API mode supports multi-account rotation, Min-VRAM checks, and scheduled starts."))}</div>`;
 
   const pubReady = Boolean(snap.public_api?.ready);
   const forcedTunnel = snap.public_api?.api_backend === "tunnel";
@@ -1093,13 +1297,7 @@ function renderCliSniper(snap: Snapshot): string {
       </div>
     </section>
 
-    <section class="card">
-      <div class="card-head">
-        <span class="card-title">${escapeHtml(t("排队实时日志", "Live Queue Logs"))}</span>
-        <span class="tiny-label">${escapeHtml(t(`已尝试 ${sniper?.attempts || 0} 轮 · 保留最近 60 条`, `Attempts: ${sniper?.attempts || 0} · Last 60 entries`))}</span>
-      </div>
-      <div class="sniper-log-box">${logsHtml}</div>
-    </section>
+    ${renderSniperLogsCard(snap, "cli")}
   `;
 }
 

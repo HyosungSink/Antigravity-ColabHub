@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.6.1" }, {});
+const app = new App({ name: "ColabHub", version: "1.6.2" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -844,6 +844,9 @@ async function pollSniperStatus() {
       if (sc?.sniper && state.currentSnapshot) {
         const wasRunning = Boolean(state.currentSnapshot.sniper?.running);
         state.currentSnapshot.sniper = sc.sniper;
+        if (sc.sniper.log_archive) {
+          state.currentSnapshot.sniper_log_archive = sc.sniper.log_archive;
+        }
         if (wasRunning && !sc.sniper.running && sc.sniper.acquired_runtime) {
           showToast(
             t(
@@ -871,6 +874,9 @@ async function pollSniperStatus() {
         const wasWatching = Boolean(state.currentSnapshot.web_sniper?.watching);
         const wasPaused = Boolean(state.currentSnapshot.web_sniper?.paused_human);
         state.currentSnapshot.web_sniper = wsc.web_sniper;
+        if (wsc.web_sniper.log_archive) {
+          state.currentSnapshot.sniper_log_archive = wsc.web_sniper.log_archive;
+        }
         if (!wasPaused && wsc.web_sniper.paused_human) {
           showToast(
             t(
@@ -897,7 +903,12 @@ async function pollSniperStatus() {
     }
 
     syncSniperPolling();
-    if (shouldRender && !isUserTyping() && state.activeTab === "sniper") {
+    if (
+      shouldRender &&
+      !isUserTyping() &&
+      state.activeTab === "sniper" &&
+      state.sniperLogTab !== "archive"
+    ) {
       render();
     }
   } catch {
@@ -1098,6 +1109,7 @@ function shouldSkipSilentRender(): boolean {
     state.showSettings ||
     state.showAccountDrawer ||
     state.showBillingEditor ||
+    (state.activeTab === "sniper" && state.sniperLogTab === "archive") ||
     (state.activeTab === "console" && !state.toastMessage)
   );
 }
@@ -1818,6 +1830,92 @@ async function handleStopSniper() {
     showToast(`${t("停止抢卡失败", "Stop sniper error")}: ${err?.message || err}`, "error");
   } finally {
     state.sniperBusy = false;
+    render();
+  }
+}
+
+async function loadSniperArchiveLogs(append = false, pageLimit = 200) {
+  const myEpoch = ++state.sniperArchiveEpoch;
+  state.sniperArchiveLoading = true;
+  state.sniperArchiveError = null;
+  if (!append) {
+    state.sniperArchiveNextOffset = 0;
+  }
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_sniper",
+      arguments: {
+        action: "logs",
+        mode: state.sniperArchiveMode,
+        log_hardware: state.sniperArchiveHw,
+        log_level: state.sniperArchiveLevel === "all" ? "" : state.sniperArchiveLevel,
+        log_search: state.sniperArchiveSearch.trim(),
+        log_limit: pageLimit,
+        log_offset: append ? state.sniperArchiveNextOffset : 0,
+      },
+    });
+    if (myEpoch !== state.sniperArchiveEpoch) return;
+    const sc: any = res.structuredContent;
+    if (res.isError || !sc || sc.ok === false) {
+      state.sniperArchiveError = sc?.error || t("读取全量排队日志失败", "Failed to load archived logs");
+    } else {
+      const incoming = Array.isArray(sc.entries) ? sc.entries : [];
+      state.sniperArchiveEntries = append
+        ? [...state.sniperArchiveEntries, ...incoming]
+        : incoming;
+      state.sniperArchiveTotalMatched = Number(sc.total_matched || 0);
+      state.sniperArchiveTotalArchived = Number(sc.total_archived || 0);
+      state.sniperArchiveHasMore = Boolean(sc.has_more);
+      state.sniperArchiveNextOffset = Number(sc.next_offset || state.sniperArchiveEntries.length);
+      state.sniperArchiveFilePath = String(sc.file_path || "");
+      state.sniperArchiveDir = String(sc.archive_dir || "");
+      state.sniperArchiveByHw = sc.by_hardware || {};
+      state.sniperArchiveLoadedOnce = true;
+    }
+  } catch (err: any) {
+    if (myEpoch !== state.sniperArchiveEpoch) return;
+    state.sniperArchiveError = `${t("读取归档日志失败", "Failed to load logs")}: ${err?.message || err}`;
+  } finally {
+    if (myEpoch === state.sniperArchiveEpoch) {
+      state.sniperArchiveLoading = false;
+      render();
+    }
+  }
+}
+
+async function exportSniperArchiveLogs() {
+  if (state.sniperArchiveExporting) return;
+  state.sniperArchiveExporting = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_sniper",
+      arguments: {
+        action: "export_logs",
+        mode: state.sniperArchiveMode,
+        log_hardware: state.sniperArchiveHw,
+        log_level: state.sniperArchiveLevel === "all" ? "" : state.sniperArchiveLevel,
+        log_search: state.sniperArchiveSearch.trim(),
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || !sc || sc.ok === false) {
+      showToast(sc?.error || t("导出日志失败", "Failed to export logs"), "error");
+    } else {
+      state.sniperArchiveLastExportPath = String(sc.export_path || "");
+      showToast(
+        t(
+          `已导出 ${sc.count || 0} 条 ${sc.hardware || "ALL"} 排队日志`,
+          `Exported ${sc.count || 0} ${sc.hardware || "ALL"} queue log entries`
+        ),
+        "success"
+      );
+    }
+  } catch (err: any) {
+    showToast(`${t("导出日志失败", "Export failed")}: ${err?.message || err}`, "error");
+  } finally {
+    state.sniperArchiveExporting = false;
     render();
   }
 }
@@ -3756,6 +3854,80 @@ function bindEvents() {
   });
   document.getElementById("btn-sniper-stop")?.addEventListener("click", () => {
     void handleStopSniper();
+  });
+
+  // Full per-chip sniper log archive handlers
+  document.getElementById("btn-sniper-log-tab-live")?.addEventListener("click", () => {
+    state.sniperLogTab = "live";
+    render();
+  });
+  document.getElementById("btn-sniper-log-tab-archive")?.addEventListener("click", () => {
+    state.sniperLogTab = "archive";
+    void loadSniperArchiveLogs(false, 200);
+  });
+  document.getElementById("btn-sniper-open-archive")?.addEventListener("click", () => {
+    state.sniperLogTab = "archive";
+    void loadSniperArchiveLogs(false, 200);
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-archive-hw]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sniperArchiveHw = btn.dataset.archiveHw || "";
+      state.sniperLogTab = "archive";
+      void loadSniperArchiveLogs(false, 200);
+    });
+  });
+  document.getElementById("sniper-archive-hw-select")?.addEventListener("change", (e) => {
+    state.sniperArchiveHw = (e.target as HTMLSelectElement).value || "";
+    state.sniperLogTab = "archive";
+    void loadSniperArchiveLogs(false, 200);
+  });
+  document.getElementById("sniper-archive-mode-select")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    state.sniperArchiveMode = val === "poll" || val === "web" ? val : "all";
+    void loadSniperArchiveLogs(false, 200);
+  });
+  document.getElementById("sniper-archive-level-select")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    state.sniperArchiveLevel =
+      val === "info" || val === "warn" || val === "success" ? val : "all";
+    void loadSniperArchiveLogs(false, 200);
+  });
+  document.getElementById("sniper-archive-search-input")?.addEventListener("input", (e) => {
+    state.sniperArchiveSearch = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("sniper-archive-search-input")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") {
+      e.preventDefault();
+      void loadSniperArchiveLogs(false, 200);
+    }
+  });
+  document.getElementById("btn-sniper-archive-refresh")?.addEventListener("click", () => {
+    void loadSniperArchiveLogs(false, 200);
+  });
+  document.getElementById("btn-sniper-archive-more")?.addEventListener("click", () => {
+    void loadSniperArchiveLogs(true, 200);
+  });
+  document.getElementById("btn-sniper-archive-more-1000")?.addEventListener("click", () => {
+    void loadSniperArchiveLogs(true, 1000);
+  });
+  document.getElementById("btn-sniper-archive-export")?.addEventListener("click", () => {
+    void exportSniperArchiveLogs();
+  });
+  document.getElementById("btn-sniper-copy-log-dir")?.addEventListener("click", () => {
+    const dir =
+      state.currentSnapshot?.sniper_log_archive?.dir ||
+      state.currentSnapshot?.sniper?.log_archive?.dir ||
+      state.sniperArchiveDir;
+    if (dir) void copyText(dir, "sniper_log_dir");
+  });
+  document.getElementById("btn-sniper-archive-copy-path")?.addEventListener("click", () => {
+    const fp = state.sniperArchiveFilePath;
+    if (fp) void copyText(fp, "sniper_archive_file");
+  });
+  document.getElementById("btn-sniper-copy-export")?.addEventListener("click", () => {
+    if (state.sniperArchiveLastExportPath) {
+      void copyText(state.sniperArchiveLastExportPath, "sniper_export_path");
+    }
   });
 
   // Web Sniper handlers

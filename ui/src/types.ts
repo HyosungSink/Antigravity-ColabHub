@@ -446,7 +446,31 @@ export interface KeepAliveInfo {
 
 export interface SniperLogEntry {
   time: string;
+  date?: string;
   level: string;
+  hardware?: string;
+  message: string;
+}
+
+export interface SniperLogArchiveSummary {
+  dir: string;
+  all_file: string;
+  total_entries: number;
+  by_hardware: Record<string, number>;
+  hardwares: string[];
+  updated_at: string;
+}
+
+export interface SniperArchivedLogEntry {
+  ts: string;
+  date: string;
+  time: string;
+  hardware: string;
+  hardwares?: string[];
+  mode: "poll" | "web" | string;
+  level: string;
+  attempt?: number;
+  account?: string;
   message: string;
 }
 
@@ -548,6 +572,7 @@ export interface WebSniperInfo {
   status_text: string;
   last_error: string;
   adopted_runtime: SniperAcquiredRuntime | null;
+  log_archive?: SniperLogArchiveSummary;
   logs: SniperLogEntry[];
 }
 
@@ -595,6 +620,7 @@ export interface SniperInfo {
   throttled_cards?: string[];
   ineligible_skipped?: string[];
   heatmap?: HeatmapSummaryInfo;
+  log_archive?: SniperLogArchiveSummary;
   logs: SniperLogEntry[];
 }
 
@@ -752,6 +778,7 @@ export interface Snapshot {
   drive_auth?: DriveAuthInfo;
   gpu_leases?: Record<string, GpuLeaseInfo>;
   heatmap?: HeatmapSummaryInfo;
+  sniper_log_archive?: SniperLogArchiveSummary;
   sniper?: SniperInfo;
   web_sniper?: WebSniperInfo;
   proxy?: ProxyStateInfo;
@@ -894,6 +921,27 @@ export interface AppState {
     bridge_token: string;
     webhook_url: string;
   } | null;
+
+  // Full per-chip sniper log archive viewer
+  sniperLogTab: "live" | "archive";
+  sniperArchiveHw: string;
+  sniperArchiveMode: "all" | "poll" | "web";
+  sniperArchiveLevel: "all" | "info" | "warn" | "success";
+  sniperArchiveSearch: string;
+  sniperArchiveEntries: SniperArchivedLogEntry[];
+  sniperArchiveTotalMatched: number;
+  sniperArchiveTotalArchived: number;
+  sniperArchiveHasMore: boolean;
+  sniperArchiveNextOffset: number;
+  sniperArchiveFilePath: string;
+  sniperArchiveDir: string;
+  sniperArchiveByHw: Record<string, number>;
+  sniperArchiveLoading: boolean;
+  sniperArchiveExporting: boolean;
+  sniperArchiveLastExportPath: string;
+  sniperArchiveError: string | null;
+  sniperArchiveLoadedOnce: boolean;
+  sniperArchiveEpoch: number;
 
   authUrl: string | null;
   authCodeDraft: string;

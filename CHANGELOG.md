@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.2 (2027-01-01)
+- **Full Per-Chip Persistent Sniper Queue Log Archive (`server/sniper_logs.py`, `server/sniper.py`, `server/web_sniper_bridge.py`, `server/agent_tools.py`, `ui/src/views/sniper.ts`)**:
+  - Replaced the 60-entry truncation limit with a full, append-only JSONL archive under `<PLUGIN_DATA>/logs/sniper/` (`all.jsonl` plus dedicated per-chip archives such as `H100.jsonl`, `G4.jsonl`, `A100.jsonl`, `L4.jsonl`, `T4.jsonl`, `V6E1.jsonl`, `V5E1.jsonl`, `CPU.jsonl`, `0o600`, cross-process `file_lock` safe across MCP Server and Standalone Daemon, with automatic secret scrubbing and O(1) `index.json` counters).
+  - Archived every chip's attempts and outcomes across both Headless API Sniper (including every chip in multi-target fallback chains) and Web Sniper (including Chrome companion extension miss reports), surviving chip switches, hot reloads, restarts, and offline daemon handoffs.
+  - Added one-time idempotent startup migration (`backfill_from_hub_log()`) importing earlier `[sniper]` / `[web_sniper]` entries from `logs/colabhub.log` so existing rounds are preserved.
+  - Added `colab_sniper(action="logs"|"export_logs", mode="all"|"poll"|"web", log_hardware=..., log_level=..., log_search=..., log_limit=..., log_offset=...)` and an interactive **Full Archive** viewer in the Sniper dashboard with per-chip quick pills, mode/level/keyword filters, newest-first pagination (`+200` / `+1000`), path copy, and chronological `.log` export.
+
 ## v1.6.1 (2027-01-01)
 - Preserved caller-supplied timezone (`now_dt.tzinfo`) in `evaluate_off_peak_window()` and `next_off_peak_start()` on UTC CI runners.
 
