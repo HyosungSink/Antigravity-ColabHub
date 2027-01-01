@@ -177,6 +177,7 @@ function openSettingsDrawer() {
   state.proxyEnabledDraft = proxy?.proxy_enabled ?? prefs?.proxy_enabled ?? false;
   state.proxyUrlDraft = proxy?.proxy_url ?? prefs?.proxy_url ?? "";
   state.proxyBypassDraft = proxy?.proxy_bypass ?? prefs?.proxy_bypass ?? "localhost,127.0.0.1,::1";
+  state.proxyAutoDiscoverDraft = proxy?.proxy_auto_discover ?? prefs?.proxy_auto_discover ?? true;
   state.proxyTestMessage = null;
   state.proxyTestOk = null;
   state.confirmingSignOut = false;
@@ -878,6 +879,7 @@ async function handleProxySave() {
         proxy_enabled: state.proxyEnabledDraft,
         proxy_url: state.proxyUrlDraft.trim(),
         proxy_bypass: state.proxyBypassDraft.trim(),
+        proxy_auto_discover: state.proxyAutoDiscoverDraft,
       },
     });
     const sc: any = res.structuredContent;
@@ -2207,6 +2209,9 @@ function bindEvents() {
   });
   document.getElementById("set-proxy-enabled")?.addEventListener("change", (e) => {
     state.proxyEnabledDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("set-proxy-auto-discover")?.addEventListener("change", (e) => {
+    state.proxyAutoDiscoverDraft = (e.target as HTMLInputElement).checked;
   });
   document.getElementById("set-proxy-url")?.addEventListener("input", (e) => {
     state.proxyUrlDraft = (e.target as HTMLInputElement).value;

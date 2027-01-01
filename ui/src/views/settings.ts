@@ -42,6 +42,7 @@ export function renderSettingsPanel(snap: Snapshot): string {
     proxyMode === "env" ||
     proxyMode === "self" ||
     proxyMode === "system" ||
+    proxyMode === "auto_local" ||
     (proxyMode === "direct" && tunDetected)
       ? "pill-ok"
       : "pill-muted";
@@ -54,6 +55,8 @@ export function renderSettingsPanel(snap: Snapshot): string {
       ? "独立免 TUN"
       : proxyMode === "system"
       ? "系统代理"
+      : proxyMode === "auto_local"
+      ? "自动免 TUN"
       : tunDetected
       ? `系统 TUN (${proxy?.tun_interface})`
       : "应用层直连";
@@ -63,13 +66,17 @@ export function renderSettingsPanel(snap: Snapshot): string {
     proxyExplainHtml = `<div class="tiny-label">检测到外部免 TUN（${escapeHtml(
       proxy.backoff_source === "powertools" ? "Agy Powertools" : "进程环境变量"
     )}），ColabHub 已自动退让并直接复用该代理，避免冲突。</div>`;
+  } else if (proxyMode === "auto_local") {
+    proxyExplainHtml = `<div class="tiny-label">说明：未检测到系统 TUN 和系统代理，ColabHub 已自动发现本机可用的 Clash / 代理端口并<strong>临时免 TUN 接入</strong>（不写死配置）。如日后关闭代理软件会自动失效并回退直连；如需强制直连可取消勾选下方「自动发现」。</div>`;
   } else if (proxyMode === "direct" && tunDetected) {
     const gwPart = proxy?.tun_gateway ? ` / ${escapeHtml(proxy.tun_gateway)}` : "";
     proxyExplainHtml = `<div class="tiny-label">说明：当前为<strong>应用层直连</strong>（不额外再套一层代理），请求进入系统内核后会由 <code>${escapeHtml(
       proxy?.tun_interface || "utun"
-    )}${gwPart}</code> 虚拟网卡自动接管走 Clash / VPN，<strong>无需再配置代理端口</strong>。若日后关闭 TUN 模式，可打开 Clash「系统代理」自动跟随，或点右上角「自动检测」直接绑定本地端口。</div>`;
+    )}${gwPart}</code> 虚拟网卡自动接管走 Clash / VPN，<strong>无需再配置代理端口</strong>。若日后关闭 TUN 模式，ColabHub 会自动发现本机 Clash 端口免 TUN 接入。</div>`;
   } else if (proxyMode === "direct") {
-    proxyExplainHtml = `<div class="tiny-label">说明：本模块用于免 TUN 直连本机代理软件（如 Clash 7897 / v2ray 10808）。① 若已开 Clash TUN 模式，保持此处直连即可；② 若开启 Clash「系统代理」，ColabHub 会自动跟随；③ 两者都不开时，点右上角「自动检测」→「保存代理」即可绑定本地端口。</div>`;
+    proxyExplainHtml = `<div class="tiny-label">说明：当前无 TUN、无系统代理，且未发现可用本地代理端口${
+      proxy?.proxy_auto_discover === false ? "（已关闭自动发现，处于强制直连）" : ""
+    }。若本机运行着非默认端口的代理，可勾选下方独立代理手动填入地址。</div>`;
   } else if (proxyMode === "system") {
     proxyExplainHtml = `<div class="tiny-label">已自动跟随操作系统代理，无需手动配置；如本地代理关闭，将自动回退直连。</div>`;
   } else if (proxyMode === "self" && tunDetected) {
@@ -155,8 +162,13 @@ export function renderSettingsPanel(snap: Snapshot): string {
         ${proxyExplainHtml}
 
         <label class="checkbox-label">
+          <input id="set-proxy-auto-discover" type="checkbox" ${state.proxyAutoDiscoverDraft ? "checked" : ""} ${state.proxySaving ? "disabled" : ""} />
+          <span>无 TUN 且无系统代理时，自动发现本机 Clash / 代理端口并临时启用免 TUN（端口关闭自动回退直连；取消勾选即强制直连）</span>
+        </label>
+
+        <label class="checkbox-label">
           <input id="set-proxy-enabled" type="checkbox" ${state.proxyEnabledDraft ? "checked" : ""} ${state.proxySaving ? "disabled" : ""} />
-          <span>启用独立代理端口（未开 Clash TUN / 系统代理，或需手动指定本地端口时开启；支持 HTTP / HTTPS / SOCKS5 / WebSocket，保存即生效）</span>
+          <span>固定指定独立代理端口（覆盖自动发现；支持 HTTP / HTTPS / SOCKS5 / WebSocket，保存即生效）</span>
         </label>
 
         <div class="settings-grid">

@@ -813,6 +813,51 @@ default            192.168.1.1        UGScg                 en0
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: no_tun,
+        auto_local_reader=lambda: "",
     )
     assert st_plain["tun_detected"] is False
+    assert st_plain["effective_mode"] == "direct"
     assert "应用层直连" in st_plain["mode_label"]
+
+    # 1. No TUN + no system proxy + local Clash port discovered -> ephemeral auto_local mode!
+    st_auto = inspect_proxy_state(
+        {"proxy_enabled": False, "proxy_auto_discover": True},
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: no_tun,
+        auto_local_reader=lambda: "http://127.0.0.1:7897",
+    )
+    assert st_auto["effective_mode"] == "auto_local"
+    assert st_auto["effective_display_url"] == "http://127.0.0.1:7897"
+    assert "自动免 TUN" in st_auto["mode_label"]
+
+    # 2. TUN active -> skips auto_local completely (0 overhead, no double-hop!)
+    auto_called = {"n": 0}
+
+    def _spy_auto() -> str:
+        auto_called["n"] += 1
+        return "http://127.0.0.1:7897"
+
+    st_tun_skip = inspect_proxy_state(
+        {"proxy_enabled": False, "proxy_auto_discover": True},
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: tun,
+        auto_local_reader=_spy_auto,
+    )
+    assert st_tun_skip["effective_mode"] == "direct"
+    assert st_tun_skip["tun_detected"] is True
+    assert auto_called["n"] == 0
+
+    # 3. User disables proxy_auto_discover -> forced direct even if local port exists
+    st_forced = inspect_proxy_state(
+        {"proxy_enabled": False, "proxy_auto_discover": False},
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: no_tun,
+        auto_local_reader=_spy_auto,
+    )
+    assert st_forced["effective_mode"] == "direct"
+    assert st_forced["proxy_auto_discover"] is False
+    assert auto_called["n"] == 0
+    assert "强制应用层直连" in st_forced["mode_label"]

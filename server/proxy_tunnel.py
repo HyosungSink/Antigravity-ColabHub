@@ -64,11 +64,16 @@ RELAY_USERNAME = "colabhub-relay"
 _INITIAL_ENV: dict[str, str] = dict(os.environ)
 
 _SYSTEM_PROXY_TTL_SEC = 30.0
+_AUTO_LOCAL_HIT_TTL_SEC = 60.0
+_AUTO_LOCAL_MISS_TTL_SEC = 15.0
 _sys_cache_lock = threading.Lock()
 _sys_cache_expires: float = 0.0
 _sys_cache_urls: list[str] = []
 _tun_cache_expires: float = 0.0
 _tun_cache_info: dict[str, Any] = {"detected": False, "interface": "", "gateway": ""}
+_auto_local_probe_lock = threading.Lock()
+_auto_local_expires: float = 0.0
+_auto_local_url: str = ""
 
 
 class ProxyAuthRequiredError(RuntimeError):
@@ -522,13 +527,72 @@ def _get_cached_tun_info(
     return info
 
 
+def _discover_local_proxy_fast() -> str:
+    """Fast local port discovery: <1ms TCP check first; only HTTP-verifies actually open ports."""
+    try:
+        from proxy_detect import COMMON_PROXY_PORTS, detect_local_proxies, is_tcp_port_open
+
+        open_ports = [
+            p for p in COMMON_PROXY_PORTS if is_tcp_port_open("127.0.0.1", p, timeout_sec=0.12)
+        ]
+        if not open_ports:
+            return ""
+        res = detect_local_proxies(
+            ports=tuple(open_ports),
+            timeout_sec=2.6,
+            tcp_timeout_sec=0.12,
+            probe_timeout_sec=2.0,
+            env={},
+            system_reader=lambda: [],
+        )
+        rec = res.get("recommended") or {}
+        if rec.get("verified") and rec.get("url"):
+            return normalize_proxy_url(str(rec["url"])) or ""
+    except Exception as exc:
+        logger.debug("Auto local proxy discovery failed: %s", exc)
+    return ""
+
+
+def _get_cached_auto_local_proxy(
+    reader: Optional[Callable[[], str]] = None,
+) -> str:
+    global _auto_local_expires, _auto_local_url
+    if reader is not None:
+        try:
+            return normalize_proxy_url(str(reader() or "")) or ""
+        except Exception:
+            return ""
+
+    now = time.monotonic()
+    with _sys_cache_lock:
+        if now < _auto_local_expires:
+            return _auto_local_url
+
+    # Single-flight lock prevents thundering herd when multiple requests arrive on a cold cache
+    with _auto_local_probe_lock:
+        now = time.monotonic()
+        with _sys_cache_lock:
+            if now < _auto_local_expires:
+                return _auto_local_url
+        found = _discover_local_proxy_fast()
+        ttl = _AUTO_LOCAL_HIT_TTL_SEC if found else _AUTO_LOCAL_MISS_TTL_SEC
+        with _sys_cache_lock:
+            _auto_local_url = found
+            _auto_local_expires = time.monotonic() + ttl
+        if found:
+            logger.info("Auto-discovered local no-TUN proxy: %s", mask_proxy_url(found))
+        return found
+
+
 def invalidate_system_proxy_cache() -> None:
-    global _sys_cache_expires, _sys_cache_urls, _tun_cache_expires, _tun_cache_info
+    global _sys_cache_expires, _sys_cache_urls, _tun_cache_expires, _tun_cache_info, _auto_local_expires, _auto_local_url
     with _sys_cache_lock:
         _sys_cache_expires = 0.0
         _sys_cache_urls = []
         _tun_cache_expires = 0.0
         _tun_cache_info = {"detected": False, "interface": "", "gateway": ""}
+        _auto_local_expires = 0.0
+        _auto_local_url = ""
 
 
 def resolve_effective_proxy(
@@ -537,14 +601,29 @@ def resolve_effective_proxy(
     home: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    tun_reader: Optional[Callable[[], dict[str, Any]]] = None,
+    auto_local_reader: Optional[Callable[[], str]] = None,
     allow_system_fallback: bool = True,
+    allow_auto_local: bool = True,
 ) -> dict[str, Any]:
-    """Resolve active proxy route according to 5-tier priority with smart backoff."""
+    """Resolve active proxy route across 6 tiers:
+    powertools > env > self > system > auto_local (only when no TUN & no system proxy) > direct.
+    """
     cfg = dict(config or {})
     external = detect_external_notun_proxy(home=home, env=env)
     self_enabled = bool(cfg.get("proxy_enabled", False))
     self_url = normalize_proxy_url(str(cfg.get("proxy_url") or "")) or ""
     self_bypass = normalize_proxy_bypass(str(cfg.get("proxy_bypass") or "")) or DEFAULT_PROXY_BYPASS
+    auto_discover_enabled = bool(cfg.get("proxy_auto_discover", True))
+
+    common = {
+        "self_enabled": self_enabled,
+        "self_url": self_url,
+        "self_display_url": mask_proxy_url(self_url),
+        "self_bypass": self_bypass,
+        "auto_discover_enabled": auto_discover_enabled,
+        "powertools": external["powertools"],
+    }
 
     if external["detected"]:
         return {
@@ -554,11 +633,7 @@ def resolve_effective_proxy(
             "bypass": external["bypass"],
             "backed_off": True,
             "backoff_source": external["source"],
-            "self_enabled": self_enabled,
-            "self_url": self_url,
-            "self_display_url": mask_proxy_url(self_url),
-            "self_bypass": self_bypass,
-            "powertools": external["powertools"],
+            **common,
         }
 
     if self_enabled and self_url:
@@ -569,11 +644,7 @@ def resolve_effective_proxy(
             "bypass": self_bypass,
             "backed_off": False,
             "backoff_source": "",
-            "self_enabled": self_enabled,
-            "self_url": self_url,
-            "self_display_url": mask_proxy_url(self_url),
-            "self_bypass": self_bypass,
-            "powertools": external["powertools"],
+            **common,
         }
 
     if allow_system_fallback:
@@ -587,12 +658,24 @@ def resolve_effective_proxy(
                 "bypass": self_bypass,
                 "backed_off": False,
                 "backoff_source": "",
-                "self_enabled": self_enabled,
-                "self_url": self_url,
-                "self_display_url": mask_proxy_url(self_url),
-                "self_bypass": self_bypass,
-                "powertools": external["powertools"],
+                **common,
             }
+
+    # Tier 5: Ephemeral auto-discovery of local Clash/proxy ports ONLY when TUN is off & auto_discover is on
+    if allow_auto_local and auto_discover_enabled:
+        tun = _get_cached_tun_info(reader=tun_reader)
+        if not tun["detected"]:
+            auto_url = _get_cached_auto_local_proxy(reader=auto_local_reader)
+            if auto_url:
+                return {
+                    "mode": "auto_local",
+                    "proxy_url": auto_url,
+                    "display_url": mask_proxy_url(auto_url),
+                    "bypass": self_bypass,
+                    "backed_off": False,
+                    "backoff_source": "",
+                    **common,
+                }
 
     return {
         "mode": "direct",
@@ -601,11 +684,7 @@ def resolve_effective_proxy(
         "bypass": self_bypass,
         "backed_off": False,
         "backoff_source": "",
-        "self_enabled": self_enabled,
-        "self_url": self_url,
-        "self_display_url": mask_proxy_url(self_url),
-        "self_bypass": self_bypass,
-        "powertools": external["powertools"],
+        **common,
     }
 
 
@@ -616,22 +695,30 @@ def inspect_proxy_state(
     env: Optional[Mapping[str, str]] = None,
     system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
     tun_reader: Optional[Callable[[], dict[str, Any]]] = None,
+    auto_local_reader: Optional[Callable[[], str]] = None,
 ) -> dict[str, Any]:
-    eff = resolve_effective_proxy(
-        config=config, home=home, env=env, system_reader=system_reader
-    )
     tun = _get_cached_tun_info(reader=tun_reader)
-    tun_if = tun["interface"]
-    direct_label = (
-        f"应用层直连 · 已由系统 TUN（{tun_if}）自动接管"
-        if tun["detected"] and tun_if
-        else "应用层直连（未开启系统代理、TUN 或独立代理）"
+    eff = resolve_effective_proxy(
+        config=config,
+        home=home,
+        env=env,
+        system_reader=system_reader,
+        tun_reader=lambda: tun,
+        auto_local_reader=auto_local_reader,
     )
+    tun_if = tun["interface"]
+    if tun["detected"] and tun_if:
+        direct_label = f"应用层直连 · 已由系统 TUN（{tun_if}）自动接管"
+    elif not eff.get("auto_discover_enabled", True):
+        direct_label = "强制应用层直连（已关闭自动发现本地代理）"
+    else:
+        direct_label = "应用层直连（未检测到系统代理、TUN 或可用本地代理端口）"
     mode_labels = {
         "powertools": "已自动退让并复用 Agy Powertools 免 TUN 代理",
         "env": "已自动退让并复用外部进程代理环境变量",
-        "self": "使用 ColabHub 独立免 TUN 代理（直连本地代理端口）",
+        "self": "使用 ColabHub 独立免 TUN 代理（固定本地代理端口）",
         "system": "自动跟随系统代理（Clash 等开启「系统代理」时自动生效，不可达自动直连）",
+        "auto_local": "自动免 TUN · 已发现并临时接入本机代理端口（端口关闭自动回退直连）",
         "direct": direct_label,
     }
     return {
@@ -644,6 +731,7 @@ def inspect_proxy_state(
         "proxy_url": eff["self_url"],
         "proxy_display_url": eff["self_display_url"],
         "proxy_bypass": eff["self_bypass"],
+        "proxy_auto_discover": eff["auto_discover_enabled"],
         "powertools_detected": eff["powertools"]["detected"],
         "powertools_display_url": eff["powertools"]["display_url"],
         "tun_detected": tun["detected"],
@@ -1623,7 +1711,7 @@ class LoopbackProxyRelay:
             eff = self._resolver(self._config_getter())
             eff_proxy = eff["proxy_url"] or None
             bypass = eff["bypass"]
-            fallback_direct = eff["mode"] == "system"
+            fallback_direct = eff["mode"] in ("system", "auto_local")
 
             if method == "CONNECT":
                 if target.startswith("["):

@@ -1044,6 +1044,8 @@ export function renderOverviewTab(snap: Snapshot): string {
             路由: ${escapeHtml(
               snap.proxy?.effective_mode === "direct" && snap.proxy?.tun_detected && snap.proxy?.tun_interface
                 ? `TUN (${snap.proxy.tun_interface})`
+                : snap.proxy?.effective_mode === "auto_local"
+                ? "自动免 TUN"
                 : snap.proxy?.effective_mode || "direct"
             )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
           </button>

@@ -233,6 +233,7 @@ export interface PreferencesInfo {
   proxy_enabled?: boolean;
   proxy_url?: string;
   proxy_bypass?: string;
+  proxy_auto_discover?: boolean;
 }
 
 export interface KeepAliveEvent {
@@ -301,7 +302,7 @@ export interface SniperInfo {
 }
 
 export interface ProxyStateInfo {
-  effective_mode: "powertools" | "env" | "self" | "system" | "direct" | string;
+  effective_mode: "powertools" | "env" | "self" | "system" | "auto_local" | "direct" | string;
   mode_label: string;
   effective_display_url: string;
   backed_off: boolean;
@@ -310,6 +311,7 @@ export interface ProxyStateInfo {
   proxy_url: string;
   proxy_display_url: string;
   proxy_bypass: string;
+  proxy_auto_discover?: boolean;
   powertools_detected: boolean;
   powertools_display_url: string;
   tun_detected?: boolean;
@@ -528,6 +530,7 @@ export interface AppState {
   proxyEnabledDraft: boolean;
   proxyUrlDraft: string;
   proxyBypassDraft: string;
+  proxyAutoDiscoverDraft: boolean;
   proxyDetecting: boolean;
   proxyTesting: boolean;
   proxySaving: boolean;

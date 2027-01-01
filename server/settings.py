@@ -352,6 +352,7 @@ def collect_proxy_config(settings: dict[str, Any]) -> dict[str, Any]:
         "proxy_bypass": (
             str(settings.get("proxy_bypass") or "").strip() or DEFAULT_PROXY_BYPASS
         ),
+        "proxy_auto_discover": bool(settings.get("proxy_auto_discover", True)),
     }
 
 

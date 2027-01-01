@@ -2038,6 +2038,7 @@ async def app_proxy(
     proxy_enabled: Optional[bool] = None,
     proxy_url: Optional[str] = None,
     proxy_bypass: Optional[str] = None,
+    proxy_auto_discover: Optional[bool] = None,
 ) -> types.CallToolResult:
     act = (action or "status").strip().lower()
     if act == "status":
@@ -2111,6 +2112,8 @@ async def app_proxy(
             s["proxy_enabled"] = enabled_val
             s["proxy_url"] = norm_url
             s["proxy_bypass"] = norm_bypass
+            if proxy_auto_discover is not None:
+                s["proxy_auto_discover"] = bool(proxy_auto_discover)
 
         await asyncio.to_thread(update_settings, _mut)
         invalidate_system_proxy_cache()

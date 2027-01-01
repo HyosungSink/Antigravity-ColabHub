@@ -61,6 +61,7 @@ export const state: AppState = {
   proxyEnabledDraft: false,
   proxyUrlDraft: "",
   proxyBypassDraft: "localhost,127.0.0.1,::1",
+  proxyAutoDiscoverDraft: true,
   proxyDetecting: false,
   proxyTesting: false,
   proxySaving: false,
