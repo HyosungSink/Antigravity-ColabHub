@@ -65,7 +65,11 @@ from sniper import (
     parse_target_chain,
     vram_meets_minimum,
 )
-from sniper_heatmap import record_sniper_outcome
+from sniper_heatmap import (
+    evaluate_off_peak_window,
+    normalize_off_peak_mode,
+    record_sniper_outcome,
+)
 
 logger = logging.getLogger("colabhub.web_sniper")
 
@@ -403,7 +407,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.5.0"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.0"},
                     )
                     return
                 if route == "/pair":
@@ -553,6 +557,7 @@ class WebSniperManager:
         self._init_script: str = ""
         self._init_auto_stop: bool = False
         self._scheduled_start_at: str = ""
+        self._off_peak_mode: str = "off"
         self._watchdog_preset: dict[str, Any] = {}
         self._drive_preset: dict[str, Any] = {}
         self._baseline_endpoints: set[str] = set()
@@ -619,6 +624,7 @@ class WebSniperManager:
                 "init_script": self._init_script,
                 "init_auto_stop": bool(self._init_auto_stop),
                 "scheduled_start_at": self._scheduled_start_at,
+                "off_peak_mode": self._off_peak_mode,
                 "watchdog_preset": dict(self._watchdog_preset),
                 "drive_preset": dict(self._drive_preset),
                 "baseline_endpoints": sorted(self._baseline_endpoints),
@@ -681,11 +687,25 @@ class WebSniperManager:
         if not was_watching:
             return {"restored": True, "resumed": False, "reason": "idle"}
 
-        if age > float(max_age_sec):
+        restored_off_peak = normalize_off_peak_mode(raw.get("off_peak_mode") or "off")
+        has_future_sched = False
+        raw_sched_check = str(raw.get("scheduled_start_at") or "").strip()
+        if raw_sched_check:
+            try:
+                if datetime.fromisoformat(raw_sched_check.replace("Z", "+00:00")) > datetime.now(timezone.utc):
+                    has_future_sched = True
+            except ValueError:
+                pass
+        eff_max_age = (
+            max(float(max_age_sec), 48.0 * 3600.0)
+            if (restored_off_peak != "off" or has_future_sched)
+            else float(max_age_sec)
+        )
+        if age > eff_max_age:
             with self._lock:
                 self._watching = False
-                self._status_text = "上次网页抢卡监听已超时未自动恢复（超过 12 小时）"
-            self._push_log("检测到上次网页抢卡监听距今已超过 12 小时，已暂停自动恢复；如需继续请重新点击启动", "warn")
+                self._status_text = "上次网页抢卡监听已超时未自动恢复"
+            self._push_log("检测到上次网页抢卡监听距今已超时，已暂停自动恢复；如需继续请重新点击启动", "warn")
             self._save_state()
             return {"restored": True, "resumed": False, "reason": "stale"}
 
@@ -739,6 +759,7 @@ class WebSniperManager:
             self._init_script = str(raw.get("init_script") or "")
             self._init_auto_stop = bool(raw.get("init_auto_stop", False))
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._off_peak_mode = restored_off_peak
             self._watchdog_preset = (
                 dict(raw["watchdog_preset"]) if isinstance(raw.get("watchdog_preset"), dict) else {}
             )
@@ -924,6 +945,7 @@ class WebSniperManager:
         account: str = "",
         session_name: str = "",
         start_at: str = "",
+        off_peak_mode: str = "off",
         init_script: str = "",
         init_auto_stop: bool = False,
         max_runtime_minutes: Optional[int] = None,
@@ -947,6 +969,7 @@ class WebSniperManager:
         clamped_ext_iv = max(20, min(300, int(extension_interval or 30)))
         vram_floor = round(max(0.0, min(512.0, float(min_vram_gb or 0.0))), 1)
         sched_dt = parse_scheduled_start(start_at)
+        eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
         aid, alabel = self._resolve_account(account)
 
         # Snapshot existing endpoints so pre-existing runtimes are not mistakenly re-adopted.
@@ -1006,6 +1029,7 @@ class WebSniperManager:
             self._init_script = (init_script or "").strip()
             self._init_auto_stop = bool(init_auto_stop) and bool(self._init_script)
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._off_peak_mode = eff_off_peak_mode
             self._watchdog_preset = wd_preset
             self._drive_preset = drv_preset
             self._baseline_endpoints = set(baseline)
@@ -1659,17 +1683,35 @@ class WebSniperManager:
     def get_extension_state(self) -> dict[str, Any]:
         eps, hws, new_hws, has_new_gpu = self._refresh_backend_runtime_hint()
         with self._lock:
+            primary_hw = str(self._targets_queue[0]["accelerator"]) if self._targets_queue else ""
+            op_win = evaluate_off_peak_window(
+                primary_hw,
+                base_interval=self._extension_interval,
+                off_peak_mode=self._off_peak_mode,
+            )
+            eff_ext_iv = (
+                max(20, int(op_win["effective_interval"]))
+                if self._off_peak_mode != "off"
+                else self._extension_interval
+            )
+            eff_sched = self._scheduled_start_at
+            paused_off_peak = bool(self._off_peak_mode == "offpeak_only" and op_win["is_peak"])
+            if paused_off_peak and not eff_sched:
+                eff_sched = op_win["next_offpeak_at"]
             return {
                 "ok": True,
                 "watching": self._watching,
                 "paused_human": self._paused_human,
                 "paused_reason": self._paused_reason,
+                "paused_off_peak": paused_off_peak,
+                "off_peak_mode": self._off_peak_mode,
+                "off_peak_phase": op_win["phase"],
                 "account_label": self._account_label,
                 "targets": [t["accelerator"] for t in self._targets_queue],
                 "high_mem": bool(self._targets_queue[0]["high_mem"]) if self._targets_queue else False,
                 "min_vram_gb": self._min_vram_gb,
-                "interval_seconds": self._extension_interval,
-                "scheduled_start_at": self._scheduled_start_at,
+                "interval_seconds": eff_ext_iv,
+                "scheduled_start_at": eff_sched,
                 "acquired": bool(self._acquired_in_watch and self._adopted_runtime is not None),
                 "backend_active_count": len(eps),
                 "backend_active_hardwares": hws,
@@ -1815,6 +1857,12 @@ class WebSniperManager:
                 "poll_interval": self._poll_interval,
                 "extension_interval": self._extension_interval,
                 "scheduled_start_at": self._scheduled_start_at,
+                "off_peak_mode": self._off_peak_mode,
+                "off_peak_window": evaluate_off_peak_window(
+                    str(self._targets_queue[0]["accelerator"]) if self._targets_queue else "",
+                    base_interval=self._extension_interval,
+                    off_peak_mode=self._off_peak_mode,
+                ),
                 "has_init_script": bool(self._init_script),
                 "init_auto_stop": bool(self._init_auto_stop),
                 "watchdog_preset": dict(self._watchdog_preset),

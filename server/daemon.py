@@ -128,7 +128,12 @@ def _inspect_offline_work_state() -> dict[str, Any]:
             raw = json.loads(sp.read_text(encoding="utf-8"))
             if isinstance(raw, dict) and raw.get("running"):
                 upd = float(raw.get("updated_at") or 0.0)
-                if upd <= 0 or (now - upd) <= 12 * 3600:
+                has_offpeak_or_sched = bool(
+                    str(raw.get("off_peak_mode") or "off") != "off"
+                    or str(raw.get("scheduled_start_at") or "").strip()
+                )
+                max_age = (48 * 3600) if has_offpeak_or_sched else (12 * 3600)
+                if upd <= 0 or (now - upd) <= max_age:
                     sniper_running = True
     except Exception:
         pass

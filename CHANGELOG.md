@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.6.0 (2027-01-01)
+- **Off-Peak Smart Sniping & Global GPU Supply Tide (`server/sniper_heatmap.py`, `server/sniper.py`, `server/web_sniper_bridge.py`, `server/agent_tools.py`, `ui/src/views/sniper.ts`)**:
+  - Added timezone-aware GCP/Colab diurnal supply window intelligence (`evaluate_off_peak_window`, `compute_adaptive_interval`, `next_off_peak_start`) anchored in UTC and automatically formatted for the user's local timezone (e.g. Beijing `07:00–10:00` + weekends as Prime Off-Peak, `04:00–16:00` as Off-Peak, and `16:00–04:00` as EU/US Work Peak), fused with self-learning 7-day rolling heatmap overrides (auto-boosting any locally proven `>=20%` hit-rate hour to Prime Off-Peak).
+  - Added `off_peak_mode` (`"off" | "adaptive" | "offpeak_only"`) to both Headless API Sniper (`mode="poll"`) and Web Sniper (`mode="web"`):
+    - `adaptive`: automatically slows polling to `90–300s` during EU/US workday peaks to preserve quota and avoid HTTP 429, and boosts polling up to `15s` during Prime Off-Peak release windows.
+    - `offpeak_only`: automatically sleeps through EU/US peak hours without burning attempts and wakes automatically at the start of the next off-peak window (with 48h resume/daemon staleness allowance for overnight & multi-day unattended sniping).
+  - Added magic `start_at` shortcuts (`"next_offpeak"` and `"next_prime"`), a live Global GPU Supply Tide banner with one-click preset buttons (`Use Adaptive Off-Peak`, `Schedule Prime`), and human-readable overnight countdowns in the Sniper UI.
+
 ## v1.5.0 (2027-01-01)
 - **Full Cross-Reload & Offline Continuity (DriveFS, SSH Forwards, Detached Jobs & Standalone Daemon Takeover)**:
   - **DriveFS Persistence & Self-Healing (`server/drive_mount.py`)**: Persists active Drive mount state (`drive_mounts.json`, `0o600`, zero OAuth tokens on disk) across hot reloads and IDE restarts, automatically re-attaching Mac-side `_LocalDriveMetadataServer` + SSH `-R` reverse forwards (`dfs_ssh`) and continuing 4-minute `dfs_push` short-lived token refresh without losing mounted state.

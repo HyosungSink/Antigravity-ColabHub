@@ -96,6 +96,7 @@ export const state: AppState = {
   sniperFallbackDraft: "",
   sniperMinVramDraft: 0,
   sniperStartAtDraft: "",
+  sniperOffPeakModeDraft: "off",
   sniperInitScriptDraft: "",
   sniperInitAutoStopDraft: false,
   sniperAutoMountDriveDraft: false,

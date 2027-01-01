@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.5.0" }, {});
+const app = new App({ name: "ColabHub", version: "1.6.0" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -790,9 +790,17 @@ function updateSniperLiveClockDom() {
     const nextMs = Date.parse(sniper.next_attempt_at);
     if (Number.isFinite(nextMs)) {
       const rem = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
-      el.textContent = sniper.scheduled_start_at
-        ? t(`预约倒计时 ${rem}s`, `Starts in ${rem}s`)
-        : t(`距离下轮还有 ${rem}s`, `Next attempt in ${rem}s`);
+      const remHuman =
+        rem < 120
+          ? `${rem}s`
+          : rem >= 3600
+          ? `${Math.floor(rem / 3600)}h ${Math.floor((rem % 3600) / 60)}m`
+          : `${Math.floor(rem / 60)}m`;
+      el.textContent = sniper.off_peak_sleeping
+        ? t(`错峰唤醒倒计时 ${remHuman}`, `Off-peak wake in ${remHuman}`)
+        : sniper.scheduled_start_at
+        ? t(`预约倒计时 ${remHuman}`, `Starts in ${remHuman}`)
+        : t(`距离下轮还有 ${remHuman}`, `Next attempt in ${remHuman}`);
     }
   }
 }
@@ -1511,6 +1519,7 @@ async function handleStartSniper() {
       fallback_accelerators: state.sniperFallbackDraft.trim(),
       min_vram_gb: Number(state.sniperMinVramDraft || 0),
       start_at: state.sniperStartAtDraft.trim(),
+      off_peak_mode: state.sniperOffPeakModeDraft,
       init_script: state.sniperInitScriptDraft.trim(),
       init_auto_stop: Boolean(state.sniperInitAutoStopDraft),
       auto_mount_drive: Boolean(state.sniperAutoMountDriveDraft),
@@ -1860,6 +1869,8 @@ async function handleWebSniperAction(
       args.accelerator = state.sniperHwDraft;
       args.fallback_accelerators = state.sniperFallbackDraft.trim();
       args.high_mem = Boolean(state.sniperHighMemDraft);
+      args.start_at = state.sniperStartAtDraft.trim();
+      args.off_peak_mode = state.sniperOffPeakModeDraft;
       args.auto_launch_chrome = true;
     }
     const res = await app.callServerTool({
@@ -3695,6 +3706,33 @@ function bindEvents() {
   });
   document.getElementById("sniper-start-at-input")?.addEventListener("input", (e) => {
     state.sniperStartAtDraft = (e.target as HTMLInputElement).value;
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-sniper-start]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sniperStartAtDraft = btn.dataset.sniperStart || "";
+      render();
+    });
+  });
+  document.getElementById("sniper-off-peak-select")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    state.sniperOffPeakModeDraft =
+      val === "adaptive" || val === "offpeak_only" ? val : "off";
+    render();
+  });
+  document.getElementById("btn-offpeak-quick-adaptive")?.addEventListener("click", () => {
+    state.sniperOffPeakModeDraft = "adaptive";
+    showToast(t("已切换为「智能错峰变频」策略，点击开始即可生效", "Switched to Adaptive Off-Peak strategy"), "info");
+    render();
+  });
+  document.getElementById("btn-offpeak-quick-prime")?.addEventListener("click", (e) => {
+    const hhmm = (e.currentTarget as HTMLButtonElement).dataset.primeHhmm || "07:00";
+    state.sniperStartAtDraft = hhmm;
+    state.sniperOffPeakModeDraft = "adaptive";
+    showToast(
+      t(`已设为预约黄金窗 ${hhmm} + 智能错峰变频，点击开始即可挂机等待`, `Preset scheduled for prime window ${hhmm} + Adaptive Off-Peak`),
+      "info"
+    );
+    render();
   });
   document.getElementById("sniper-init-script-input")?.addEventListener("input", (e) => {
     state.sniperInitScriptDraft = (e.target as HTMLInputElement).value;

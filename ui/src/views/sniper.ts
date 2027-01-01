@@ -11,6 +11,98 @@ import {
 } from "../store.js";
 import type { Snapshot } from "../types.js";
 
+function formatCountdownHuman(sec: number): string {
+  const s = Math.max(0, Math.floor(sec));
+  if (s < 120) return `${s}s`;
+  const h = Math.floor(s / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  if (h > 0) return m > 0 ? `${h}h ${m}m` : `${h}h`;
+  return `${m}m`;
+}
+
+function renderOffPeakBanner(snap: Snapshot, locked: boolean): string {
+  const op = snap.sniper?.off_peak_window || snap.web_sniper?.off_peak_window;
+  if (!op) return "";
+  const isZh = state.uiLocale !== "en";
+  const pillClass = op.is_prime ? "pill-ok" : op.is_peak ? "pill-warn" : "pill-ok";
+  const label = isZh ? op.label_zh : op.label_en;
+  const advice = isZh ? op.advice_zh : op.advice_en;
+  const primeRange = op.windows_local?.prime || "07:00–10:00";
+  const offpeakRange = op.windows_local?.offpeak || "04:00–16:00";
+  const primeStart = op.windows_local?.prime_start_hhmm || "07:00";
+
+  return `
+    <div class="web-bridge-box" style="margin-bottom:12px">
+      <div class="web-bridge-head">
+        <div class="item-top">
+          <strong>${escapeHtml(t("全球算力潮汐（错峰参考）", "Global GPU Supply Tide (Off-Peak)"))}</strong>
+          <span class="pill ${pillClass}">${escapeHtml(label)}</span>
+          ${op.heatmap_boosted ? `<span class="tag tag-ok">${escapeHtml(t("热力图实测加成", "Heatmap Boosted"))}</span>` : ""}
+        </div>
+        ${
+          !locked && op.is_peak
+            ? `<div class="controls">
+                <button type="button" id="btn-offpeak-quick-adaptive" class="btn btn-secondary btn-xs">${escapeHtml(t("设为智能错峰变频", "Use Adaptive Off-Peak"))}</button>
+                <button type="button" id="btn-offpeak-quick-prime" class="btn btn-primary btn-xs" data-prime-hhmm="${escapeHtml(primeStart)}">${escapeHtml(t(`预约黄金窗 (${primeStart})`, `Schedule Prime (${primeStart})`))}</button>
+              </div>`
+            : `<span class="tiny-label">${escapeHtml(t(`黄金窗 ${primeRange} & 周末 · 低谷 ${offpeakRange}`, `Prime ${primeRange} & Weekends · Off-Peak ${offpeakRange}`))}</span>`
+        }
+      </div>
+      <div class="tiny-label">${escapeHtml(advice)}</div>
+      ${
+        op.is_peak
+          ? `<div class="tiny-label" style="margin-top:4px">${escapeHtml(
+              t(
+                `本机时区参考：黄金错峰 ${primeRange} & 全周末 · 错峰低谷 ${offpeakRange} · 下个低谷 ${op.next_offpeak_local} · 下个黄金窗 ${op.next_prime_local}`,
+                `Local windows: Prime ${primeRange} & Weekends · Off-Peak ${offpeakRange} · Next off-peak ${op.next_offpeak_local} · Next prime ${op.next_prime_local}`
+              )
+            )}</div>`
+          : ""
+      }
+    </div>
+  `;
+}
+
+function renderOffPeakControls(snap: Snapshot, disabled: boolean, includeStartAt: boolean): string {
+  const op = snap.sniper?.off_peak_window || snap.web_sniper?.off_peak_window;
+  const primeStart = op?.windows_local?.prime_start_hhmm || "07:00";
+  const offPeakSelect = `
+    <div class="field-col">
+      <label class="field-label" for="sniper-off-peak-select">${escapeHtml(t("错峰抢卡策略", "Off-Peak Strategy"))}</label>
+      <select id="sniper-off-peak-select" class="select-input" ${disabled ? "disabled" : ""}>
+        <option value="off" ${state.sniperOffPeakModeDraft === "off" ? "selected" : ""}>${escapeHtml(t("关闭（固定间隔）", "Off (Fixed Interval)"))}</option>
+        <option value="adaptive" ${state.sniperOffPeakModeDraft === "adaptive" ? "selected" : ""}>${escapeHtml(t("智能错峰变频（高峰降频 90s+ · 黄金窗提速）", "Adaptive (Slow 90s+ Peak · Fast Prime)"))}</option>
+        <option value="offpeak_only" ${state.sniperOffPeakModeDraft === "offpeak_only" ? "selected" : ""}>${escapeHtml(t("仅错峰窗口抢（欧美高峰自动休眠等放货）", "Off-Peak Only (Sleep During EU/US Peak)"))}</option>
+      </select>
+    </div>
+  `;
+  if (!includeStartAt) return offPeakSelect;
+  return `
+    <div class="settings-grid sniper-form-grid">
+      ${offPeakSelect}
+      <div class="field-col">
+        <label class="field-label" for="sniper-start-at-input">${escapeHtml(t("预约开抢时间（可选）", "Scheduled Start (Optional)"))}</label>
+        <div class="input-with-presets">
+          <input
+            id="sniper-start-at-input"
+            class="code-input"
+            type="text"
+            placeholder="${escapeHtml(t("留空立即开抢，或填 07:00 / next_offpeak", "Blank=now, or HH:MM / next_offpeak"))}"
+            value="${escapeHtml(state.sniperStartAtDraft)}"
+            ${disabled ? "disabled" : ""}
+          />
+          <div class="preset-mini-row">
+            <button type="button" class="preset-chip" data-sniper-start="06:00" ${disabled ? "disabled" : ""}>06:00</button>
+            <button type="button" class="preset-chip" data-sniper-start="${escapeHtml(primeStart)}" ${disabled ? "disabled" : ""}>${escapeHtml(t(`黄金窗 ${primeStart}`, `Prime ${primeStart}`))}</button>
+            <button type="button" class="preset-chip" data-sniper-start="next_offpeak" ${disabled ? "disabled" : ""}>${escapeHtml(t("下个错峰", "Next Off-Peak"))}</button>
+            ${state.sniperStartAtDraft ? `<button type="button" class="preset-chip" data-sniper-start="" ${disabled ? "disabled" : ""}>${escapeHtml(t("清空", "Clear"))}</button>` : ""}
+          </div>
+        </div>
+      </div>
+    </div>
+  `;
+}
+
 function renderSniperDrivePresetRow(snap: Snapshot, disabled: boolean): string {
   const driveAccounts = snap.drive_auth?.accounts || [];
   const hasDriveReady = Boolean(snap.drive_auth?.ready);
@@ -442,6 +534,8 @@ function renderWebSniper(snap: Snapshot): string {
         </div>
       </div>
 
+      ${renderOffPeakControls(snap, isWatching || state.webSniperBusy, true)}
+
       ${renderSniperDrivePresetRow(snap, isWatching || state.webSniperBusy)}
 
       <div class="field-col sniper-init-col">
@@ -515,7 +609,9 @@ function renderCliSniper(snap: Snapshot): string {
 
   const statusPill = isRunning
     ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(
-        sniper?.scheduled_start_at
+        sniper?.off_peak_sleeping
+          ? t("错峰休眠待机", "Off-Peak Sleep")
+          : sniper?.scheduled_start_at
           ? t("预约等待中", "Scheduled")
           : t(`排队中 · 第 ${sniper?.attempts || 0} 轮`, `Queued · Attempt #${sniper?.attempts || 0}`)
       )}</span>`
@@ -543,6 +639,16 @@ function renderCliSniper(snap: Snapshot): string {
   }
   if (sniper?.accounts_count && sniper.accounts_count > 1) {
     guardBadges.push(t(`${sniper.accounts_count} 账号轮询`, `${sniper.accounts_count} accounts rotation`));
+  }
+  if (sniper?.off_peak_mode === "adaptive") {
+    guardBadges.push(
+      t(
+        `智能错峰变频（当前 ${sniper.off_peak_window?.effective_interval || sniper.interval}s）`,
+        `Adaptive Off-Peak (${sniper.off_peak_window?.effective_interval || sniper.interval}s)`
+      )
+    );
+  } else if (sniper?.off_peak_mode === "offpeak_only") {
+    guardBadges.push(t("仅错峰窗口抢", "Off-Peak Only"));
   }
   const wdPreset = (sniper?.watchdog_preset || {}) as Record<string, unknown>;
   if (Object.keys(wdPreset).length > 0) {
@@ -660,9 +766,12 @@ function renderCliSniper(snap: Snapshot): string {
       const nextMs = Date.parse(sniper.next_attempt_at);
       if (Number.isFinite(nextMs)) {
         const rem = Math.max(0, Math.ceil((nextMs - Date.now()) / 1000));
-        return sniper.scheduled_start_at
-          ? t(`预约倒计时 ${rem}s`, `Starts in ${rem}s`)
-          : t(`距离下轮还有 ${rem}s`, `Next attempt in ${rem}s`);
+        const remHuman = formatCountdownHuman(rem);
+        return sniper.off_peak_sleeping
+          ? t(`错峰唤醒倒计时 ${remHuman}`, `Off-peak wake in ${remHuman}`)
+          : sniper.scheduled_start_at
+          ? t(`预约倒计时 ${remHuman}`, `Starts in ${remHuman}`)
+          : t(`距离下轮还有 ${remHuman}`, `Next attempt in ${remHuman}`);
       }
     }
     return "";
@@ -805,14 +914,22 @@ function renderCliSniper(snap: Snapshot): string {
 
         <div class="field-col">
           <label class="field-label" for="sniper-start-at-input">${escapeHtml(t("预约开抢时间（可选）", "Scheduled Start (Optional)"))}</label>
-          <input
-            id="sniper-start-at-input"
-            class="code-input"
-            type="text"
-            placeholder="${escapeHtml(t("留空立即开抢，或填 02:30", "Blank for immediate, or HH:MM"))}"
-            value="${escapeHtml(state.sniperStartAtDraft)}"
-            ${isRunning || state.sniperBusy ? "disabled" : ""}
-          />
+          <div class="input-with-presets">
+            <input
+              id="sniper-start-at-input"
+              class="code-input"
+              type="text"
+              placeholder="${escapeHtml(t("留空立即开抢，或填 07:00 / next_offpeak", "Blank=now, or HH:MM / next_offpeak"))}"
+              value="${escapeHtml(state.sniperStartAtDraft)}"
+              ${isRunning || state.sniperBusy ? "disabled" : ""}
+            />
+            <div class="preset-mini-row">
+              <button type="button" class="preset-chip" data-sniper-start="06:00" ${isRunning ? "disabled" : ""}>06:00</button>
+              <button type="button" class="preset-chip" data-sniper-start="${escapeHtml(sniper?.off_peak_window?.windows_local?.prime_start_hhmm || "07:00")}" ${isRunning ? "disabled" : ""}>${escapeHtml(t(`黄金窗 ${sniper?.off_peak_window?.windows_local?.prime_start_hhmm || "07:00"}`, `Prime ${sniper?.off_peak_window?.windows_local?.prime_start_hhmm || "07:00"}`))}</button>
+              <button type="button" class="preset-chip" data-sniper-start="next_offpeak" ${isRunning ? "disabled" : ""}>${escapeHtml(t("下个错峰", "Next Off-Peak"))}</button>
+              ${state.sniperStartAtDraft ? `<button type="button" class="preset-chip" data-sniper-start="" ${isRunning ? "disabled" : ""}>${escapeHtml(t("清空", "Clear"))}</button>` : ""}
+            </div>
+          </div>
         </div>
 
         <div class="field-col">
@@ -826,6 +943,31 @@ function renderCliSniper(snap: Snapshot): string {
             />
             <span>High-RAM (${escapeHtml(rateInfo.text)})</span>
           </label>
+        </div>
+      </div>
+
+      <div class="settings-grid sniper-form-grid">
+        ${renderOffPeakControls(snap, isRunning || state.sniperBusy, false)}
+        <div class="field-col">
+          <span class="field-label">${escapeHtml(t("错峰效果预览", "Off-Peak Preview"))}</span>
+          <div class="tiny-label" style="padding-top:6px">
+            ${escapeHtml(
+              state.sniperOffPeakModeDraft === "adaptive"
+                ? t(
+                    `黄金窗提速至 ${Math.max(15, Math.min(state.sniperIntervalDraft, Math.floor(state.sniperIntervalDraft / 2)))}s · 欧美高峰自动降频至 ${Math.min(300, Math.max(state.sniperIntervalDraft * 3, 90))}s 省配额`,
+                    `Prime boosts to ${Math.max(15, Math.min(state.sniperIntervalDraft, Math.floor(state.sniperIntervalDraft / 2)))}s · Peak slows to ${Math.min(300, Math.max(state.sniperIntervalDraft * 3, 90))}s`
+                  )
+                : state.sniperOffPeakModeDraft === "offpeak_only"
+                ? t(
+                    `欧美高峰期 (${sniper?.off_peak_window?.windows_local?.peak || "16:00–04:00"}) 自动休眠不消耗配额，错峰窗口自动唤醒开抢`,
+                    `Sleeps during EU/US peak (${sniper?.off_peak_window?.windows_local?.peak || "16:00–04:00"}) and wakes automatically off-peak`
+                  )
+                : t(
+                    `全天候按固定 ${state.sniperIntervalDraft}s 间隔轮询（无视欧美高峰）`,
+                    `Polls every ${state.sniperIntervalDraft}s regardless of peak hours`
+                  )
+            )}
+          </div>
         </div>
       </div>
 
@@ -1078,5 +1220,6 @@ export function renderSniperTab(snap: Snapshot): string {
     </div>
   `;
 
-  return `${modeBar}${mode === "web" ? renderWebSniper(snap) : renderCliSniper(snap)}${renderStockHeatmapCard(snap)}`;
+  const locked = mode === "web" ? webActive || state.webSniperBusy : cliActive || state.sniperBusy;
+  return `${modeBar}${renderOffPeakBanner(snap, locked)}${mode === "web" ? renderWebSniper(snap) : renderCliSniper(snap)}${renderStockHeatmapCard(snap)}`;
 }

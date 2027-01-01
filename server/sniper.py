@@ -55,7 +55,10 @@ from settings import (
 )
 from sniper_heatmap import (
     COLD_STREAK_THRESHOLD,
+    evaluate_off_peak_window,
     get_heatmap_summary,
+    next_off_peak_start,
+    normalize_off_peak_mode,
     record_sniper_outcome,
     should_probe_target_in_round,
 )
@@ -64,6 +67,7 @@ logger = logging.getLogger("colabhub.sniper")
 
 MAX_SNIPER_LOGS = 60
 MAX_SNIPER_RESUME_AGE_SEC = 12 * 3600  # Auto-resume active queues across reloads/restarts within 12h
+MAX_OFFPEAK_RESUME_AGE_SEC = 48 * 3600  # Extended window for scheduled / off-peak overnight waiting
 
 
 def _sniper_state_path() -> Path:
@@ -276,11 +280,18 @@ def parse_target_chain(
 
 
 def parse_scheduled_start(raw: str, *, now: Optional[datetime] = None) -> Optional[datetime]:
-    """Parse `start_at` (`HH:MM` local time or ISO 8601 timestamp) into an aware UTC datetime."""
+    """Parse `start_at` (`HH:MM`, ISO 8601, `next_offpeak`, or `next_prime`) into an aware UTC datetime."""
     cleaned = (raw or "").strip()
     if not cleaned:
         return None
     local_now = now or datetime.now().astimezone()
+    low = cleaned.lower()
+    if low in ("next_offpeak", "offpeak", "off_peak"):
+        target = next_off_peak_start("offpeak", now_dt=local_now)
+        return target if target > local_now.astimezone(timezone.utc) else None
+    if low in ("next_prime", "prime", "prime_offpeak", "golden"):
+        target = next_off_peak_start("prime", now_dt=local_now)
+        return target if target > local_now.astimezone(timezone.utc) else None
     m_hm = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", cleaned)
     if m_hm:
         hh, mm, ss = int(m_hm.group(1)), int(m_hm.group(2)), int(m_hm.group(3) or 0)
@@ -296,7 +307,7 @@ def parse_scheduled_start(raw: str, *, now: Optional[datetime] = None) -> Option
             dt = dt.replace(tzinfo=local_now.tzinfo)
         return dt.astimezone(timezone.utc)
     except ValueError as exc:
-        raise ValueError(f"预约时间格式无效（请使用 HH:MM 或 ISO 时间）：{raw}") from exc
+        raise ValueError(f"预约时间格式无效（请使用 HH:MM、next_offpeak、next_prime 或 ISO 时间）：{raw}") from exc
 
 
 def vram_meets_minimum(actual_vram_gb: Optional[float], min_vram_gb: float) -> bool:
@@ -385,6 +396,8 @@ class SniperQueueManager:
         self._vram_rejections: int = 0
         self._anti_dup_recoveries: int = 0
         self._scheduled_start_at: str = ""
+        self._off_peak_mode: str = "off"
+        self._off_peak_sleeping: bool = False
         self._init_script: str = ""
         self._init_auto_stop: bool = False
         self._init_label: str = ""
@@ -460,6 +473,7 @@ class SniperQueueManager:
                 "updated_at": time.time(),
                 "params": dict(self._start_params),
                 "scheduled_start_at": self._scheduled_start_at,
+                "off_peak_mode": self._off_peak_mode,
                 "watchdog_preset": dict(self._watchdog_preset),
                 "drive_preset": dict(self._drive_preset),
                 "init_auto_stop": bool(self._init_auto_stop),
@@ -535,6 +549,10 @@ class SniperQueueManager:
                 list(raw["targets_queue"]) if isinstance(raw.get("targets_queue"), list) else []
             )
             self._min_vram_gb = float(raw.get("min_vram_gb") or 0.0)
+            self._off_peak_mode = normalize_off_peak_mode(
+                raw.get("off_peak_mode") or (raw.get("params") or {}).get("off_peak_mode") or "off"
+            )
+            self._off_peak_sleeping = False
             self._watchdog_preset = (
                 dict(raw["watchdog_preset"]) if isinstance(raw.get("watchdog_preset"), dict) else {}
             )
@@ -552,12 +570,25 @@ class SniperQueueManager:
         if not was_running:
             return {"restored": True, "resumed": False, "reason": "idle"}
 
-        if age > float(max_age_sec):
+        has_future_sched = False
+        raw_sched_check = str(raw.get("scheduled_start_at") or "").strip()
+        if raw_sched_check:
+            try:
+                if datetime.fromisoformat(raw_sched_check.replace("Z", "+00:00")) > datetime.now(timezone.utc):
+                    has_future_sched = True
+            except ValueError:
+                pass
+        effective_max_age = (
+            max(float(max_age_sec), float(MAX_OFFPEAK_RESUME_AGE_SEC))
+            if (self._off_peak_mode != "off" or has_future_sched)
+            else float(max_age_sec)
+        )
+        if age > effective_max_age:
             with self._lock:
                 self._running = False
-                self._status_text = "上次排队已超时未自动恢复（超过 12 小时，防误扣费）"
+                self._status_text = "上次排队已超时未自动恢复（防误扣费）"
             self._push_log(
-                "检测到上次抢卡队列距今已超过 12 小时，为防止误扣费已暂停自动恢复；如需继续请重新点击启动",
+                "检测到上次抢卡队列距今已超时，为防止误扣费已暂停自动恢复；如需继续请重新点击启动",
                 "warn",
             )
             self._save_state()
@@ -609,6 +640,9 @@ class SniperQueueManager:
         clean_init = str(params.get("init_script") or "").strip()
         init_auto_stop = bool(params.get("init_auto_stop", raw.get("init_auto_stop", False)))
         init_label = str(params.get("init_label") or raw.get("init_label") or "").strip()
+        eff_off_peak_mode = normalize_off_peak_mode(
+            params.get("off_peak_mode") or raw.get("off_peak_mode") or "off"
+        )
         wd_preset = (
             dict(raw["watchdog_preset"])
             if isinstance(raw.get("watchdog_preset"), dict) and raw.get("watchdog_preset")
@@ -651,6 +685,8 @@ class SniperQueueManager:
             self._targets_queue = list(targets)
             self._min_vram_gb = vram_floor
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._off_peak_mode = eff_off_peak_mode
+            self._off_peak_sleeping = False
             self._init_script = clean_init
             self._init_auto_stop = init_auto_stop
             self._init_label = init_label
@@ -694,6 +730,7 @@ class SniperQueueManager:
                 drv_preset,
                 init_auto_stop,
                 init_label,
+                eff_off_peak_mode,
             ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
@@ -791,6 +828,7 @@ class SniperQueueManager:
         min_vram_gb: float = 0.0,
         accounts: Any = "",
         start_at: str = "",
+        off_peak_mode: str = "off",
         init_script: str = "",
         init_auto_stop: bool = False,
         init_label: str = "",
@@ -815,6 +853,7 @@ class SniperQueueManager:
         )
         vram_floor = round(max(0.0, min(512.0, float(min_vram_gb or 0.0))), 1)
         sched_dt = parse_scheduled_start(start_at)
+        eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
         clean_init = (init_script or "").strip()
         clean_init_auto_stop = bool(init_auto_stop) and bool(clean_init)
         clean_init_label = (init_label or "").strip()
@@ -873,6 +912,8 @@ class SniperQueueManager:
             self._throttled_cards = []
             self._ineligible_skipped = []
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._off_peak_mode = eff_off_peak_mode
+            self._off_peak_sleeping = False
             self._init_script = clean_init
             self._init_auto_stop = clean_init_auto_stop
             self._init_label = clean_init_label
@@ -919,6 +960,7 @@ class SniperQueueManager:
                 "init_script": clean_init,
                 "init_auto_stop": clean_init_auto_stop,
                 "init_label": clean_init_label,
+                "off_peak_mode": eff_off_peak_mode,
                 "auto_mount_drive": bool(drv_preset.get("enabled", False)),
                 "drive_mount_path": drv_preset.get("mount_path", "/content/drive"),
                 "drive_read_only": drv_preset.get("read_only"),
@@ -934,6 +976,10 @@ class SniperQueueManager:
             extras.append(f"显存验收 ≥{vram_floor:g}GB")
         if sched_dt:
             extras.append(f"预约 {sched_dt.astimezone().strftime('%H:%M:%S')}")
+        if eff_off_peak_mode == "adaptive":
+            extras.append("智能错峰变频")
+        elif eff_off_peak_mode == "offpeak_only":
+            extras.append("仅错峰窗口抢")
         if drv_preset.get("enabled"):
             ro_note = "只读" if drv_preset.get("read_only") else ("默认权限" if drv_preset.get("read_only") is None else "读写")
             acct_note = f"/{drv_preset['drive_account']}" if drv_preset.get("drive_account") else ""
@@ -976,6 +1022,7 @@ class SniperQueueManager:
                 drv_preset,
                 clean_init_auto_stop,
                 clean_init_label,
+                eff_off_peak_mode,
             ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
@@ -998,6 +1045,7 @@ class SniperQueueManager:
             self._running = False
             self._next_attempt_at = ""
             self._scheduled_start_at = ""
+            self._off_peak_sleeping = False
             self._backoff_seconds = 0
             self._attempt_started_at = ""
             self._attempt_started_mono = 0.0
@@ -1279,6 +1327,7 @@ class SniperQueueManager:
         drive_preset: Optional[dict[str, Any]] = None,
         init_auto_stop: bool = False,
         init_label: str = "",
+        off_peak_mode: str = "off",
     ) -> None:
         proc_lock_fh: Any = None
         if self._use_process_lock:
@@ -1338,6 +1387,7 @@ class SniperQueueManager:
         try:
             # 1. Scheduled start wait (if configured)
             if sched_dt is not None:
+                last_heartbeat_save = time.monotonic()
                 while not stop_ev.is_set():
                     rem = (sched_dt - datetime.now(timezone.utc)).total_seconds()
                     if rem <= 0:
@@ -1351,11 +1401,18 @@ class SniperQueueManager:
                             if run_id == self._run_id:
                                 self._running = False
                         return
+                    if (time.monotonic() - last_heartbeat_save) >= 1800.0:
+                        last_heartbeat_save = time.monotonic()
+                        self._save_state()
                 with self._lock:
                     if run_id != self._run_id:
                         return
                     self._scheduled_start_at = ""
                 self._push_log("已到达预约时间，正式开始排队抢卡", "info")
+
+            eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
+            primary_hw = targets[0]["accelerator"] if targets else ""
+            last_phase = ""
 
             # 2. Main priority-queue & multi-account polling loop
             while not stop_ev.is_set():
@@ -1365,6 +1422,50 @@ class SniperQueueManager:
                         if run_id == self._run_id:
                             self._running = False
                     return
+
+                # 2a. Off-Peak strict sleep gate (offpeak_only sleeps during EU/US workday peak)
+                if eff_off_peak_mode == "offpeak_only":
+                    op_now = evaluate_off_peak_window(
+                        primary_hw,
+                        base_interval=base_interval,
+                        off_peak_mode=eff_off_peak_mode,
+                    )
+                    if op_now["is_peak"]:
+                        wake_sec = max(15, int(op_now["seconds_to_offpeak"] or 60))
+                        with self._lock:
+                            if run_id != self._run_id:
+                                return
+                            was_sleeping = self._off_peak_sleeping
+                            self._off_peak_sleeping = True
+                            self._next_attempt_at = op_now["next_offpeak_at"]
+                            self._status_text = (
+                                f"错峰休眠中（{op_now['label_zh']} · 将于 {op_now['next_offpeak_local']} 自动开抢）"
+                            )
+                        if not was_sleeping:
+                            self._push_log(
+                                f"当前处于{op_now['label_zh']}，「仅错峰窗口抢」已自动休眠，将于 {op_now['next_offpeak_local']} 进入错峰后自动唤醒开抢",
+                                "info",
+                            )
+                        self._save_state()
+                        w = self._wait_interruptible(stop_ev, min(1800.0, float(wake_sec)))
+                        if w == "stop":
+                            return
+                        if w == "yield":
+                            self._save_state()
+                            with self._lock:
+                                if run_id == self._run_id:
+                                    self._running = False
+                            return
+                        continue
+                    else:
+                        with self._lock:
+                            was_sleeping = self._off_peak_sleeping
+                            self._off_peak_sleeping = False
+                        if was_sleeping:
+                            self._push_log(
+                                f"已进入{op_now['label_zh']}，错峰自动唤醒并开始抢卡（{op_now['effective_interval']}s 间隔）",
+                                "info",
+                            )
 
                 with self._lock:
                     if run_id != self._run_id:
@@ -1562,6 +1663,31 @@ class SniperQueueManager:
                     return
 
                 err_summary = "; ".join(round_errors[:2]) or "未获得分配"
+                op_after = (
+                    evaluate_off_peak_window(
+                        primary_hw,
+                        base_interval=base_interval,
+                        off_peak_mode=eff_off_peak_mode,
+                    )
+                    if eff_off_peak_mode != "off"
+                    else None
+                )
+                effective_base = (
+                    int(op_after["effective_interval"])
+                    if op_after is not None
+                    else base_interval
+                )
+                phase_log_msg = ""
+                if op_after is not None and op_after["phase"] != last_phase:
+                    last_phase = op_after["phase"]
+                    if eff_off_peak_mode == "adaptive":
+                        if op_after["phase"] == "prime_offpeak":
+                            phase_log_msg = f"错峰变频：进入{op_after['label_zh']}，轮询提速至 {effective_base}s"
+                        elif op_after["phase"] == "peak":
+                            phase_log_msg = f"错峰变频：当前处于{op_after['label_zh']}，自动降频至 {effective_base}s 省配额（低谷 {op_after['next_offpeak_local']} 恢复提速）"
+                        else:
+                            phase_log_msg = f"错峰变频：进入{op_after['label_zh']}，采用标准 {effective_base}s 轮询"
+
                 with self._lock:
                     if run_id != self._run_id:
                         return
@@ -1570,17 +1696,24 @@ class SniperQueueManager:
                     else:
                         self._consecutive_429 = 0
                     wait_sec = compute_backoff_seconds(
-                        base_interval, self._consecutive_429, retry_after=max_retry_after
+                        effective_base, self._consecutive_429, retry_after=max_retry_after
                     )
                     self._backoff_seconds = wait_sec if (saw_429 or max_retry_after) else 0
                     next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
                     self._next_attempt_at = next_dt.isoformat()
                     self._last_error = err_summary[:260]
+                    phase_tag = (
+                        f" · {op_after['label_zh']}"
+                        if (op_after is not None and eff_off_peak_mode != "off")
+                        else ""
+                    )
                     backoff_hint = (
-                        f"（触发 429 退避至 {wait_sec}s）" if saw_429 else f"（{wait_sec}s 后重试）"
+                        f"（触发 429 退避至 {wait_sec}s）" if saw_429 else f"（{wait_sec}s 后重试{phase_tag}）"
                     )
                     self._status_text = f"第 {attempt_no} 轮未获分配 {backoff_hint}"
 
+                if phase_log_msg:
+                    self._push_log(phase_log_msg, "info")
                 self._push_log(
                     f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:180]}",
                     "warn" if saw_429 else "info",
@@ -1611,6 +1744,17 @@ class SniperQueueManager:
                 if (self._running and self._attempt_started_mono > 0)
                 else None
             )
+            primary_hw = (
+                str((self._target or {}).get("accelerator") or "")
+                or (str(self._targets_queue[0]["accelerator"]) if self._targets_queue else "")
+            )
+            hm = get_heatmap_summary()
+            op_win = evaluate_off_peak_window(
+                primary_hw,
+                base_interval=self._interval,
+                off_peak_mode=self._off_peak_mode,
+                heatmap_summary=hm,
+            )
             return {
                 "running": self._running,
                 "account_id": self._account_id,
@@ -1622,6 +1766,9 @@ class SniperQueueManager:
                 "vram_rejections": self._vram_rejections,
                 "anti_dup_recoveries": self._anti_dup_recoveries,
                 "scheduled_start_at": self._scheduled_start_at,
+                "off_peak_mode": self._off_peak_mode,
+                "off_peak_sleeping": self._off_peak_sleeping,
+                "off_peak_window": op_win,
                 "has_init_script": bool(self._init_script),
                 "init_auto_stop": bool(self._init_auto_stop),
                 "init_label": self._init_label,
@@ -1643,6 +1790,6 @@ class SniperQueueManager:
                 "card_miss_streak": dict(self._card_miss_streak),
                 "throttled_cards": list(self._throttled_cards),
                 "ineligible_skipped": list(self._ineligible_skipped),
-                "heatmap": get_heatmap_summary(),
+                "heatmap": hm,
                 "logs": list(self._logs),
             }

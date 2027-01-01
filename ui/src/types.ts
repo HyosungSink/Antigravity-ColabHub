@@ -472,6 +472,35 @@ export interface SniperAcquiredRuntime {
   acquired_at: string;
 }
 
+export interface OffPeakWindowInfo {
+  phase: "prime_offpeak" | "offpeak" | "peak" | string;
+  is_peak: boolean;
+  is_prime: boolean;
+  is_weekend: boolean;
+  heatmap_boosted?: boolean;
+  heatmap_hour_rate?: number | null;
+  off_peak_mode: "off" | "adaptive" | "offpeak_only" | string;
+  base_interval: number;
+  effective_interval: number;
+  label_zh: string;
+  label_en: string;
+  advice_zh: string;
+  advice_en: string;
+  windows_local: {
+    prime: string;
+    offpeak: string;
+    peak: string;
+    prime_start_hhmm: string;
+    offpeak_start_hhmm: string;
+  };
+  next_offpeak_at: string;
+  next_offpeak_local: string;
+  seconds_to_offpeak: number;
+  next_prime_at: string;
+  next_prime_local: string;
+  seconds_to_prime: number;
+}
+
 export interface WebSniperInfo {
   watching: boolean;
   bridge_running: boolean;
@@ -504,6 +533,8 @@ export interface WebSniperInfo {
   poll_interval: number;
   extension_interval: number;
   scheduled_start_at: string;
+  off_peak_mode?: "off" | "adaptive" | "offpeak_only" | string;
+  off_peak_window?: OffPeakWindowInfo;
   has_init_script: boolean;
   init_auto_stop?: boolean;
   watchdog_preset: Record<string, unknown>;
@@ -539,6 +570,9 @@ export interface SniperInfo {
   vram_rejections?: number;
   anti_dup_recoveries?: number;
   scheduled_start_at?: string;
+  off_peak_mode?: "off" | "adaptive" | "offpeak_only" | string;
+  off_peak_sleeping?: boolean;
+  off_peak_window?: OffPeakWindowInfo;
   has_init_script?: boolean;
   init_auto_stop?: boolean;
   init_label?: string;
@@ -841,6 +875,7 @@ export interface AppState {
   sniperFallbackDraft: string;
   sniperMinVramDraft: number;
   sniperStartAtDraft: string;
+  sniperOffPeakModeDraft: "off" | "adaptive" | "offpeak_only";
   sniperInitScriptDraft: string;
   sniperInitAutoStopDraft: boolean;
   sniperAutoMountDriveDraft: boolean;

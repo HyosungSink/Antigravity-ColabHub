@@ -110,9 +110,9 @@
 ## 5. 自动抢卡、看门狗与守护进程、SSH 与 GPU 租约
 
 ### `colab_sniper` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">colab_sniper(mode="web", action="status", accelerator="A100", fallback_accelerators="", high_mem=False, min_vram_gb=0.0, auto_reject_low_vram=False, interval=30, poll_interval=8, account="", accounts="", session_name="", start_at="", init_script="", init_auto_stop=False, max_runtime_minutes=None, idle_stop_minutes=None, spending_cap_cu=None, keep_paths="", keep_dest_dir="", keep_local_dir="", auto_mount_drive=False, drive_mount_path="/content/drive", drive_read_only=None, drive_account="", drive_mode="auto", auto_launch_chrome=True)</div>
+<div class="api-sig">colab_sniper(mode="web", action="status", accelerator="A100", fallback_accelerators="", high_mem=False, min_vram_gb=0.0, auto_reject_low_vram=False, interval=30, poll_interval=8, account="", accounts="", session_name="", start_at="", off_peak_mode="off", init_script="", init_auto_stop=False, max_runtime_minutes=None, idle_stop_minutes=None, spending_cap_cu=None, keep_paths="", keep_dest_dir="", keep_local_dir="", auto_mount_drive=False, drive_mount_path="/content/drive", drive_read_only=None, drive_account="", drive_mode="auto", auto_launch_chrome=True)</div>
 
-合并原 `colab_web_sniper` 与 `colab_sniper_start` / `status` / `stop`，两种模式均支持抢到后自动零浏览器挂载 Drive（含只读与跨账号）、自动部署云端看门狗与消费上限、以及启动完结自停脱钩脚本（`init_auto_stop=True`）：
+合并原 `colab_web_sniper` 与 `colab_sniper_start` / `status` / `stop`，两种模式均支持智能错峰策略（`off_peak_mode="off"|"adaptive"|"offpeak_only"` 与 `start_at="next_offpeak"|"next_prime"`）、抢到后自动零浏览器挂载 Drive（含只读与跨账号）、自动部署云端看门狗与消费上限、以及启动完结自停脱钩脚本（`init_auto_stop=True`）：
 - `mode="web"`：浏览器原生抢卡与 `127.0.0.1` 伴生扩展桥接（支持 `status` / `start` / `stop` / `adopt_now` / `resume` / `pair_extension`）。
 - `mode="poll"`：无浏览器后台 Public API `v1beta` 轮询抢卡（支持 `status` / `start` / `stop`、最低显存验收、多卡回退队列、多账号轮询、预约时间、429 自动退避，以及关闭 Antigravity 后由独立守护进程无缝接管）。
 
