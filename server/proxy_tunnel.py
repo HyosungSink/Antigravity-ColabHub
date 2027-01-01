@@ -67,6 +67,8 @@ _SYSTEM_PROXY_TTL_SEC = 30.0
 _sys_cache_lock = threading.Lock()
 _sys_cache_expires: float = 0.0
 _sys_cache_urls: list[str] = []
+_tun_cache_expires: float = 0.0
+_tun_cache_info: dict[str, Any] = {"detected": False, "interface": "", "gateway": ""}
 
 
 class ProxyAuthRequiredError(RuntimeError):
@@ -481,11 +483,52 @@ def _get_cached_system_proxy_urls(
     return list(urls)
 
 
+def _get_cached_tun_info(
+    reader: Optional[Callable[[], dict[str, Any]]] = None,
+) -> dict[str, Any]:
+    global _tun_cache_expires, _tun_cache_info
+    if reader is not None:
+        try:
+            raw = reader() or {}
+            return {
+                "detected": bool(raw.get("detected")),
+                "interface": str(raw.get("interface") or ""),
+                "gateway": str(raw.get("gateway") or ""),
+            }
+        except Exception:
+            return {"detected": False, "interface": "", "gateway": ""}
+
+    now = time.monotonic()
+    with _sys_cache_lock:
+        if now < _tun_cache_expires:
+            return dict(_tun_cache_info)
+
+    info: dict[str, Any] = {"detected": False, "interface": "", "gateway": ""}
+    try:
+        from proxy_detect import detect_active_tun_route
+
+        raw = detect_active_tun_route(timeout_sec=0.8) or {}
+        info = {
+            "detected": bool(raw.get("detected")),
+            "interface": str(raw.get("interface") or ""),
+            "gateway": str(raw.get("gateway") or ""),
+        }
+    except Exception:
+        pass
+
+    with _sys_cache_lock:
+        _tun_cache_info = dict(info)
+        _tun_cache_expires = time.monotonic() + _SYSTEM_PROXY_TTL_SEC
+    return info
+
+
 def invalidate_system_proxy_cache() -> None:
-    global _sys_cache_expires, _sys_cache_urls
+    global _sys_cache_expires, _sys_cache_urls, _tun_cache_expires, _tun_cache_info
     with _sys_cache_lock:
         _sys_cache_expires = 0.0
         _sys_cache_urls = []
+        _tun_cache_expires = 0.0
+        _tun_cache_info = {"detected": False, "interface": "", "gateway": ""}
 
 
 def resolve_effective_proxy(
@@ -572,16 +615,24 @@ def inspect_proxy_state(
     home: Optional[Path] = None,
     env: Optional[Mapping[str, str]] = None,
     system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
+    tun_reader: Optional[Callable[[], dict[str, Any]]] = None,
 ) -> dict[str, Any]:
     eff = resolve_effective_proxy(
         config=config, home=home, env=env, system_reader=system_reader
     )
+    tun = _get_cached_tun_info(reader=tun_reader)
+    tun_if = tun["interface"]
+    direct_label = (
+        f"应用层直连 · 已由系统 TUN（{tun_if}）自动接管"
+        if tun["detected"] and tun_if
+        else "应用层直连（未开启系统代理、TUN 或独立代理）"
+    )
     mode_labels = {
         "powertools": "已自动退让并复用 Agy Powertools 免 TUN 代理",
         "env": "已自动退让并复用外部进程代理环境变量",
-        "self": "使用 ColabHub 独立免 TUN 代理",
-        "system": "自动回退至操作系统代理（不可达时自动直连）",
-        "direct": "直连（未检测到外部代理且未开启独立代理）",
+        "self": "使用 ColabHub 独立免 TUN 代理（直连本地代理端口）",
+        "system": "自动跟随系统代理（Clash 等开启「系统代理」时自动生效，不可达自动直连）",
+        "direct": direct_label,
     }
     return {
         "effective_mode": eff["mode"],
@@ -595,6 +646,9 @@ def inspect_proxy_state(
         "proxy_bypass": eff["self_bypass"],
         "powertools_detected": eff["powertools"]["detected"],
         "powertools_display_url": eff["powertools"]["display_url"],
+        "tun_detected": tun["detected"],
+        "tun_interface": tun_if,
+        "tun_gateway": tun["gateway"],
     }
 
 

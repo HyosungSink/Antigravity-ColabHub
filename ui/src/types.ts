@@ -207,6 +207,9 @@ export interface ProxyStateInfo {
   proxy_bypass: string;
   powertools_detected: boolean;
   powertools_display_url: string;
+  tun_detected?: boolean;
+  tun_interface?: string;
+  tun_gateway?: string;
 }
 
 export interface DetectedProxyCandidate {

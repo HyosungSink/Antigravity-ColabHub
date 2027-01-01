@@ -273,6 +273,65 @@ def _exec_quiet(cmd: list[str], timeout_sec: float = 1.5) -> str:
         return ""
 
 
+def parse_mac_tun_routes(stdout: str) -> dict[str, Any]:
+    """Detect active macOS TUN/VPN global takeover routes (e.g. Clash/Mihomo/Surge utun + 198.18.x.x)."""
+    takeover_dests = {"default", "0.0.0.0/0", "0/1", "128.0/1", "128.0.0.0/1", "1", "2/7", "4/6", "8/5", "16/4", "32/3", "64/2"}
+    for raw in (stdout or "").splitlines():
+        parts = raw.split()
+        if len(parts) < 4:
+            continue
+        dest, gw, _flags, netif = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        if not re.match(r"^(utun|tun|wg|feth|ppp)\d+$", netif, flags=re.I):
+            continue
+        if dest in takeover_dests or gw.startswith("198.18."):
+            return {
+                "detected": True,
+                "interface": netif,
+                "gateway": gw if re.match(r"^\d{1,3}(?:\.\d{1,3}){3}$", gw) else "",
+            }
+    return {"detected": False, "interface": "", "gateway": ""}
+
+
+def parse_linux_tun_routes(stdout: str) -> dict[str, Any]:
+    """Detect active Linux TUN/VPN global takeover routes from `ip route show`."""
+    for raw in (stdout or "").splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        if not (
+            line.startswith(("default ", "0.0.0.0/1 ", "128.0.0.0/1 "))
+            or "198.18." in line
+        ):
+            continue
+        m_dev = re.search(r"\bdev\s+(\S+)", line)
+        if not m_dev:
+            continue
+        iface = m_dev.group(1)
+        if re.match(r"^(utun|tun|wg|mihomo|meta|clash|singbox)\w*$", iface, flags=re.I):
+            m_gw = re.search(r"\bvia\s+(\d{1,3}(?:\.\d{1,3}){3})", line)
+            return {
+                "detected": True,
+                "interface": iface,
+                "gateway": m_gw.group(1) if m_gw else "",
+            }
+    return {"detected": False, "interface": "", "gateway": ""}
+
+
+def detect_active_tun_route(
+    *,
+    platform: Optional[str] = None,
+    timeout_sec: float = 0.8,
+    exec_fn: Callable[[list[str], float], str] = _exec_quiet,
+) -> dict[str, Any]:
+    """Best-effort detection of an active kernel-level TUN/VPN interface (Clash TUN, Surge, etc.)."""
+    plat = platform or sys.platform
+    if plat == "darwin":
+        return parse_mac_tun_routes(exec_fn(["/usr/sbin/netstat", "-rn", "-f", "inet"], timeout_sec))
+    if plat.startswith("linux"):
+        return parse_linux_tun_routes(exec_fn(["ip", "route", "show"], timeout_sec))
+    return {"detected": False, "interface": "", "gateway": ""}
+
+
 def read_system_proxy_candidates(
     *,
     platform: Optional[str] = None,

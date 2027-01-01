@@ -35,12 +35,48 @@ export function renderSettingsPanel(snap: Snapshot): string {
     ? `<span class="pill pill-ok">已是最新</span>`
     : `<span class="tiny-label">尚未检查</span>`;
 
+  const proxyMode = proxy?.effective_mode || "direct";
+  const tunDetected = Boolean(proxy?.tun_detected && proxy?.tun_interface);
   const proxyBadgeClass =
-    proxy?.effective_mode === "powertools" || proxy?.effective_mode === "env"
+    proxyMode === "powertools" ||
+    proxyMode === "env" ||
+    proxyMode === "self" ||
+    proxyMode === "system" ||
+    (proxyMode === "direct" && tunDetected)
       ? "pill-ok"
-      : proxy?.effective_mode === "self" || proxy?.effective_mode === "system"
-      ? "pill-warn"
       : "pill-muted";
+  const proxyBadgeText =
+    proxyMode === "powertools"
+      ? "Powertools"
+      : proxyMode === "env"
+      ? "外部环境"
+      : proxyMode === "self"
+      ? "独立免 TUN"
+      : proxyMode === "system"
+      ? "系统代理"
+      : tunDetected
+      ? `系统 TUN (${proxy?.tun_interface})`
+      : "应用层直连";
+
+  let proxyExplainHtml = "";
+  if (proxy?.backed_off) {
+    proxyExplainHtml = `<div class="tiny-label">检测到外部免 TUN（${escapeHtml(
+      proxy.backoff_source === "powertools" ? "Agy Powertools" : "进程环境变量"
+    )}），ColabHub 已自动退让并直接复用该代理，避免冲突。</div>`;
+  } else if (proxyMode === "direct" && tunDetected) {
+    const gwPart = proxy?.tun_gateway ? ` / ${escapeHtml(proxy.tun_gateway)}` : "";
+    proxyExplainHtml = `<div class="tiny-label">说明：当前为<strong>应用层直连</strong>（不额外再套一层代理），请求进入系统内核后会由 <code>${escapeHtml(
+      proxy?.tun_interface || "utun"
+    )}${gwPart}</code> 虚拟网卡自动接管走 Clash / VPN，<strong>无需再配置代理端口</strong>。若日后关闭 TUN 模式，可打开 Clash「系统代理」自动跟随，或点右上角「自动检测」直接绑定本地端口。</div>`;
+  } else if (proxyMode === "direct") {
+    proxyExplainHtml = `<div class="tiny-label">说明：本模块用于免 TUN 直连本机代理软件（如 Clash 7897 / v2ray 10808）。① 若已开 Clash TUN 模式，保持此处直连即可；② 若开启 Clash「系统代理」，ColabHub 会自动跟随；③ 两者都不开时，点右上角「自动检测」→「保存代理」即可绑定本地端口。</div>`;
+  } else if (proxyMode === "system") {
+    proxyExplainHtml = `<div class="tiny-label">已自动跟随操作系统代理，无需手动配置；如本地代理关闭，将自动回退直连。</div>`;
+  } else if (proxyMode === "self" && tunDetected) {
+    proxyExplainHtml = `<div class="tiny-label">提示：检测到本机同时开启了 TUN 虚拟网卡（<code>${escapeHtml(
+      proxy?.tun_interface || "utun"
+    )}</code>）。当前 ColabHub 流量优先走下方独立端口；如已全局 TUN 代理，取消勾选独立代理即可避免多绕一层。</div>`;
+  }
 
   const detectedCandidatesHtml =
     state.proxyCandidates.length > 0
@@ -99,8 +135,8 @@ export function renderSettingsPanel(snap: Snapshot): string {
       <div class="settings-group">
         <div class="card-head">
           <div class="item-top">
-            <span class="settings-group-title">独立代理（免 TUN · 含外部智能退让）</span>
-            <span class="pill ${proxyBadgeClass}">${escapeHtml(proxy?.effective_mode || "direct")}</span>
+            <span class="settings-group-title">代理路由（支持 Clash TUN / 系统代理 / 免 TUN 直连端口）</span>
+            <span class="pill ${proxyBadgeClass}">${escapeHtml(proxyBadgeText)}</span>
           </div>
           <div class="controls">
             <button id="btn-proxy-detect" class="btn btn-secondary btn-sm" ${state.proxyDetecting ? "disabled" : ""}>
@@ -113,18 +149,14 @@ export function renderSettingsPanel(snap: Snapshot): string {
         </div>
 
         <div class="proxy-status-line">
-          <span>当前路由：<strong>${escapeHtml(proxy?.mode_label || "直连")}</strong>${proxy?.effective_display_url ? ` (<code>${escapeHtml(proxy.effective_display_url)}</code>)` : ""}</span>
+          <span>当前路由：<strong>${escapeHtml(proxy?.mode_label || "应用层直连")}</strong>${proxy?.effective_display_url ? ` (<code>${escapeHtml(proxy.effective_display_url)}</code>)` : ""}</span>
         </div>
 
-        ${
-          proxy?.backed_off
-            ? `<div class="tiny-label">检测到外部免 TUN（${escapeHtml(proxy.backoff_source === "powertools" ? "Agy Powertools" : "进程环境变量")}），ColabHub 已自动退让并直接复用该代理，避免冲突。</div>`
-            : ""
-        }
+        ${proxyExplainHtml}
 
         <label class="checkbox-label">
           <input id="set-proxy-enabled" type="checkbox" ${state.proxyEnabledDraft ? "checked" : ""} ${state.proxySaving ? "disabled" : ""} />
-          <span>启用 ColabHub 零依赖独立代理（支持 HTTP / HTTPS / SOCKS5 / WebSocket 隧道，保存后即时生效无需重启）</span>
+          <span>启用独立代理端口（未开 Clash TUN / 系统代理，或需手动指定本地端口时开启；支持 HTTP / HTTPS / SOCKS5 / WebSocket，保存即生效）</span>
         </label>
 
         <div class="settings-grid">

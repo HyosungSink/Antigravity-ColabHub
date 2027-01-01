@@ -771,3 +771,48 @@ def test_session_pool_rotates_on_external_proxy_change(monkeypatch: pytest.Monke
     assert s3 is not s1
     assert s3.trust_env is False
     auth_adapter.invalidate_session_pool(None)
+
+
+def test_mac_tun_route_detection_and_inspect_proxy_state() -> None:
+    from proxy_detect import parse_mac_tun_routes
+    from proxy_tunnel import inspect_proxy_state
+
+    clash_netstat = """
+Routing tables
+
+Internet:
+Destination        Gateway            Flags               Netif Expire
+default            10.138.255.254     UGScg                 en0
+1                  198.18.0.1         UGSc                utun5
+128.0/1            198.18.0.1         UGSc                utun5
+"""
+    tun = parse_mac_tun_routes(clash_netstat)
+    assert tun == {"detected": True, "interface": "utun5", "gateway": "198.18.0.1"}
+
+    plain_netstat = """
+Destination        Gateway            Flags               Netif Expire
+default            192.168.1.1        UGScg                 en0
+100.64/10          link#14            UCS                 utun2
+"""
+    no_tun = parse_mac_tun_routes(plain_netstat)
+    assert no_tun["detected"] is False
+
+    st_tun = inspect_proxy_state(
+        {"proxy_enabled": False},
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: tun,
+    )
+    assert st_tun["effective_mode"] == "direct"
+    assert st_tun["tun_detected"] is True
+    assert st_tun["tun_interface"] == "utun5"
+    assert "TUN" in st_tun["mode_label"] and "utun5" in st_tun["mode_label"]
+
+    st_plain = inspect_proxy_state(
+        {"proxy_enabled": False},
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: no_tun,
+    )
+    assert st_plain["tun_detected"] is False
+    assert "应用层直连" in st_plain["mode_label"]
