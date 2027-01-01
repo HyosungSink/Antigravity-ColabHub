@@ -356,6 +356,7 @@ def test_ssh_key_provisioning_control_path_and_multiplexed_forwards(tmp_path: Pa
 
     # 5. ControlMaster multiplexing: 2 forwards share ONE master start
     cmds_run: list[list[str]] = []
+    created_socks: list[Path] = []
     master_alive = {"ok": False}
 
     def fake_run(cmd, **_kw):
@@ -364,7 +365,9 @@ def test_ssh_key_provisioning_control_path_and_multiplexed_forwards(tmp_path: Pa
             master_alive["ok"] = True
             # Create dummy socket file so control_path.exists() is True
             s_idx = cmd.index("-S") + 1
-            Path(cmd[s_idx]).write_text("sock", encoding="utf-8")
+            sock_p = Path(cmd[s_idx])
+            sock_p.write_text("sock", encoding="utf-8")
+            created_socks.append(sock_p)
             return subprocess.CompletedProcess(cmd, 0, "", "")
         if "-O" in cmd:
             op = cmd[cmd.index("-O") + 1]
@@ -380,25 +383,29 @@ def test_ssh_key_provisioning_control_path_and_multiplexed_forwards(tmp_path: Pa
             return SimpleNamespace(name="gpu-a100", endpoint="m-s-ssh1", accelerator="A100"), False
 
     ssh_mgr = SshTunnelManager(FakeEngineSsh(), run_cmd=fake_run)
-    # Use high ephemeral ports unlikely to be busy
-    f1 = ssh_mgr.start_forward(remote_port=6006, local_port=46006, session="gpu-a100", label="TensorBoard")
-    assert f1["ok"] is True
-    assert f1["forward"]["local_url"] == "http://127.0.0.1:46006"
+    try:
+        # Use high ephemeral ports unlikely to be busy
+        f1 = ssh_mgr.start_forward(remote_port=6006, local_port=46006, session="gpu-a100", label="TensorBoard")
+        assert f1["ok"] is True
+        assert f1["forward"]["local_url"] == "http://127.0.0.1:46006"
 
-    f2 = ssh_mgr.start_forward(remote_port=8000, local_port=48000, session="gpu-a100", label="vLLM")
-    assert f2["ok"] is True
-    # Master (-M) was started ONLY ONCE across both port forwards!
-    master_starts = [c for c in cmds_run if "-M" in c]
-    assert len(master_starts) == 1
-    assert len(ssh_mgr.list_forwards()) == 2
+        f2 = ssh_mgr.start_forward(remote_port=8000, local_port=48000, session="gpu-a100", label="vLLM")
+        assert f2["ok"] is True
+        # Master (-M) was started ONLY ONCE across both port forwards!
+        master_starts = [c for c in cmds_run if "-M" in c]
+        assert len(master_starts) == 1
+        assert len(ssh_mgr.list_forwards()) == 2
 
-    ssh_mgr.stop_forward(local_port=46006)
-    assert len(ssh_mgr.list_forwards()) == 1
+        ssh_mgr.stop_forward(local_port=46006)
+        assert len(ssh_mgr.list_forwards()) == 1
 
-    cfg_res = ssh_mgr.get_ssh_config(session="gpu-a100", write_ssh_config=True)
-    assert cfg_res["ok"] is True
-    assert cfg_res["ssh_command"] == "ssh colabhub-gpu-a100"
-    assert "ControlMaster auto" in cfg_res["ssh_config_block"]
+        cfg_res = ssh_mgr.get_ssh_config(session="gpu-a100", write_ssh_config=True)
+        assert cfg_res["ok"] is True
+        assert cfg_res["ssh_command"] == "ssh colabhub-gpu-a100"
+        assert "ControlMaster auto" in cfg_res["ssh_config_block"]
 
-    ssh_mgr.stop_endpoint("m-s-ssh1")
-    assert ssh_mgr.list_forwards() == []
+        ssh_mgr.stop_endpoint("m-s-ssh1")
+        assert ssh_mgr.list_forwards() == []
+    finally:
+        for sock_p in created_socks:
+            sock_p.unlink(missing_ok=True)

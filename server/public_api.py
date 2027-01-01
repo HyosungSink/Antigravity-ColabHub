@@ -473,7 +473,10 @@ class DualEngineClient(Client):
                     detail = _extract_google_error_detail(
                         str(exc), getattr(exc, "response_body", None)
                     )
-                    raise _make_precondition_exception(detail, raw_exc=exc) from exc
+                    pre_exc = _make_precondition_exception(detail, raw_exc=exc)
+                    if pre_exc is exc:
+                        raise
+                    raise pre_exc from exc
                 retryable = isinstance(exc, requests.exceptions.ReadTimeout) or status in (
                     502,
                     503,
@@ -673,115 +676,142 @@ class DualEngineClient(Client):
             else PublicShape.SHAPE_STANDARD.value
         )
 
+        post_dispatched = False
+        post_completed = False
         try:
-            op_dict = self._call_with_public_retries(
-                lambda: self._issue_public_request(
-                    "/v1beta/runtimes",
-                    method="POST",
-                    params={"runtimeId": runtime_id, "requestId": request_id},
-                    json_body={
-                        "runtimeSpec": {
-                            "variant": pub_variant,
-                            "accelerator": pub_acc,
-                            "shape": pub_shape,
-                        }
-                    },
-                    timeout=45.0,
-                ),
-                max_retries=0 if single_attempt else 3,
-            )
-        except ColabRequestError as exc:
-            if get_status_code(exc) == 409:
-                rt = self.get_runtime(f"runtimes/{runtime_id}")
-                ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
-                self._remember_runtime_name(ep, rt.name)
-                assign_obj = Assignment(
-                    endpoint=ep,
-                    runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
+            post_dispatched = True
+            try:
+                op_dict = self._call_with_public_retries(
+                    lambda: self._issue_public_request(
+                        "/v1beta/runtimes",
+                        method="POST",
+                        params={"runtimeId": runtime_id, "requestId": request_id},
+                        json_body={
+                            "runtimeSpec": {
+                                "variant": pub_variant,
+                                "accelerator": pub_acc,
+                                "shape": pub_shape,
+                            }
+                        },
+                        timeout=45.0,
+                    ),
+                    max_retries=0 if single_attempt else 3,
                 )
-                object.__setattr__(assign_obj, "runtime_name", rt.name)
-                return assign_obj
-            raise
-        op = Operation.model_validate(op_dict)
-
-        default_polls = "3" if single_attempt else "10"
-        max_polls = max(1, int(os.getenv("COLAB_CLI_PUBLIC_WAIT_POLLS", default_polls)))
-        polls = 0
-        while not op.done:
-            op_name = (op.name or "").strip().lstrip("/")
-            if not op_name:
-                raise ColabRequestError(
-                    f"Colab Public API 返回未完成操作但缺少 operation.name (runtime_id={runtime_id})",
-                    request=None,
-                    response=None,
-                    response_body=op.model_dump_json(),
-                )
-            if polls >= max_polls:
-                raise TimeoutError(f"等待 Colab Public API 创建操作超时 ({op.name})")
-            polls += 1
-            wait_path = f"/{op_name}:wait" if op_name.startswith(("v1/", "v1beta/")) else f"/v1/{op_name}:wait"
-            op_dict = self._call_with_public_retries(
-                lambda wp=wait_path: self._issue_public_request(
-                    wp, method="GET", params={"timeout": "30s"}, timeout=45.0
-                ),
-                max_retries=1 if single_attempt else 3,
-            )
+            except ColabRequestError as exc:
+                if get_status_code(exc) == 409:
+                    post_completed = True
+                    rt = self.get_runtime(f"runtimes/{runtime_id}")
+                    ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
+                    self._remember_runtime_name(ep, rt.name)
+                    assign_obj = Assignment(
+                        endpoint=ep,
+                        runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
+                    )
+                    object.__setattr__(assign_obj, "runtime_name", rt.name)
+                    return assign_obj
+                raise
+            post_completed = True
             op = Operation.model_validate(op_dict)
 
-        if op.error is not None:
-            code = int(op.error.code or 500)
-            msg = op.error.message or "Colab Public API 创建实例失败"
-            raw_err_obj = op_dict.get("error") if isinstance(op_dict, dict) else None
-            detail = _extract_google_error_detail(msg, raw_err_obj or op.model_dump())
-            if code == 9:
-                raise _make_precondition_exception(
-                    detail, response_body=op.model_dump_json()
+            default_polls = "3" if single_attempt else "10"
+            max_polls = max(1, int(os.getenv("COLAB_CLI_PUBLIC_WAIT_POLLS", default_polls)))
+            polls = 0
+            while not op.done:
+                op_name = (op.name or "").strip().lstrip("/")
+                if not op_name:
+                    raise ColabRequestError(
+                        f"Colab Public API 返回未完成操作但缺少 operation.name (runtime_id={runtime_id})",
+                        request=None,
+                        response=None,
+                        response_body=op.model_dump_json(),
+                    )
+                if polls >= max_polls:
+                    raise TimeoutError(f"等待 Colab Public API 创建操作超时 ({op.name})")
+                polls += 1
+                wait_path = f"/{op_name}:wait" if op_name.startswith(("v1/", "v1beta/")) else f"/v1/{op_name}:wait"
+                op_dict = self._call_with_public_retries(
+                    lambda wp=wait_path: self._issue_public_request(
+                        wp, method="GET", params={"timeout": "30s"}, timeout=45.0
+                    ),
+                    max_retries=1 if single_attempt else 3,
                 )
-            if code == 6:
-                rt = self.get_runtime(f"runtimes/{runtime_id}")
-                ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
-                self._remember_runtime_name(ep, rt.name)
-                assign_obj = Assignment(
-                    endpoint=ep,
-                    runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
-                )
-                object.__setattr__(assign_obj, "runtime_name", rt.name)
-                return assign_obj
-            fake_resp = requests.Response()
-            if code == 8 and any(k in detail.lower() for k in ("rate limit", "too many requests")):
-                fake_resp.status_code = 429
-            else:
-                fake_resp.status_code = _GRPC_TO_HTTP_STATUS.get(code, 500)
-            fake_resp.reason = detail[:120]
-            fake_resp.headers["X-ColabHub-Grpc-Code"] = str(code)
-            err = ColabRequestError(
-                detail or msg,
-                request=None,
-                response=fake_resp,
-                response_body=op.model_dump_json(),
-            )
-            setattr(err, "grpc_code", code)
-            setattr(err, "raw_error_detail", detail)
-            raise err
+                op = Operation.model_validate(op_dict)
 
-        if isinstance(op.response, dict) and (
-            op.response.get("connectionInfo") or op.response.get("connection_info")
-        ):
-            rt = Runtime.model_validate(_normalize_runtime_dict(op.response))
-        else:
-            rt = self.get_runtime(f"runtimes/{runtime_id}")
-        mapped_variant, mapped_acc, _ = map_public_runtime_spec(rt.runtime_spec)
-        ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
-        if rt.name:
-            self._remember_runtime_name(ep, rt.name)
-        res = PostAssignmentResponse(
-            accelerator=mapped_acc,
-            endpoint=ep,
-            runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
-            variant=mapped_variant,
-        )
-        object.__setattr__(res, "runtime_name", rt.name)
-        return res
+            if op.error is not None:
+                code = int(op.error.code or 500)
+                msg = op.error.message or "Colab Public API 创建实例失败"
+                raw_err_obj = op_dict.get("error") if isinstance(op_dict, dict) else None
+                detail = _extract_google_error_detail(msg, raw_err_obj or op.model_dump())
+                if code == 9:
+                    raise _make_precondition_exception(
+                        detail, response_body=op.model_dump_json()
+                    )
+                if code == 6:
+                    rt = self.get_runtime(f"runtimes/{runtime_id}")
+                    ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
+                    self._remember_runtime_name(ep, rt.name)
+                    assign_obj = Assignment(
+                        endpoint=ep,
+                        runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
+                    )
+                    object.__setattr__(assign_obj, "runtime_name", rt.name)
+                    return assign_obj
+                is_rate_limit_429 = code == 8 and any(
+                    k in detail.lower() for k in ("rate limit", "too many requests")
+                )
+                fake_resp = requests.Response()
+                if is_rate_limit_429:
+                    fake_resp.status_code = 429
+                else:
+                    fake_resp.status_code = _GRPC_TO_HTTP_STATUS.get(code, 500)
+                    fake_resp.headers["X-ColabHub-Grpc-Code"] = str(code)
+                fake_resp.reason = detail[:120]
+                err = ColabRequestError(
+                    detail or msg,
+                    request=None,
+                    response=fake_resp,
+                    response_body=op.model_dump_json(),
+                )
+                if not is_rate_limit_429:
+                    setattr(err, "grpc_code", code)
+                setattr(err, "raw_error_detail", detail)
+                raise err
+
+            if isinstance(op.response, dict) and (
+                op.response.get("connectionInfo") or op.response.get("connection_info")
+            ):
+                rt = Runtime.model_validate(_normalize_runtime_dict(op.response))
+            else:
+                rt = self.get_runtime(f"runtimes/{runtime_id}")
+            mapped_variant, mapped_acc, _ = map_public_runtime_spec(rt.runtime_spec)
+            ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
+            if rt.name:
+                self._remember_runtime_name(ep, rt.name)
+            res = PostAssignmentResponse(
+                accelerator=mapped_acc,
+                endpoint=ep,
+                runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
+                variant=mapped_variant,
+            )
+            object.__setattr__(res, "runtime_name", rt.name)
+            return res
+        except Exception as exc:
+            is_pre_post_reject = (
+                not post_completed
+                and (
+                    isinstance(exc, QuotaProjectError)
+                    or (
+                        isinstance(exc, ColabRequestError)
+                        and get_status_code(exc) in (400, 403, 404)
+                    )
+                )
+            )
+            if post_dispatched and not is_pre_post_reject:
+                try:
+                    setattr(exc, "_colabhub_no_tunnel_fallback", True)
+                except Exception:
+                    pass
+            raise
 
     def assign(
         self,
@@ -809,6 +839,10 @@ class DualEngineClient(Client):
                 single_attempt=single_attempt,
             )
         except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
+            # Never fall back to legacy /tun/m/assign after POST /v1beta/runtimes was dispatched
+            # (re-raise so anti-duplicate reconciliation runs instead of allocating a duplicate paid GPU).
+            if getattr(exc, "_colabhub_no_tunnel_fallback", False):
+                raise
             # Never fall back to legacy /tun/m/assign on genuine capacity/quota/rate-limit answers from Public API
             grpc_code = getattr(exc, "grpc_code", None)
             st_code = get_status_code(exc) if isinstance(exc, ColabRequestError) else None
@@ -835,11 +869,13 @@ class DualEngineClient(Client):
         last_public_exc: Optional[Exception] = None
         if self.should_use_public_api():
             rn = normalize_runtime_name(runtime_name) or self.resolve_runtime_name(ep_clean)
+            listed_ok = False
             if not rn:
                 try:
                     self._list_assignments_public_v1beta()
+                    listed_ok = True
                     rn = self.resolve_runtime_name(ep_clean)
-                except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
+                except Exception as exc:
                     if self.api_backend_mode != "auto":
                         raise
                     last_public_exc = exc
@@ -848,11 +884,15 @@ class DualEngineClient(Client):
                         exc,
                     )
                     rn = None
-                except Exception:
-                    rn = None
             if not rn:
                 if self.api_backend_mode == "public":
-                    return {}
+                    if listed_ok:
+                        return {}
+                    if last_public_exc is not None:
+                        raise last_public_exc
+                    raise RuntimeError(
+                        f"未能确认实例 '{ep_clean}' 的 Public API runtime_name，无法安全释放"
+                    )
             else:
                 try:
                     return self._issue_public_request(

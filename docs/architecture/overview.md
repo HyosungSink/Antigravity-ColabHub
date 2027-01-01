@@ -4,8 +4,8 @@
 
 ```text
 Antigravity Host
- ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 43 个工具)
- └── AI Agent (34 个模型可见工具，无法访问 app_* 内部工具)
+ ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 24 个工具)
+ └── AI Agent (15 个模型可见工具，无法访问 app_* 内部工具)
         │ MCP JSON-RPC (stdio)
         ▼
  supervisor.py (保持 stdio 连接，按需重启 server.py)
@@ -31,7 +31,12 @@ Antigravity Host
 server/
 ├── supervisor.py         stdio 监督进程，支持热重载 server.py
 ├── daemon.py             独立后台守护进程（单实例文件锁 + 空闲自动退出）
-├── server.py             MCP 工具注册与状态聚合入口
+├── server.py             MCP App 内部工具（app_*）与状态聚合入口
+├── agent_tools.py        15 个模型可见的整合 Agent MCP 工具实现
+├── legacy_tools.py       可选开启的旧版工具兼容别名（COLABHUB_LEGACY_TOOLS=1）
+├── settings.py           配置持久化、跨进程文件锁、多账号索引与原子写盘
+├── formatters.py         紧凑/详细摘要与执行结果文本格式化
+├── notifications.py      macOS 系统通知封装（带环境静音与参数安全转义）
 ├── auth_adapter.py       OAuth 流程与 macOS Keychain 多账号存储
 ├── secrets_vault.py      macOS Keychain 环境变量管理、内存注入与输出脱敏
 ├── public_api.py         官方 Colab Public API (v1beta/runtimes) 异步 :wait 客户端
@@ -42,14 +47,19 @@ server/
 ├── watchdog.py           云端自动关机脚本部署、静默时段、60 秒预警与停机前备份
 ├── cu_ledger.py          历史 CU 消耗记录与活跃/闲置拆分
 ├── detached_jobs.py      云端后台任务管理与本地正则日志解析
+├── console_jobs.py       控制台异步执行任务队列与中断控制
 ├── web_sniper_bridge.py  浏览器抢卡自动接管、Webhook 与 Chrome 扩展本地桥接
 ├── sniper.py             后台轮询抢卡、动态热池、显存检查、超时对账与 429 退避
-├── sniper_heatmap.py     近 7 天按卡型 × 24h 放货命中热力统计
+├── sniper_heatmap.py     近 7 天按卡型 × 24h 放货命中热力统计与智能错峰窗口
+├── sniper_logs.py        全型号芯片排队日志 JSONL 全量持久化、检索与导出
 ├── ssh_bridge.py         OpenSSH ProxyCommand 桥接与 Ed25519 密钥管理
-├── ssh_tunnel.py         ControlMaster 管理与本地端口转发
+├── ssh_tunnel.py         ControlMaster 管理与本地/反向端口转发
 ├── terminal_pty.py       内嵌 xterm.js 交互式 SSH 终端的本地 PTY 管理器
-├── drive_mount.py        Google Drive 挂载与 FUSE 异常重挂
+├── drive_creds.py        零浏览器 DriveFS 授权、macOS Keychain 存储与短时 Token 签发
+├── drive_mount.py        零浏览器 DriveFS（反向 SSH/内存推送、只读、跨账号）与 FUSE 修复
 ├── keepalive.py          4 分钟后台保活调度
+├── colab_engine.py       核心运行引擎装配（组合实例管理、执行器与文件传输）
+├── engine_utils.py       远端路径规范化、内核无历史执行与硬件规格解析
 ├── runtime_manager.py    实例创建、接管、硬件探测与内核管理
 ├── kernel_executor.py    同步 Python/Bash/Notebook 执行
 ├── file_transfer.py      文件与目录上传下载（大文件自动走 ControlMaster SSH rsync）

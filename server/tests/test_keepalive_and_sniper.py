@@ -7,6 +7,9 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
+import sniper
 from keepalive import KeepAliveManager, touch_kernel_via_websocket
 from settings import set_data_dir, update_settings
 from sniper import SniperQueueManager, compute_backoff_seconds
@@ -88,8 +91,11 @@ def test_sniper_429_backoff_math() -> None:
     assert compute_backoff_seconds(5, 0) == 15  # clamped to min 15s
 
 
-def test_sniper_acquires_runtime_and_stops(tmp_path: Path) -> None:
+def test_sniper_acquires_runtime_and_stops(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     set_data_dir(tmp_path)
+    monkeypatch.setattr(sniper, "load_credentials_for_account", lambda _a: (None, None, _a))
     update_settings(
         lambda s: s.update(
             {
@@ -117,6 +123,7 @@ def test_sniper_acquires_runtime_and_stops(tmp_path: Path) -> None:
     mgr = SniperQueueManager(
         engine=_FakeEngine(),
         notify_fn=lambda title, body: notifications.append((title, body)),
+        list_endpoints_fn=lambda _a: set(),
     )
     mgr.start(accelerator="L4", high_mem=True, interval=15)
 

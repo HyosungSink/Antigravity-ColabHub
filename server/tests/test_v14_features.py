@@ -385,13 +385,16 @@ def test_compact_summary_and_opt_in_legacy_tools() -> None:
     assert len(registered) == 27
 
 
-def test_sniper_and_web_sniper_disk_persistence_and_auto_resume(tmp_path: Path) -> None:
+def test_sniper_and_web_sniper_disk_persistence_and_auto_resume(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Active CLI & Web sniper queues persist to disk and auto-resume cleanly across reloads without duplicating stopped/stale queues."""
     import threading
     import sniper
     from web_sniper_bridge import WebSniperManager
 
     settings.set_data_dir(tmp_path)
+    monkeypatch.setattr(sniper, "load_credentials_for_account", lambda _a: (None, None, _a))
     settings.save_settings(
         {
             "active_account": "u@example.com",
@@ -490,29 +493,39 @@ def test_sniper_and_web_sniper_disk_persistence_and_auto_resume(tmp_path: Path) 
         preferred_port=0,
         auto_start_bridge=False,
     )
-    wm1.start_watch(accelerator="H100", account="u@example.com", auto_launch_chrome=False)
-    wm1._stop_event.set()  # simulate abrupt process reload without stop_watch()
+    wm2 = None
+    wm3 = None
+    try:
+        wm1.start_watch(accelerator="H100", account="u@example.com", auto_launch_chrome=False)
+        wm1._stop_event.set()  # simulate abrupt process reload without stop_watch()
 
-    wm2 = WebSniperManager(
-        engine=SimpleNamespace(),
-        notify_fn=lambda _t, _b: None,
-        list_assignments_fn=lambda _a: [existing_gpu],
-        open_url_fn=lambda url, _bg=False: chrome_opens.append(url) or True,
-        preferred_port=0,
-        auto_start_bridge=False,
-    )
-    wres = wm2.restore_from_disk()
-    assert wres["resumed"] is True
-    assert wm2.is_watching() is True
-    assert "m-s-existing" in wm2._baseline_endpoints
-    assert chrome_opens == []  # Never pops open Chrome on background reload!
-    wm2.stop_watch()
-    wm3 = WebSniperManager(
-        engine=SimpleNamespace(),
-        notify_fn=lambda _t, _b: None,
-        list_assignments_fn=lambda _a: [existing_gpu],
-        preferred_port=0,
-        auto_start_bridge=False,
-    )
-    assert wm3.restore_from_disk()["resumed"] is False
+        wm2 = WebSniperManager(
+            engine=SimpleNamespace(),
+            notify_fn=lambda _t, _b: None,
+            list_assignments_fn=lambda _a: [existing_gpu],
+            open_url_fn=lambda url, _bg=False: chrome_opens.append(url) or True,
+            preferred_port=0,
+            auto_start_bridge=False,
+        )
+        wres = wm2.restore_from_disk()
+        assert wres["resumed"] is True
+        assert wm2.is_watching() is True
+        assert "m-s-existing" in wm2._baseline_endpoints
+        assert chrome_opens == []  # Never pops open Chrome on background reload!
+        wm2.stop_watch()
+        wm3 = WebSniperManager(
+            engine=SimpleNamespace(),
+            notify_fn=lambda _t, _b: None,
+            list_assignments_fn=lambda _a: [existing_gpu],
+            open_url_fn=lambda _u, _bg=False: False,
+            preferred_port=0,
+            auto_start_bridge=False,
+        )
+        assert wm3.restore_from_disk()["resumed"] is False
+    finally:
+        wm1.shutdown()
+        if wm2 is not None:
+            wm2.shutdown()
+        if wm3 is not None:
+            wm3.shutdown()
 

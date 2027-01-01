@@ -4,7 +4,7 @@
 
 ## 运行方式
 
-调用 `colab_job_start` 或在控制台点击「后台运行」后，服务端会做这几件事，然后立刻返回 `job_id`：
+调用 `colab_job(action="start", ...)` 或在控制台点击「后台运行」后，服务端会做这几件事，然后立刻返回 `job_id`：
 
 1. 在云端虚拟机创建 `/tmp/colabhub_jobs/<job_id>/`，写入：
    - `payload.py` 或 `payload.sh`：提交的代码、命令或上传的本地脚本；
@@ -17,7 +17,7 @@
 
 ## 本地日志解析
 
-调用 `colab_job_logs(job_id=...)` 时，ColabHub 会在本地直接用正则分析拉回的日志文本（不消耗模型 Token），提取以下信息：
+调用 `colab_job(action="logs", job_id=...)` 时，ColabHub 会在本地直接用正则分析拉回的日志文本（不消耗模型 Token），提取以下信息：
 
 - **进度与剩余时间**：识别 `tqdm` / Rich 进度条、`Step 1200/5000`、`Epoch 3/10`，也支持脚本主动打印 `COLABHUB_PROGRESS: 42.5%` 或 `PROGRESS: 42/100`。如果日志里没有自带剩余时间，会按已运行时间和当前百分比推算 ETA，并同步写入虚拟机的 `eta_until`。
 - **Loss 曲线**：解析常见的键值对日志和 HuggingFace Trainer 字典日志，例如：
@@ -35,7 +35,8 @@
 
 ```text
 # 提交本地脚本并在结束后自动停止实例
-colab_job_start(
+colab_job(
+  action="start",
   file_path="./train.py",
   label="resnet50-finetune",
   accelerator="L4",
@@ -43,11 +44,11 @@ colab_job_start(
 )
 
 # 查看尾部 200 行日志及解析后的进度/指标
-colab_job_logs(job_id="job-a1b2c3d4", tail_lines=200)
+colab_job(action="logs", job_id="job-a1b2c3d4", tail_lines=200)
 
 # 按字节偏移增量读取
-colab_job_logs(job_id="job-a1b2c3d4", offset_bytes=65536)
+colab_job(action="logs", job_id="job-a1b2c3d4", offset_bytes=65536)
 
 # 终止任务进程组（保留虚拟机）
-colab_job_stop(job_id="job-a1b2c3d4")
+colab_job(action="stop", job_id="job-a1b2c3d4")
 ```

@@ -166,56 +166,59 @@ def test_ssh_forwards_persist_adopt_zero_downtime_and_heal(
     ctrl_sock = ssh_tunnel.build_control_socket_path("m-s-ssh1")
     ctrl_sock.parent.mkdir(parents=True, exist_ok=True)
     ctrl_sock.write_text("", encoding="utf-8")
-    priv_key = tmp_path / "id_ed25519"
-    priv_key.write_text("k", encoding="utf-8")
+    try:
+        priv_key = tmp_path / "id_ed25519"
+        priv_key.write_text("k", encoding="utf-8")
 
-    monkeypatch.setattr(ssh_tunnel.shutil, "which", lambda name: f"/usr/bin/{name}")
-    port_in_use = {"flag": False}
-    monkeypatch.setattr(ssh_tunnel, "_is_local_port_in_use", lambda _p: port_in_use["flag"])
+        monkeypatch.setattr(ssh_tunnel.shutil, "which", lambda name: f"/usr/bin/{name}")
+        port_in_use = {"flag": False}
+        monkeypatch.setattr(ssh_tunnel, "_is_local_port_in_use", lambda _p: port_in_use["flag"])
 
-    mgr1 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
-    monkeypatch.setattr(mgr1, "_ensure_master", lambda *a, **kw: (ctrl_sock, priv_key))
-    monkeypatch.setattr(mgr1, "_is_master_alive", lambda _cp: True)
+        mgr1 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
+        monkeypatch.setattr(mgr1, "_ensure_master", lambda *a, **kw: (ctrl_sock, priv_key))
+        monkeypatch.setattr(mgr1, "_is_master_alive", lambda _cp: True)
 
-    res = mgr1.start_forward(remote_port=6006, local_port=6006, session="a100-1", account="u@example.com")
-    assert res["ok"] is True
-    fwd_file = tmp_path / "ssh_forwards.json"
-    assert fwd_file.is_file()
+        res = mgr1.start_forward(remote_port=6006, local_port=6006, session="a100-1", account="u@example.com")
+        assert res["ok"] is True
+        fwd_file = tmp_path / "ssh_forwards.json"
+        assert fwd_file.is_file()
 
-    # Graceful shutdown preserves masters & ssh_forwards.json
-    mgr1.shutdown(preserve_masters=True)
-    assert fwd_file.is_file()
+        # Graceful shutdown preserves masters & ssh_forwards.json
+        mgr1.shutdown(preserve_masters=True)
+        assert fwd_file.is_file()
 
-    # Case 1: Reload where ControlMaster + local port stayed alive -> zero-downtime adopt without re-running ssh -O forward
-    cmds.clear()
-    port_in_use["flag"] = True
-    mgr2 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
-    monkeypatch.setattr(mgr2, "_is_master_alive", lambda _cp: True)
-    adopted = mgr2.restore_from_disk(reestablish=True, sync=True)
-    assert adopted["adopted"] == 1
-    assert adopted["reestablished"] == 0
-    assert len(mgr2.list_forwards()) == 1
-    assert not any("forward" in c for c in cmds)
+        # Case 1: Reload where ControlMaster + local port stayed alive -> zero-downtime adopt without re-running ssh -O forward
+        cmds.clear()
+        port_in_use["flag"] = True
+        mgr2 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
+        monkeypatch.setattr(mgr2, "_is_master_alive", lambda _cp: True)
+        adopted = mgr2.restore_from_disk(reestablish=True, sync=True)
+        assert adopted["adopted"] == 1
+        assert adopted["reestablished"] == 0
+        assert len(mgr2.list_forwards()) == 1
+        assert not any("forward" in c for c in cmds)
 
-    # Case 2: ControlMaster died -> heal_forwards() re-establishes forward automatically
-    port_in_use["flag"] = False
-    mgr3 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
-    master_alive = {"v": False}
-    monkeypatch.setattr(mgr3, "_is_master_alive", lambda _cp: master_alive["v"])
+        # Case 2: ControlMaster died -> heal_forwards() re-establishes forward automatically
+        port_in_use["flag"] = False
+        mgr3 = ssh_tunnel.SshTunnelManager(engine=_FakeEngine(), run_cmd=_fake_run)
+        master_alive = {"v": False}
+        monkeypatch.setattr(mgr3, "_is_master_alive", lambda _cp: master_alive["v"])
 
-    def _re_master(*a: Any, **kw: Any):
-        master_alive["v"] = True
-        return (ctrl_sock, priv_key)
+        def _re_master(*a: Any, **kw: Any):
+            master_alive["v"] = True
+            return (ctrl_sock, priv_key)
 
-    monkeypatch.setattr(mgr3, "_ensure_master", _re_master)
-    healed = mgr3.heal_forwards(active_endpoints={"m-s-ssh1"})
-    assert healed["reestablished"] == 1
-    assert len(mgr3.list_forwards()) == 1
+        monkeypatch.setattr(mgr3, "_ensure_master", _re_master)
+        healed = mgr3.heal_forwards(active_endpoints={"m-s-ssh1"})
+        assert healed["reestablished"] == 1
+        assert len(mgr3.list_forwards()) == 1
 
-    # Pruning dead endpoint removes it from disk
-    pruned = mgr3.prune_endpoints(set(), account_id="u@example.com")
-    assert pruned == 1
-    assert json.loads(fwd_file.read_text(encoding="utf-8"))["forwards"] == {}
+        # Pruning dead endpoint removes it from disk
+        pruned = mgr3.prune_endpoints(set(), account_id="u@example.com")
+        assert pruned == 1
+        assert json.loads(fwd_file.read_text(encoding="utf-8"))["forwards"] == {}
+    finally:
+        ctrl_sock.unlink(missing_ok=True)
 
 
 def test_detached_jobs_proactive_completion_and_failure_alerts(
@@ -388,15 +391,19 @@ def test_web_sniper_shutdown_preserves_watching_state_on_disk(
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _a: [],
         open_url_fn=lambda _u, _bg: True,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    ws.start_watch(accelerator="H100", auto_launch_chrome=False)
-    assert ws.get_status()["watching"] is True
+    try:
+        ws.start_watch(accelerator="H100", auto_launch_chrome=False)
+        assert ws.get_status()["watching"] is True
 
-    # Graceful shutdown (e.g. Supervisor hot reload) MUST preserve watching=True on disk
-    ws.shutdown()
-    disk = json.loads((tmp_path / "web_sniper_state.json").read_text(encoding="utf-8"))
-    assert disk["watching"] is True
+        # Graceful shutdown (e.g. Supervisor hot reload) MUST preserve watching=True on disk
+        ws.shutdown()
+        disk = json.loads((tmp_path / "web_sniper_state.json").read_text(encoding="utf-8"))
+        assert disk["watching"] is True
+    finally:
+        ws.shutdown()
 
 
 def test_p0_2_api_sniper_turnkey_post_acquire_pipeline_and_persistence(

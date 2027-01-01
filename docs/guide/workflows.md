@@ -24,13 +24,14 @@ colab_watchdog(
 3. 如果准备关闭 Antigravity，可以顺手拉起独立后台进程，继续负责保活、费用检查和记账：
 
 ```text
-colab_daemon(action="start")
+colab_watchdog(action="daemon_start")
 ```
 
 4. 提交本地脚本到后台运行，并在跑完后自动释放机器：
 
 ```text
-colab_job_start(
+colab_job(
+  action="start",
   file_path="./train_lora.py",
   label="qwen-lora-v1",
   session="train-a100",
@@ -38,7 +39,7 @@ colab_job_start(
 )
 ```
 
-5. 随时调用 `colab_job_logs(job_id="...")` 或在控制台打开任务详情，查看进度、ETA 和 Loss 曲线。如果 4 小时快到了还没训完，在概览页点 `+2h` 延长即可。
+5. 随时调用 `colab_job(action="logs", job_id="...")` 或在控制台打开任务详情，查看进度、ETA 和 Loss 曲线。如果 4 小时快到了还没训完，在概览页点 `+2h` 延长即可。
 
 ## 2. 抢 80GB A100（避开 40GB）
 
@@ -49,7 +50,8 @@ Colab 申请 A100 时有时会分到 40GB 版本，而且高峰期 CLI 通道容
   先在 ColabHub 启动接管监听，再通过 Chrome 伴生扩展、`colab-gpu-grabber` Webhook 或手动在浏览器点连接：
 
   ```text
-  colab_web_sniper(
+  colab_sniper(
+    mode="web",
     action="start",
     accelerator="A100",
     fallback_accelerators="L4",
@@ -65,7 +67,9 @@ Colab 申请 A100 时有时会分到 40GB 版本，而且高峰期 CLI 通道容
 - **方式 B：后台轮询抢卡（不需要开浏览器）**
 
   ```text
-  colab_sniper_start(
+  colab_sniper(
+    mode="poll",
+    action="start",
     accelerator="A100",
     min_vram_gb=80,
     interval=30,
@@ -79,21 +83,21 @@ Colab 申请 A100 时有时会分到 40GB 版本，而且高峰期 CLI 通道容
 先在云端后台起服务：
 
 ```text
-colab_job_start(command="tensorboard --logdir /content/runs --port 6006 --bind_all", label="tb")
-colab_job_start(command="vllm serve Qwen/Qwen2.5-7B-Instruct --port 8000", label="vllm")
+colab_job(action="start", command="tensorboard --logdir /content/runs --port 6006 --bind_all", label="tb")
+colab_job(action="start", command="vllm serve Qwen/Qwen2.5-7B-Instruct --port 8000", label="vllm")
 ```
 
 把端口转发到本机（多个端口复用同一条 SSH 连接，不会因为并发数超限报 429）：
 
 ```text
-colab_port_forward(action="start", remote_port=6006, label="TensorBoard")
-colab_port_forward(action="start", remote_port=8000, label="vLLM")
+colab_ssh(action="forward_start", remote_port=6006, label="TensorBoard")
+colab_ssh(action="forward_start", remote_port=8000, label="vLLM")
 ```
 
 然后本机直接访问 `http://127.0.0.1:6006` 和 `http://127.0.0.1:8000/v1`。如果还要用终端或 IDE Remote-SSH 登录同一台机器，写入 SSH 配置后直接连即可：
 
 ```text
-colab_ssh_config(write_ssh_config=True)
+colab_ssh(action="config", write_ssh_config=True)
 ```
 
 ```bash

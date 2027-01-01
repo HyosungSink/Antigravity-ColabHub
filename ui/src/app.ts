@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.6.7" }, {});
+const app = new App({ name: "ColabHub", version: "1.6.8" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -906,6 +906,8 @@ async function pollSniperStatus() {
     if (
       shouldRender &&
       !isUserTyping() &&
+      !state.showSettings &&
+      !state.showAccountDrawer &&
       state.activeTab === "sniper" &&
       state.sniperLogTab !== "archive"
     ) {
@@ -1397,9 +1399,15 @@ async function handleDeleteFile(remotePath: string) {
   state.confirmingDeleteFile = null;
   render();
   try {
+    const leaseAuth = resolveDashboardLeaseAuth(targetSession);
     const res = await app.callServerTool({
       name: "colab_files",
-      arguments: { action: "delete", remote_path: remotePath, session: targetSession },
+      arguments: {
+        action: "delete",
+        remote_path: remotePath,
+        session: targetSession,
+        ...leaseAuth,
+      },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1592,6 +1600,9 @@ async function handleWatchdogAction(
       args.spending_cap_cu = Math.max(0, Number(state.watchdogSpendCapDraft || 0));
       args.keep_paths = state.watchdogKeepPathsDraft.trim();
       args.keep_local_dir = state.watchdogKeepLocalDraft.trim();
+      Object.assign(args, resolveDashboardLeaseAuth(endpoint || session));
+    } else if (action === "disable") {
+      Object.assign(args, resolveDashboardLeaseAuth(endpoint || session));
     } else if (action === "extend") {
       args.extend_hours = 2;
     }
@@ -1652,6 +1663,12 @@ async function handleStartDetachedJob() {
       args.accelerator = state.consoleTarget.slice("auto:".length) || "CPU";
       args.auto_create = true;
     }
+    if (state.detachedAutoStopDraft) {
+      Object.assign(
+        args,
+        resolveDashboardLeaseAuth(isSession ? String(args.session || "") : undefined)
+      );
+    }
     const res = await app.callServerTool({ name: "colab_job", arguments: { action: "start", ...args } });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1691,6 +1708,23 @@ async function handlePollDetachedJob(jobId: string) {
       state.detachedJobDetail = sc;
       state.detachedJobLogText = String(sc?.log_text || "");
       state.detachedJobLineOffset = Number(sc?.line_offset || 0);
+      if (sc && state.currentSnapshot?.detached_jobs) {
+        const idx = state.currentSnapshot.detached_jobs.findIndex(
+          (j) => j.job_id === jobId
+        );
+        if (idx >= 0) {
+          const prev = state.currentSnapshot.detached_jobs[idx];
+          state.currentSnapshot.detached_jobs[idx] = {
+            ...prev,
+            status: sc.status ?? prev.status,
+            exit_code: sc.exit_code !== undefined ? sc.exit_code : prev.exit_code,
+            finished_at: sc.finished_at !== undefined ? sc.finished_at : prev.finished_at,
+            total_bytes: sc.total_bytes !== undefined ? sc.total_bytes : prev.total_bytes,
+            telemetry: sc.telemetry !== undefined ? sc.telemetry : prev.telemetry,
+            pid: sc.pid !== undefined ? sc.pid : prev.pid,
+          };
+        }
+      }
     }
   } catch (err: any) {
     showToast(`${t("拉取任务日志失败", "Fetch logs error")}: ${err?.message || err}`, "error");
@@ -1705,9 +1739,13 @@ async function handleStopDetachedJob(jobId: string) {
   state.detachedJobBusy = true;
   render();
   try {
+    const jobMeta = (state.currentSnapshot?.detached_jobs || []).find(
+      (j) => j.job_id === jobId
+    );
+    const leaseAuth = resolveDashboardLeaseAuth(jobMeta?.endpoint || jobMeta?.session);
     const res = await app.callServerTool({
       name: "colab_job",
-      arguments: { action: "stop", job_id: jobId },
+      arguments: { action: "stop", job_id: jobId, ...leaseAuth },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -2196,6 +2234,12 @@ async function handleRemoveDriveAccount(driveAcct: string) {
     if (res.isError || sc?.ok === false) {
       showToast(sc?.error || t("移除 Drive 授权失败", "Failed to remove Drive auth"), "error");
     } else {
+      if (
+        state.sniperDriveAccountDraft &&
+        state.sniperDriveAccountDraft.trim().toLowerCase() === driveAcct.trim().toLowerCase()
+      ) {
+        state.sniperDriveAccountDraft = "";
+      }
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
@@ -2400,6 +2444,7 @@ function resetAccountTransientState() {
   state.showBillingEditor = false;
   state.showSettings = false;
   state.secretValueDraft = "";
+  state.sniperAccountDraft = "";
   state.webBridgeSecrets = null;
   state.webSniperShowBridgeToken = false;
 }
@@ -2742,6 +2787,24 @@ function findAssignmentByEndpointOrName(endpointOrName: string) {
   );
 }
 
+function resolveDashboardLeaseAuth(
+  endpointOrSession?: string,
+  allowForce = false
+): { owner?: string; force?: boolean } {
+  const assignment = endpointOrSession
+    ? findAssignmentByEndpointOrName(endpointOrSession)
+    : null;
+  const ep = assignment?.endpoint || endpointOrSession || "";
+  const lease =
+    assignment?.lease ||
+    (ep ? state.currentSnapshot?.gpu_leases?.[ep] : null) ||
+    null;
+  if (lease && lease.owner !== "dashboard-user") {
+    return allowForce ? { force: true } : { owner: "dashboard-user" };
+  }
+  return { owner: "dashboard-user" };
+}
+
 async function handleStopAssignment(endpoint: string) {
   if (state.stoppingEndpoint) return;
   state.stoppingEndpoint = endpoint;
@@ -2871,15 +2934,10 @@ async function pollConsoleJob(jobId: string) {
       state.consoleRunning = false;
       state.consoleInterrupting = false;
       state.consoleJobId = null;
+      const deferRender = isUserTyping() || isEditingInTerminalOrEditor();
       if (sc.error) {
         state.lastExecError = sc.error;
         showToast(sc.error, "error");
-      }
-      if (sc.snapshot) {
-        applySnapshotFromResult({ structuredContent: { snapshot: sc.snapshot } }, false);
-        if (state.lastExecResult?.session) {
-          state.consoleTarget = `session:${state.lastExecResult.session}`;
-        }
       }
       if (state.consoleJobStatus === "interrupted") {
         showToast(t("已中断当前执行（内核变量已保留）", "Execution interrupted (kernel state preserved)"), "info");
@@ -2892,7 +2950,17 @@ async function pollConsoleJob(jobId: string) {
           "success"
         );
       }
-      render();
+      if (sc.snapshot) {
+        if (state.lastExecResult?.session) {
+          state.consoleTarget = `session:${state.lastExecResult.session}`;
+        }
+        applySnapshotFromResult({ structuredContent: { snapshot: sc.snapshot } }, deferRender);
+        if (state.lastExecResult?.session) {
+          state.consoleTarget = `session:${state.lastExecResult.session}`;
+        }
+      } else if (!deferRender) {
+        render();
+      }
       return;
     }
 
@@ -2909,7 +2977,12 @@ async function pollConsoleJob(jobId: string) {
         preEl.scrollTop = prevTop;
       }
       metaEl.textContent = `${state.lastExecResult.session || t("初始化中", "Initializing")} · ${state.consoleJobElapsed.toFixed(1)}s`;
-    } else {
+    } else if (
+      state.activeTab === "console" &&
+      !state.showSettings &&
+      !state.showAccountDrawer &&
+      !isUserTyping()
+    ) {
       render();
     }
 
@@ -3107,6 +3180,7 @@ async function handleUploadLocalPath() {
   state.filesUploading = true;
   render();
   try {
+    const leaseAuth = resolveDashboardLeaseAuth(targetSession);
     const res = await app.callServerTool({
       name: "colab_files",
       arguments: {
@@ -3114,6 +3188,7 @@ async function handleUploadLocalPath() {
         local_path: localPath,
         remote_path: remoteTarget,
         session: targetSession,
+        ...leaseAuth,
       },
     });
     const sc: any = res.structuredContent;
@@ -3233,6 +3308,13 @@ function render() {
   if (prevPre && !state.consolePinBottom) {
     state.consoleScrollTop = prevPre.scrollTop;
   }
+
+  // Preserve sniper log box scroll position across full re-renders
+  const prevSniperLogBox = root.querySelector(".sniper-log-box") as HTMLElement | null;
+  const prevSniperLogScrollTop = prevSniperLogBox ? prevSniperLogBox.scrollTop : null;
+  const prevSniperLogIsArchive = Boolean(
+    prevSniperLogBox?.classList.contains("sniper-log-box-archive")
+  );
 
   const snap = state.currentSnapshot;
   const auth = Boolean(snap?.cloud.authenticated);
@@ -3400,6 +3482,16 @@ function render() {
       state.consoleScrollTop = nextPre.scrollTop;
     } else if (prevPreScrollTop !== null) {
       nextPre.scrollTop = prevPreScrollTop;
+    }
+  }
+
+  if (prevSniperLogScrollTop !== null) {
+    const nextSniperLogBox = root.querySelector(".sniper-log-box") as HTMLElement | null;
+    const nextSniperLogIsArchive = Boolean(
+      nextSniperLogBox?.classList.contains("sniper-log-box-archive")
+    );
+    if (nextSniperLogBox && prevSniperLogIsArchive === nextSniperLogIsArchive) {
+      nextSniperLogBox.scrollTop = prevSniperLogScrollTop;
     }
   }
 }

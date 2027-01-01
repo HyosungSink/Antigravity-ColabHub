@@ -550,6 +550,7 @@ function renderDetachedJobsCard(snap: Snapshot): string {
                   </div>
                   <div class="tiny-label">
                     ${escapeHtml(t("实例", "Session"))} ${escapeHtml(j.session)} · ${escapeHtml(t("启动于", "Started"))} ${escapeHtml(formatLocalTime(j.started_at))}
+                    ${j.exit_code != null && j.status !== "running" ? ` · exit ${escapeHtml(j.exit_code)}` : ""}
                     ${pct != null ? ` · ${escapeHtml(t("进度", "Progress"))} <strong>${pct}%</strong>` : ""}
                     ${tel?.eta_human ? ` · Auto-ETA <strong>${escapeHtml(tel.eta_human)}</strong>` : ""}
                     ${metricsText ? ` · ${escapeHtml(metricsText)}` : ""}

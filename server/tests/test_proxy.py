@@ -773,7 +773,7 @@ def test_session_pool_rotates_on_external_proxy_change(monkeypatch: pytest.Monke
     auth_adapter.invalidate_session_pool(None)
 
 
-def test_mac_tun_route_detection_and_inspect_proxy_state() -> None:
+def test_mac_tun_route_detection_and_inspect_proxy_state(tmp_path: Path) -> None:
     from proxy_detect import parse_mac_tun_routes
     from proxy_tunnel import inspect_proxy_state
 
@@ -799,6 +799,7 @@ default            192.168.1.1        UGScg                 en0
 
     st_tun = inspect_proxy_state(
         {"proxy_enabled": False},
+        home=tmp_path,
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: tun,
@@ -810,6 +811,7 @@ default            192.168.1.1        UGScg                 en0
 
     st_plain = inspect_proxy_state(
         {"proxy_enabled": False},
+        home=tmp_path,
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: no_tun,
@@ -822,6 +824,7 @@ default            192.168.1.1        UGScg                 en0
     # 1. No TUN + no system proxy + local Clash port discovered -> ephemeral auto_local mode!
     st_auto = inspect_proxy_state(
         {"proxy_enabled": False, "proxy_auto_discover": True},
+        home=tmp_path,
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: no_tun,
@@ -840,6 +843,7 @@ default            192.168.1.1        UGScg                 en0
 
     st_tun_skip = inspect_proxy_state(
         {"proxy_enabled": False, "proxy_auto_discover": True},
+        home=tmp_path,
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: tun,
@@ -852,6 +856,7 @@ default            192.168.1.1        UGScg                 en0
     # 3. User disables proxy_auto_discover -> forced direct even if local port exists
     st_forced = inspect_proxy_state(
         {"proxy_enabled": False, "proxy_auto_discover": False},
+        home=tmp_path,
         env={},
         system_reader=lambda: [],
         tun_reader=lambda: no_tun,

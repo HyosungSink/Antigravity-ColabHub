@@ -2296,9 +2296,9 @@ html, body {
 }
 
 .tag-drive-mounted {
-  background: rgba(24, 128, 56, 0.12);
-  color: #188038;
-  border-color: rgba(24, 128, 56, 0.35);
+  background: var(--ok-bg);
+  color: var(--ok);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
 }
 
 .drive-mount-bar {
@@ -2368,9 +2368,9 @@ html, body {
 }
 
 .ka-capsule.ka-on {
-  background: rgba(34, 197, 94, 0.14);
-  border-color: rgba(34, 197, 94, 0.35);
-  color: #22c55e;
+  background: var(--ok-bg);
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  color: var(--ok);
 }
 
 .ka-capsule.ka-off {
@@ -2391,13 +2391,13 @@ html, body {
 }
 
 .meta-chip-ka {
-  border-color: rgba(34, 197, 94, 0.3);
-  color: #22c55e;
+  border-color: color-mix(in srgb, var(--ok) 30%, transparent);
+  color: var(--ok);
 }
 
 .meta-chip-warn {
-  border-color: rgba(245, 158, 11, 0.4);
-  color: #f59e0b;
+  border-color: color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
 }
 
 .tag-region {
@@ -2466,12 +2466,12 @@ html, body {
 }
 
 .sniper-log-success .sniper-log-msg {
-  color: #22c55e;
+  color: var(--ok);
   font-weight: 600;
 }
 
 .sniper-log-warn .sniper-log-msg {
-  color: #f59e0b;
+  color: var(--warn);
 }
 
 .sniper-log-box-archive {
@@ -2572,8 +2572,8 @@ html, body {
 }
 
 .proxy-cand-chip.cand-verified {
-  border-color: rgba(34, 197, 94, 0.4);
-  color: #22c55e;
+  border-color: color-mix(in srgb, var(--ok) 40%, transparent);
+  color: var(--ok);
 }
 
 
@@ -2938,9 +2938,9 @@ html, body {
 }
 
 .tag-ok {
-  border-color: rgba(34, 197, 94, 0.35);
-  background: rgba(34, 197, 94, 0.12);
-  color: #16a34a;
+  border-color: color-mix(in srgb, var(--ok) 35%, transparent);
+  background: var(--ok-bg);
+  color: var(--ok);
 }
 
 

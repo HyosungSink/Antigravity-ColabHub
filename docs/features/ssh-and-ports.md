@@ -35,19 +35,19 @@ Google Colab 运行时提供了 `/colab/ssh` WebSocket 接口。直接用官方 
 
 ```text
 # 把云端 6006 转发到本机 6006
-colab_port_forward(action="start", remote_port=6006, label="TensorBoard")
+colab_ssh(action="forward_start", remote_port=6006, label="TensorBoard")
 
 # 本机 8000 被占用时，改映射到 18000
-colab_port_forward(action="start", remote_port=8000, local_port=18000, label="vLLM")
+colab_ssh(action="forward_start", remote_port=8000, local_port=18000, label="vLLM")
 
 # 查看当前转发列表
-colab_port_forward(action="list")
+colab_ssh(action="forward_list")
 
 # 关闭某一条转发
-colab_port_forward(action="stop", local_port=6006)
+colab_ssh(action="forward_stop", local_port=6006)
 
 # 关闭全部转发与主控连接
-colab_port_forward(action="stop_all")
+colab_ssh(action="forward_stop_all")
 ```
 
 ## 终端与 Remote-SSH 登录
@@ -55,7 +55,7 @@ colab_port_forward(action="stop_all")
 生成配置并写入 `~/.ssh/config`（以注释块包裹，重复调用只会更新对应片段，不会改动你原本的配置）：
 
 ```text
-colab_ssh_config(write_ssh_config=True)
+colab_ssh(action="config", write_ssh_config=True)
 ```
 
 之后可以直接在终端或支持 Remote-SSH 的编辑器里连接：
@@ -64,7 +64,7 @@ colab_ssh_config(write_ssh_config=True)
 ssh colabhub-<session>
 ```
 
-如果之前外部终端异常断开导致云端残留了 `sshd` 会话并报 `HTTP 429`，在 `colab_ssh_config` 或 `colab_port_forward` 里传入 `force=True`，会先清理远端残留进程再重新建立连接。
+如果之前外部终端异常断开导致云端残留了 `sshd` 会话并报 `HTTP 429`，在 `colab_ssh(action="config"|"forward_start", force=True)` 里传入 `force=True`，会先清理远端残留进程再重新建立连接。
 
 ## 内嵌 `xterm.js` 交互式 SSH 终端
 
@@ -76,12 +76,12 @@ ssh colabhub-<session>
 
 ## ControlMaster SSH `rsync` 断点续传
 
-`colab_upload_file` 与 `colab_download_file` 会在传输大文件（默认超过 `rsync_threshold_mb = 16 MB`）或整个目录时，自动复用 `ControlMaster` SSH 隧道切换为 `rsync --partial --inplace`（带压缩与断点续传），也可以通过参数 `use_rsync=True` / `False` 显式控制：
+`colab_files(action="upload")` 与 `colab_files(action="download")` 会在传输大文件（默认超过 `rsync_threshold_mb = 16 MB`）或整个目录时，自动复用 `ControlMaster` SSH 隧道切换为 `rsync --partial --inplace`（带压缩与断点续传），也可以通过参数 `use_rsync=True` / `False` 显式控制：
 
 ```text
 # 上传大数据集目录（自动走 SSH rsync）
-colab_upload_file(local_path="/Users/you/datasets/imagenet_subset", remote_path="/content/data", use_rsync=True)
+colab_files(action="upload", local_path="/Users/you/datasets/imagenet_subset", remote_path="/content/data", use_rsync=True)
 
 # 拉回大型 Checkpoint 权重文件
-colab_download_file(remote_path="/content/checkpoints/model.safetensors", local_path="~/Downloads", use_rsync=True)
+colab_files(action="download", remote_path="/content/checkpoints/model.safetensors", local_path="~/Downloads", use_rsync=True)
 ```

@@ -105,6 +105,12 @@ function renderOffPeakControls(snap: Snapshot, disabled: boolean, includeStartAt
 
 function renderSniperDrivePresetRow(snap: Snapshot, disabled: boolean): string {
   const driveAccounts = snap.drive_auth?.accounts || [];
+  if (
+    state.sniperDriveAccountDraft &&
+    !driveAccounts.some((da) => da.id === state.sniperDriveAccountDraft)
+  ) {
+    state.sniperDriveAccountDraft = "";
+  }
   const hasDriveReady = Boolean(snap.drive_auth?.ready);
   const roConflictWarn =
     state.sniperAutoMountDriveDraft &&
@@ -167,7 +173,7 @@ function renderSniperDrivePresetRow(snap: Snapshot, disabled: boolean): string {
     </div>
     ${
       roConflictWarn
-        ? `<div class="tiny-label" style="color:var(--warn-fg, #b45309);margin-top:-4px;margin-bottom:8px">${escapeHtml(
+        ? `<div class="tiny-label" style="color:var(--warn);margin-top:-4px;margin-bottom:8px">${escapeHtml(
             t(
               "提示：当前已勾选只读 (RO) 挂载 Drive，停前 Keep Plan 无法写入 /content/drive；请同时填写「停前拉回本机目录」以防产物丢失。",
               "Warning: Read-Only Drive cannot receive Keep Plan writes under /content/drive. Set a Local Keep Dir to preserve artifacts."
@@ -434,6 +440,13 @@ function renderWebSniper(snap: Snapshot): string {
   const effectiveHm = ref.supports_high_mem && state.sniperHighMemDraft;
   const rateInfo = formatModelRate(ref, effectiveHm);
   const accounts = snap.accounts?.items || [];
+  if (
+    state.sniperAccountDraft &&
+    state.sniperAccountDraft !== "all" &&
+    !accounts.some((a) => a.id === state.sniperAccountDraft)
+  ) {
+    state.sniperAccountDraft = "";
+  }
 
   const statusPill = ws?.paused_human
     ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(t("等待人工验证", "Human Check Needed"))}</span>`
@@ -630,7 +643,7 @@ function renderWebSniper(snap: Snapshot): string {
         <div class="field-col">
           <label class="field-label" for="sniper-account-select">${escapeHtml(t("接管账号（需与浏览器一致）", "Target Account (match browser)"))}</label>
           <select id="sniper-account-select" class="select-input" ${isWatching || state.webSniperBusy ? "disabled" : ""}>
-            <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>${escapeHtml(t("当前激活账号", "Current Active Account"))}</option>
+            <option value="" ${!state.sniperAccountDraft || state.sniperAccountDraft === "all" ? "selected" : ""}>${escapeHtml(t("当前激活账号", "Current Active Account"))}</option>
             ${accounts
               .map(
                 (a) =>
@@ -824,6 +837,13 @@ function renderCliSniper(snap: Snapshot): string {
   const effectiveHm = ref.supports_high_mem && state.sniperHighMemDraft;
   const rateInfo = formatModelRate(ref, effectiveHm);
   const accounts = snap.accounts?.items || [];
+  if (
+    state.sniperAccountDraft &&
+    !(state.sniperAccountDraft === "all" && accounts.length > 1) &&
+    !accounts.some((a) => a.id === state.sniperAccountDraft)
+  ) {
+    state.sniperAccountDraft = "";
+  }
 
   const statusPill = isRunning
     ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(

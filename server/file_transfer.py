@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import json
 import logging
 import os
 import shutil
+import sys
 import tempfile
 import uuid
 import zipfile
@@ -19,13 +21,49 @@ from colab_cli.utils import get_status_code
 from engine_utils import get_endpoint_lock, normalize_remote_path
 from proxy_tunnel import sync_process_proxy_env
 from secrets_vault import scrub_secrets
-from settings import collect_preferences, load_settings
+from settings import collect_preferences, get_data_dir, load_settings
 from updater import safe_extract_zip
 
 logger = logging.getLogger("colabhub.file_transfer")
 
 MAX_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024
 MAX_EDITABLE_TEXT_BYTES = 512 * 1024
+
+_PROTECTED_DELETE_ROOTS = frozenset({
+    "content",
+    "root",
+    "etc",
+    "usr",
+    "var",
+    "tmp",
+    "opt",
+    "bin",
+    "sbin",
+    "lib",
+    "lib64",
+    "home",
+    "mnt",
+    "proc",
+    "sys",
+    "dev",
+    "boot",
+})
+_PROTECTED_DRIVE_ROOTS = (
+    "content/drive",
+    "content/drive/MyDrive",
+    "content/drive/My Drive",
+    "content/drive/Shared drives",
+    "content/drive/Shareddrives",
+)
+
+
+def _is_same_or_ancestor_path(candidate_norm: str, protected_norm: str) -> bool:
+    """Return True if candidate_norm equals protected_norm or is an ancestor directory of it."""
+    cand = candidate_norm.strip("/")
+    prot = protected_norm.strip("/")
+    if not cand:
+        return True
+    return cand == prot or prot.startswith(cand + "/")
 
 
 def _local_tree_size_bytes(path: Path, cap_bytes: int) -> int:
@@ -677,13 +715,81 @@ class FileTransferMixin:
             "endpoint": s.endpoint,
         }
 
+    def _lookup_tracked_drive_mountpoint(self, endpoint: str) -> Optional[str]:
+        ep = (endpoint or "").strip()
+        if not ep:
+            return None
+        for attr in ("_drive_mount_mgr", "_drive_mount_manager"):
+            mgr = getattr(self, attr, None)
+            if mgr is not None and hasattr(mgr, "get_mounted_path"):
+                try:
+                    mp = mgr.get_mounted_path(ep)
+                    if isinstance(mp, str) and mp.strip():
+                        return mp.strip()
+                except Exception:
+                    pass
+        for mod_name in ("server", "__main__"):
+            mod = sys.modules.get(mod_name)
+            mgr = getattr(mod, "drive_mount_manager", None) if mod is not None else None
+            if mgr is not None and hasattr(mgr, "get_mounted_path"):
+                try:
+                    mp = mgr.get_mounted_path(ep)
+                    if isinstance(mp, str) and mp.strip():
+                        return mp.strip()
+                except Exception:
+                    pass
+        try:
+            data_dir_fn = getattr(self, "_get_data_dir", None)
+            base_dir = data_dir_fn() if callable(data_dir_fn) else get_data_dir()
+            state_path = Path(base_dir) / "drive_mounts.json"
+            if state_path.is_file():
+                raw = json.loads(state_path.read_text(encoding="utf-8"))
+                mounts = raw.get("mounts") if isinstance(raw, dict) else None
+                rec = mounts.get(ep) if isinstance(mounts, dict) else None
+                if isinstance(rec, dict) and isinstance(rec.get("mount_path"), str) and rec["mount_path"].strip():
+                    return rec["mount_path"].strip()
+        except Exception:
+            pass
+        return None
+
     def delete_file(
         self, remote_path: str, session: str = "", account: str = ""
     ) -> dict[str, Any]:
         """Delete a file on the Colab VM."""
-        s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
-        s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+        raw_clean = (remote_path or "").strip()
         remote_norm = normalize_remote_path(remote_path)
+        if not raw_clean or raw_clean == "/" or not remote_norm or remote_norm == "/":
+            raise ValueError(
+                "安全拦截：禁止删除根目录 '/' 或空路径，请指定具体文件或子目录路径"
+            )
+        if remote_norm in _PROTECTED_DELETE_ROOTS:
+            raise ValueError(
+                f"安全拦截：禁止删除受保护的系统或工作区顶层目录 '/{remote_norm}'，请指定其下的具体文件或子目录"
+            )
+        for prot_drive in _PROTECTED_DRIVE_ROOTS:
+            if _is_same_or_ancestor_path(remote_norm, prot_drive):
+                raise ValueError(
+                    f"安全拦截：禁止删除 Google Drive 挂载路径或其祖先目录 '/{remote_norm}'，以防误删云盘数据"
+                )
+
+        s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
+        tracked_mp = self._lookup_tracked_drive_mountpoint(s.endpoint)
+        if tracked_mp:
+            tracked_norm = normalize_remote_path(tracked_mp)
+            if tracked_norm:
+                for prot_tracked in (
+                    tracked_norm,
+                    f"{tracked_norm}/MyDrive",
+                    f"{tracked_norm}/My Drive",
+                    f"{tracked_norm}/Shared drives",
+                    f"{tracked_norm}/Shareddrives",
+                ):
+                    if _is_same_or_ancestor_path(remote_norm, prot_tracked):
+                        raise ValueError(
+                            f"安全拦截：禁止删除当前实例 Google Drive 挂载点 ({tracked_mp}) 或其祖先目录 '/{remote_norm}'，以防误删云盘数据"
+                        )
+
+        s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
         sync_process_proxy_env()
         contents = ContentsClient(s)
         contents.rm(remote_norm)

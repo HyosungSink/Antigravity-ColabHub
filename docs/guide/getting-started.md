@@ -45,6 +45,6 @@ OAuth 凭据保存在 macOS Keychain 中，不会以明文写进配置文件，�
 登录完成后，可以直接在面板操作，或者在对话里让 Agent 调用工具：
 
 - **短脚本**：在控制台输入代码按 `Cmd/Ctrl + Enter`，或者让 Agent 申请一台 GPU 并执行 `nvidia-smi`。
-- **长时间训练**：使用控制台的「后台运行」或 `colab_job_start`，配合 `colab_watchdog` 设置自动关机和停机前备份目录。
+- **长时间训练**：使用控制台的「后台运行」或 `colab_job(action="start", ...)`，配合 `colab_watchdog` 设置自动关机和停机前备份目录。
 
 下一步可以查看 [界面说明](/guide/dashboard) 或 [常见用法](/guide/workflows)。

@@ -792,12 +792,10 @@ def _run_daemon_loop(
                         if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
                             drive_mgr.refresh_expiring_shims(include_dfs_ssh=True, reload_from_disk=True)
                         if ssh_mgr is not None and offline_state["ssh_forwards_count"] > 0:
-                            all_live_eps: Optional[set[str]] = (
-                                set().union(*observed_live_eps_by_acct.values())
-                                if observed_live_eps_by_acct
-                                else None
-                            )
-                            ssh_mgr.heal_forwards(active_endpoints=all_live_eps)
+                            if observed_live_eps_by_acct:
+                                for obs_aid, obs_eps in list(observed_live_eps_by_acct.items()):
+                                    ssh_mgr.prune_endpoints(obs_eps, account_id=obs_aid)
+                            ssh_mgr.restore_from_disk(reestablish=True, sync=True)
                     else:
                         # Antigravity MCP Server is online: yield sniper & dfs_ssh ownership back cleanly
                         if sniper_mgr is not None and sniper_mgr.get_status().get("running"):

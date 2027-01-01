@@ -31,7 +31,7 @@ ColabHub 提供两种抢卡方式：
 
 ### 隐私、扩展加固与人工验证处理
 
-- 伴生扩展（v1.3.2）不申请 `cookies` 权限，也不请求任何外部域名，只和本地 `127.0.0.1` 以及 `colab.research.google.com` 通信；消息通道、本地 `/api/pair` 一次性配对与回环桥接均做来源校验与状态机防重入保护。
+- 伴生扩展不申请 `cookies` 权限，也不请求任何外部域名，只和本地 `127.0.0.1` 以及 `colab.research.google.com` 通信；消息通道、本地 `/api/pair` 一次性配对与回环桥接均做来源校验与状态机防重入保护。
 - 每次点击前都会检查登录状态和 reCAPTCHA / 人机验证弹窗。如果出现验证，扩展会立刻停止操作并通知 ColabHub 暂停，等你自己在浏览器里处理完再点「我已完成验证，继续」（调用 `POST /api/resume`）。
 
 ### 本地桥接接口（`http://127.0.0.1:19731`）
@@ -54,13 +54,14 @@ ColabHub 提供两种抢卡方式：
 2. 首次使用时按页面提示打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」并选择 `~/.gemini/config/plugins/colabhub/extension`。
 3. 回到 `/pair` 页面刷新一下（`⌘R`），扩展会自动同步本地桥接地址与 Token、关闭引导页、在未开笔记本时自动新建 Colab 笔记页并开始抢卡；之后每次在面板点开始/停止都会自动遥控 Chrome 启停，不再需要手动复制 Token 或点扩展弹窗。
 
-> 若本机同时启用了 `chrome-devtools` MCP 插件且不想加载任何 Chrome 扩展，也可直接在对话中让 Agent 结合 `chrome-devtools` 与 `colab_web_sniper(action="start", auto_launch_chrome=False)` + `adopt_now` 完成零扩展网页抢卡。
+> 若本机同时启用了 `chrome-devtools` MCP 插件且不想加载任何 Chrome 扩展，也可直接在对话中让 Agent 结合 `chrome-devtools` 与 `colab_sniper(mode="web", action="start", auto_launch_chrome=False)` + `colab_sniper(mode="web", action="adopt_now")` 完成零扩展网页抢卡。
 
 ### 工具示例
 
 ```text
 # 开启网页接管监听
-colab_web_sniper(
+colab_sniper(
+  mode="web",
   action="start",
   accelerator="H100",
   fallback_accelerators="G4,A100",
@@ -72,12 +73,12 @@ colab_web_sniper(
 )
 
 # 浏览器里已经连上了一台机器，直接接管
-colab_web_sniper(action="adopt_now", max_runtime_minutes=120)
+colab_sniper(mode="web", action="adopt_now", max_runtime_minutes=120)
 ```
 
 ## 方式二：后台 API 抢卡与官方 Public API (`v1beta`)
 
-不方便开浏览器时，可以用 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端后台轮询。当通过 `colab_public_api(action="init_quota_project")` 完成免 `gcloud` 免费配额项目初始化后（`api_backend="auto"` 或 `"public"`），后台抢卡会自动改走官方 **Colab Public API (`v1beta/runtimes`)** 的异步 `:wait` 长轮询接口：
+不方便开浏览器时，可以用 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端后台轮询。当通过 `colab_runtime(action="api_init")` 完成免 `gcloud` 免费配额项目初始化后（`api_backend="auto"` 或 `"public"`），后台抢卡会自动改走官方 **Colab Public API (`v1beta/runtimes`)** 的异步 `:wait` 长轮询接口：
 
 - 告别旧 `/tun/m/assign` 接口 30 秒超时返回 503 的假失败；
 - 支持 `/v1beta/runtimespecs` 规格预检，自动跳过当前套餐不可用的机型；
@@ -85,10 +86,12 @@ colab_web_sniper(action="adopt_now", max_runtime_minutes=120)
 
 ```text
 # 可选：首次初始化免费 GCP 配额项目（无需安装 gcloud）
-colab_public_api(action="init_quota_project")
+colab_runtime(action="api_init")
 
 # 启动后台抢卡
-colab_sniper_start(
+colab_sniper(
+  mode="poll",
+  action="start",
   accelerator="A100",
   fallback_accelerators="L4,T4:highmem",
   min_vram_gb=24,

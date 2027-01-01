@@ -741,6 +741,33 @@ class RuntimeManagerMixin:
                 s = self._adopt_assignment(by_endpoint[target], account_id=aid)
                 self._set_active_session_name(s.name, account_id=aid)
                 return s, False
+            # Resolve Public API runtime_name (`runtimes/r-...` or bare `r-...`) before creating a duplicate
+            norm_target_rn = target.lstrip("/")
+            if norm_target_rn and not norm_target_rn.startswith("runtimes/"):
+                norm_target_rn = f"runtimes/{norm_target_rn}"
+            mapped_ep = lookup_endpoint_by_runtime_name(target, account_id=aid)
+            if mapped_ep:
+                if mapped_ep in local_by_endpoint:
+                    s = local_by_endpoint[mapped_ep]
+                    self._set_active_session_name(s.name, account_id=aid)
+                    return s, False
+                if mapped_ep in by_endpoint:
+                    s = self._adopt_assignment(by_endpoint[mapped_ep], account_id=aid)
+                    self._set_active_session_name(s.name, account_id=aid)
+                    return s, False
+            for a in assignments:
+                a_rn = str(getattr(a, "runtime_name", "") or "").strip().lstrip("/")
+                if not a_rn:
+                    continue
+                if not a_rn.startswith("runtimes/"):
+                    a_rn = f"runtimes/{a_rn}"
+                if a_rn == norm_target_rn:
+                    if a.endpoint in local_by_endpoint:
+                        s = local_by_endpoint[a.endpoint]
+                    else:
+                        s = self._adopt_assignment(a, account_id=aid)
+                    self._set_active_session_name(s.name, account_id=aid)
+                    return s, False
             if auto_create:
                 hw_to_create = req_hw or "CPU"
                 s = self.create_runtime(

@@ -11,19 +11,25 @@
 | `detached_jobs.json` | 后台任务元信息与最近解析结果 | 不含密钥明文 |
 | `gpu_leases.json` | 多 Agent GPU 租约锁与 1–4 卡分片状态 | 支持 TTL 自动过期与防误杀校验 |
 | `sniper_heatmap.json` | 近 7 天卡型 × 24h 放货命中热力统计 | 自动按滑动窗口清理旧样本 |
+| `sniper_state.json` / `web_sniper_state.json` | 后台 API 抢卡与网页接管队列持久状态 | 热重载或关闭软件后支持无感恢复，不含敏感 Token |
+| `drive_mounts.json` | 零浏览器 DriveFS 挂载元数据（含只读与跨账号配置） | `0600` 权限，仅存元数据不含 OAuth Token |
+| `ssh_forwards.json` | 活跃 ControlMaster 本地端口转发持久列表 | 重载后优先无感接管已存活隧道 |
 | `watchdog_runtime.json` | 跨进程共享的 60 秒关机预警与顺延状态 | 供主进程与独立守护进程同步 |
 | `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话缓存（Endpoint / Kernel ID） | 仅含短期代理令牌 |
 | `ssh/id_ed25519` (+ `.pub`) | 自动生成的 SSH 密钥 | `0600` 权限，仅本机用户可读 |
 | `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` Socket | 路径过长时自动回退到 `/tmp/ch-ssh-<uid>/` |
 | `daemon.pid` / `daemon.lock` / `daemon_status.json` | 独立后台进程锁与状态 | 自动退出时清理 PID |
+| `mcp_server.lock` / `sniper_worker.lock` | 主 MCP Server 存活锁与防重复抢卡进程锁 | 协调主进程与守护进程无缝接力交接 |
 | `reload.trigger` | `supervisor.py` 热重载触发文件 | 写入后自动消费 |
 | `logs/colabhub.log` / `logs/daemon.log` | 运行日志 | 已过滤密钥明文 |
+| `logs/sniper/<CHIP>.jsonl` / `logs/sniper/all.jsonl` | 全型号芯片 API + 网页排队日志全量归档 | 支持按芯片检索、分页查阅与导出 `.log` |
 
 ### macOS Keychain 条目
 
 | Service 名称 | 存储内容 |
 | :--- | :--- |
 | `colabhub-accounts` | 各 Google 账号的 OAuth 凭据 |
+| `colabhub-drive-accounts` | 零浏览器 Google DriveFS 授权凭据（Refresh Token 仅存本机，永不上云） |
 | `colabhub-secrets` | 用户在设置页添加的环境变量明文 |
 
 ## `settings.json` 字段
@@ -65,5 +71,8 @@
 | `COLABHUB_DATA_DIR` | 指定数据目录，覆盖默认路径 |
 | `COLABHUB_APP_HTML` | 开发前端时直接指定本地 `dashboard.html` 路径 |
 | `COLABHUB_SUPERVISED` | 由 `supervisor.py` 自动设为 `"1"` |
+| `COLABHUB_LEGACY_TOOLS` | 设为 `"1"` / `"true"` 时额外注册旧版（v1.3 及以前）兼容别名工具 |
+| `COLABHUB_DISABLE_AUTO_DAEMON` | 设为 `"1"` 时禁止抢卡启动时自动拉起独立后台守护进程（测试/受控环境常用） |
+| `COLABHUB_DISABLE_NOTIFICATIONS` | 设为 `"1"` 时静默关闭全部 macOS 系统桌面通知弹窗 |
 | `AGY_POWERTOOLS_PROXY_SPEC` | `agy-powertools` 传入的代理规范（`<url>\|<bypass>`），自动识别 |
 | `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 外部进程代理环境变量 |

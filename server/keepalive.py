@@ -90,7 +90,8 @@ def touch_kernel_via_websocket(
     if not kid:
         return {"ok": False, "mode": "unsupported", "error": "missing_kernel_id"}
 
-    is_idle = str(kernel.get("execution_state") or "idle").lower() == "idle"
+    exec_state = str(kernel.get("execution_state") or "").strip().lower()
+    is_idle = exec_state == "idle"
     mode = "execute_silent" if is_idle else "kernel_info"
     session_id = str(uuid.uuid4())
     ws_base = base_url.rstrip("/")
@@ -169,6 +170,29 @@ def touch_kernel_via_websocket(
             }
 
         ws.send_text(json.dumps(payload))
+        if exec_state == "busy":
+            # Busy kernels queue FIFO shell replies behind running training cells;
+            # never block 6s or mark keepalive unhealthy when WS connected and kernel is busy.
+            busy_deadline = time.monotonic() + min(0.5, max(0.05, float(timeout)))
+            while time.monotonic() < busy_deadline:
+                rem = min(0.25, max(0.05, busy_deadline - time.monotonic()))
+                try:
+                    raw = ws.recv_text(timeout=rem)
+                except Exception:
+                    return {"ok": True, "mode": mode, "status": "busy_connected"}
+                if raw is None:
+                    return {"ok": True, "mode": mode, "status": "busy_connected"}
+                try:
+                    msg = json.loads(raw)
+                except ValueError:
+                    continue
+                parent_id = (msg.get("parent_header") or {}).get("msg_id")
+                mtype = msg.get("msg_type") or (msg.get("header") or {}).get("msg_type")
+                if parent_id == msg_id and mtype in ("execute_reply", "kernel_info_reply"):
+                    status = (msg.get("content") or {}).get("status") or "ok"
+                    return {"ok": True, "mode": mode, "status": status}
+            return {"ok": True, "mode": mode, "status": "busy_connected"}
+
         deadline = time.monotonic() + timeout
         while time.monotonic() < deadline:
             rem = max(0.2, deadline - time.monotonic())
@@ -276,8 +300,30 @@ def ping_runtime_keepalive(
         elif not http_err:
             http_err = f"status HTTP {getattr(st_res, 'status_code', '?')}"
 
+        kernel_status: Optional[str] = None
+        if kernels:
+            states = [
+                str(k.get("execution_state") or "").strip().lower()
+                for k in kernels
+                if isinstance(k, dict) and k.get("execution_state")
+            ]
+            if "busy" in states:
+                kernel_status = "busy"
+            elif "starting" in states:
+                kernel_status = "starting"
+            elif states:
+                kernel_status = states[0]
+
         http_ok = k_http_ok or st_http_ok
-        ws_ok = (ws_result is None) or bool(ws_result.get("ok"))
+        ws_ok = (
+            (ws_result is None)
+            or bool(ws_result.get("ok"))
+            or (
+                kernel_status == "busy"
+                and http_ok
+                and str(ws_result.get("error") or "") == "ws_timeout"
+            )
+        )
         overall_ok = http_ok and ws_ok
 
         if overall_ok and endpoint:
@@ -300,22 +346,9 @@ def ping_runtime_keepalive(
         elif not ws_ok:
             err_msg = f"ws:{ws_result.get('error') or 'failed'}" if ws_result else "ws_failed"
 
-        kernel_status: Optional[str] = None
-        if kernels:
-            states = [
-                str(k.get("execution_state") or "").strip().lower()
-                for k in kernels
-                if isinstance(k, dict) and k.get("execution_state")
-            ]
-            if "busy" in states:
-                kernel_status = "busy"
-            elif "starting" in states:
-                kernel_status = "starting"
-            elif states:
-                kernel_status = states[0]
-
         res_dict: dict[str, Any] = {
             "ok": overall_ok,
+            "http_ok": http_ok,
             "endpoint": endpoint,
             "kernels": len(kernels),
             "kernel_status": kernel_status,
@@ -360,9 +393,11 @@ def _has_urgent_watchdog_pending(
     except Exception:
         pass
     try:
-        srv_mod = sys.modules.get("server")
-        wd_mgr = getattr(srv_mod, "watchdog_manager", None) if srv_mod is not None else None
-        if wd_mgr is not None:
+        for mod_name in ("server", "__main__"):
+            srv_mod = sys.modules.get(mod_name)
+            wd_mgr = getattr(srv_mod, "watchdog_manager", None) if srv_mod is not None else None
+            if wd_mgr is None:
+                continue
             if hasattr(wd_mgr, "has_urgent_pending") and wd_mgr.has_urgent_pending():
                 return True
             if hasattr(wd_mgr, "next_urgent_sleep_seconds"):
@@ -456,6 +491,7 @@ class KeepAliveManager:
         # Initial brief delay so server finishes startup handshake first
         if self._stop_event.wait(20.0):
             return
+        last_post_hook_mono = 0.0
         while not self._stop_event.is_set():
             keep_on = self.is_enabled()
             has_cost_guard = False
@@ -491,9 +527,22 @@ class KeepAliveManager:
                             reason="timer" if keep_on else "watchdog",
                             skip_keepalive=not keep_on,
                         )
+                        last_post_hook_mono = time.monotonic()
                         sweep_urgent = bool(res.get("urgent_pending"))
                     except Exception as exc:
                         logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
+                else:
+                    # Standalone daemon owns cloud sweeps, but MCP Server must still run
+                    # _post_sweep_hook() on normal cadence for dfs_push token refresh & SSH tunnels.
+                    now_m = time.monotonic()
+                    if last_post_hook_mono <= 0.0 or (now_m - last_post_hook_mono) >= float(self._interval):
+                        post_hook = self._post_sweep_hook
+                        if post_hook is not None:
+                            try:
+                                post_hook()
+                            except Exception as p_exc:
+                                logger.debug("Post-sweep hook error (daemon active): %s", p_exc)
+                        last_post_hook_mono = now_m
 
             urgent = _has_urgent_watchdog_pending(
                 settings_data=s_now, hook_urgent=sweep_urgent
@@ -563,7 +612,14 @@ class KeepAliveManager:
                                 account_id=aid,
                             )
                             touched.append({"account": aid, **res})
-                            if res.get("ok"):
+                            has_http_telem = bool(
+                                res.get("ok")
+                                or res.get("http_ok")
+                                or res.get("jupyter_status") is not None
+                                or res.get("resources") is not None
+                                or res.get("kernel_status") is not None
+                            )
+                            if has_http_telem:
                                 with self._lock:
                                     self._telemetry_cache[a.endpoint] = {
                                         "jupyter_status": res.get("jupyter_status"),
@@ -576,7 +632,7 @@ class KeepAliveManager:
                                     if len(self._telemetry_cache) > MAX_TELEMETRY_CACHE_SIZE:
                                         oldest_key = next(iter(self._telemetry_cache))
                                         self._telemetry_cache.pop(oldest_key, None)
-                            else:
+                            if not res.get("ok"):
                                 errors.append(f"{a.endpoint}: {res.get('error')}")
                     hook = self._cost_breaker_hook
                     if hook is not None:
@@ -584,7 +640,11 @@ class KeepAliveManager:
                             hook_res = hook(aid, creds, assignments)
                             if hook_res is True or (
                                 isinstance(hook_res, dict)
-                                and (hook_res.get("urgent") or hook_res.get("pending_shutdowns"))
+                                and (
+                                    hook_res.get("urgent_pending")
+                                    or hook_res.get("urgent")
+                                    or hook_res.get("pending_shutdowns")
+                                )
                             ):
                                 urgent_pending = True
                         except Exception as h_exc:

@@ -107,13 +107,24 @@ def test_c3_proxy_and_bridge_secrets_redacted_by_default(tmp_path: Path) -> None
         "proxy_fallback_urls": "socks5://bob:topsecret88@127.0.0.1:7898",
         "proxy_bypass": "localhost,127.0.0.1,::1",
     }
-    safe = proxy_tunnel.inspect_proxy_state(cfg, env={}, system_reader=lambda: [], tun_reader=lambda: {"detected": False})
+    safe = proxy_tunnel.inspect_proxy_state(
+        cfg,
+        home=tmp_path,
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: {"detected": False},
+    )
     assert "supersecret99" not in json.dumps(safe)
     assert "topsecret88" not in json.dumps(safe)
     assert safe["has_proxy_credentials"] is True
 
     raw = proxy_tunnel.inspect_proxy_state(
-        cfg, env={}, system_reader=lambda: [], tun_reader=lambda: {"detected": False}, include_secrets=True
+        cfg,
+        home=tmp_path,
+        env={},
+        system_reader=lambda: [],
+        tun_reader=lambda: {"detected": False},
+        include_secrets=True,
     )
     assert "alice:supersecret99" in raw["proxy_url"]
     assert "bob:topsecret88" in raw["proxy_fallback_urls"]

@@ -24,6 +24,7 @@ import subprocess
 import sys
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -42,15 +43,19 @@ from engine_utils import (
     resolve_hardware,
 )
 from keepalive import append_hub_log
+from secrets_vault import scrub_secrets
 from settings import (
     MAX_SNIPER_INTERVAL_SEC,
     MIN_SNIPER_INTERVAL_SEC,
     atomic_write_json,
     collect_preferences,
+    file_lock,
     get_active_account_id,
     get_data_dir,
     list_registered_accounts,
     load_settings,
+    lookup_endpoint_by_runtime_name,
+    lookup_runtime_name,
     resolve_account_id,
     update_settings,
 )
@@ -96,7 +101,24 @@ def _iter_exception_chain(exc: Optional[BaseException]) -> list[BaseException]:
 
 def _is_public_api_stockout(exc: BaseException) -> bool:
     """Return True if any exception in the chain represents a Public API gRPC code 8 (RESOURCE_EXHAUSTED) stock-out."""
-    for cur in _iter_exception_chain(exc):
+    chain = _iter_exception_chain(exc)
+    # Explicit HTTP 429 or rate-limit / too-many-requests MUST NEVER be classified as per-card stockout
+    # (even when Google's 429 JSON body also contains "RESOURCE_EXHAUSTED").
+    for cur in chain:
+        resp = getattr(cur, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) == 429:
+            return False
+        combined_low = " ".join(
+            [
+                str(cur or ""),
+                str(getattr(cur, "raw_error_detail", "") or ""),
+                str(getattr(cur, "response_body", "") or ""),
+                str(getattr(resp, "reason", "") or "") if resp is not None else "",
+            ]
+        ).lower()
+        if "rate limit" in combined_low or "too many requests" in combined_low:
+            return False
+    for cur in chain:
         resp = getattr(cur, "response", None)
         if resp is not None:
             hdrs = getattr(resp, "headers", None) or {}
@@ -268,6 +290,11 @@ def _is_uncertain_network_error(exc: Exception) -> bool:
     for cur in chain:
         resp = getattr(cur, "response", None)
         status = getattr(resp, "status_code", None) if resp is not None else None
+        if isinstance(status, int) and status in (502, 503, 504):
+            return True
+    for cur in chain:
+        resp = getattr(cur, "response", None)
+        status = getattr(resp, "status_code", None) if resp is not None else None
         if isinstance(status, int) and 400 <= status < 500:
             return False
         msg = str(cur or "").lower()
@@ -276,7 +303,8 @@ def _is_uncertain_network_error(exc: Exception) -> bool:
             for k in (
                 "capacity",
                 "quota",
-                "unavailable",
+                "currently unavailable",
+                "no backend",
                 "ineligible",
                 "too many assignments",
                 "resource_exhausted",
@@ -435,20 +463,62 @@ def _send_macos_notification(title: str, body: str) -> None:
         pass
 
 
-def _default_list_endpoints(account_id: str) -> Optional[set[str]]:
-    """Fetch active cloud endpoint IDs for Anti-Duplicate Allocation Guard."""
+def _validate_persisted_targets(raw_targets: Any) -> list[dict[str, Any]]:
+    """Re-validate persisted targets_queue entries so per-target high_mem flags survive restarts cleanly."""
+    if not isinstance(raw_targets, list) or not raw_targets:
+        return []
+    validated: list[dict[str, Any]] = []
+    seen: set[tuple[str, bool]] = set()
+    for entry in raw_targets:
+        if not isinstance(entry, dict):
+            continue
+        raw_hw = str(entry.get("accelerator") or "").strip()
+        if not raw_hw:
+            continue
+        raw_hm = bool(entry.get("high_mem", False))
+        try:
+            variant, accel, _shape = resolve_hardware(raw_hw, high_mem=raw_hm)
+        except Exception:
+            continue
+        hw_name = hardware_label(accel.value)
+        eff_hm = raw_hm and accel in HIGH_MEM_SUPPORTED_ACCELERATORS
+        key = (hw_name, eff_hm)
+        if key in seen:
+            continue
+        seen.add(key)
+        validated.append(
+            {
+                "priority": len(validated) + 1,
+                "accelerator": hw_name,
+                "variant": variant.value,
+                "high_mem": eff_hm,
+                "shape": "High-RAM" if eff_hm else "Standard",
+            }
+        )
+    return validated
+
+
+def _default_list_assignments(account_id: str) -> Optional[list[Any]]:
+    """Fetch active cloud assignments (with hardware/runtime_name metadata) for Anti-Duplicate Guard."""
     try:
         creds, _err, _ = load_credentials_for_account(account=account_id)
         if creds is None:
             return None
         _sess, client = create_colab_client(creds, account_id=account_id)
-        assignments = list_assignments_with_retry(
+        return list_assignments_with_retry(
             client, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
         )
-        return {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
     except Exception as exc:
-        logger.debug("Anti-duplicate endpoint snapshot skipped for %s: %s", account_id, exc)
+        logger.debug("Anti-duplicate assignment snapshot skipped for %s: %s", account_id, exc)
         return None
+
+
+def _default_list_endpoints(account_id: str) -> Optional[set[str]]:
+    """Fetch active cloud endpoint IDs for Anti-Duplicate Allocation Guard."""
+    assignments = _default_list_assignments(account_id)
+    if assignments is None:
+        return None
+    return {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
 
 
 class SniperQueueManager:
@@ -460,7 +530,8 @@ class SniperQueueManager:
         *,
         on_acquired: Optional[Callable[[dict[str, Any]], None]] = None,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
-        list_endpoints_fn: Callable[[str], Optional[set[str]]] = _default_list_endpoints,
+        list_endpoints_fn: Optional[Callable[[str], Optional[Any]]] = None,
+        list_assignments_fn: Optional[Callable[[str], Optional[list[Any]]]] = None,
         detached_jobs: Any = None,
         watchdog_manager: Any = None,
         drive_mount_manager: Any = None,
@@ -472,6 +543,7 @@ class SniperQueueManager:
         self._on_acquired = on_acquired
         self._notify_fn = notify_fn
         self._list_endpoints_fn = list_endpoints_fn
+        self._list_assignments_fn = list_assignments_fn
         self._detached_jobs = detached_jobs
         self._watchdog = watchdog_manager
         self._drive_mount_manager = drive_mount_manager
@@ -481,6 +553,7 @@ class SniperQueueManager:
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._run_id = 0
+        self._run_uuid = ""
         self._running = False
         self._account_id = ""
         self._account_label = ""
@@ -561,11 +634,16 @@ class SniperQueueManager:
             "mode": (drive_mode or "auto").strip().lower() or "auto",
         }
 
-    def _save_state(self) -> None:
-        """Atomically persist sniper queue state & recent logs so reloads/restarts/daemon never lose active queues."""
+    def _save_state(
+        self, *, force: bool = False, expected_run_id: Optional[int] = None
+    ) -> bool:
+        """Atomically persist sniper queue state & recent logs under file_lock without resurrecting stopped runs."""
         with self._lock:
+            if expected_run_id is not None and expected_run_id != self._run_id:
+                return False
             payload: dict[str, Any] = {
                 "version": 2,
+                "run_uuid": self._run_uuid,
                 "running": bool(self._running),
                 "updated_at": time.time(),
                 "params": dict(self._start_params),
@@ -593,18 +671,40 @@ class SniperQueueManager:
                 "card_miss_streak": dict(self._card_miss_streak),
                 "logs": list(self._logs[:MAX_SNIPER_LOGS]),
             }
+        my_uuid = str(payload.get("run_uuid") or "").strip()
+        is_running = bool(payload["running"])
         try:
-            atomic_write_json(_sniper_state_path(), payload, mode=0o600)
+            with file_lock(get_data_dir() / ".sniper_state.lock"):
+                sp = _sniper_state_path()
+                if not force and sp.is_file():
+                    try:
+                        disk = json.loads(sp.read_text(encoding="utf-8"))
+                    except Exception:
+                        disk = None
+                    if isinstance(disk, dict):
+                        disk_uuid = str(disk.get("run_uuid") or "").strip()
+                        disk_running = bool(disk.get("running", False))
+                        if disk_uuid and my_uuid and disk_uuid != my_uuid:
+                            return False
+                        if is_running:
+                            if disk_uuid and my_uuid and disk_uuid == my_uuid and not disk_running:
+                                return False
+                            if not disk_uuid and disk.get("running") is False:
+                                return False
+                atomic_write_json(sp, payload, mode=0o600)
+                return True
         except Exception as exc:
             logger.debug("Skipping sniper_state.json write: %s", exc)
+            return False
 
     def restore_from_disk(self, *, max_age_sec: float = MAX_SNIPER_RESUME_AGE_SEC) -> dict[str, Any]:
         """Restore recent logs/status and auto-resume an active sniper queue after reload/restart."""
-        path = _sniper_state_path()
-        if not path.is_file():
-            return {"restored": False, "resumed": False}
         try:
-            raw = json.loads(path.read_text(encoding="utf-8"))
+            with file_lock(get_data_dir() / ".sniper_state.lock"):
+                path = _sniper_state_path()
+                if not path.is_file():
+                    return {"restored": False, "resumed": False}
+                raw = json.loads(path.read_text(encoding="utf-8"))
         except Exception as exc:
             logger.debug("Ignoring unreadable sniper_state.json: %s", exc)
             return {"restored": False, "resumed": False}
@@ -619,17 +719,19 @@ class SniperQueueManager:
         was_running = bool(raw.get("running"))
         updated_at = float(raw.get("updated_at") or 0.0)
         age = max(0.0, time.time() - updated_at) if updated_at > 0 else float("inf")
+        restored_uuid = str(raw.get("run_uuid") or "").strip() or uuid.uuid4().hex
 
         with self._lock:
             if self._running:
                 return {"restored": False, "resumed": False, "reason": "already_running"}
+            self._run_uuid = restored_uuid
             self._logs = saved_logs
             self._attempts = max(0, int(raw.get("attempts") or 0))
             self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
             self._anti_dup_recoveries = max(0, int(raw.get("anti_dup_recoveries") or 0))
             self._consecutive_429 = max(0, int(raw.get("consecutive_429") or 0))
             self._active_engine = str(raw.get("active_engine") or "")
-            self._last_error = str(raw.get("last_error") or "")
+            self._last_error = scrub_secrets(str(raw.get("last_error") or ""), use_cache_only=True)
             self._status_text = str(raw.get("status_text") or "空闲")
             self._acquired_runtime = (
                 dict(raw["acquired_runtime"]) if isinstance(raw.get("acquired_runtime"), dict) else None
@@ -693,16 +795,22 @@ class SniperQueueManager:
 
         params = dict(raw.get("params") or {})
         accel = str(params.get("accelerator") or (self._target or {}).get("accelerator") or "").strip()
-        if not accel:
+        validated_targets = _validate_persisted_targets(raw.get("targets_queue"))
+        if not validated_targets and not accel:
             with self._lock:
                 self._running = False
             self._save_state()
             return {"restored": True, "resumed": False, "reason": "missing_target"}
 
         try:
-            targets = parse_target_chain(
+            targets = validated_targets or parse_target_chain(
                 accel,
-                high_mem=bool(params.get("high_mem", False)),
+                high_mem=bool(
+                    params.get(
+                        "high_mem",
+                        (self._target or {}).get("high_mem", False),
+                    )
+                ),
                 fallback_accelerators=params.get("fallback_accelerators", ""),
             )
             settings = load_settings()
@@ -712,12 +820,13 @@ class SniperQueueManager:
                 params.get("accounts", ""),
             )
         except Exception as exc:
+            safe_err = scrub_secrets(str(exc), use_cache_only=True)
             with self._lock:
                 self._running = False
-                self._status_text = f"重启恢复排队失败：{str(exc)[:120]}"
-            self._push_log(f"重启恢复排队抢卡失败：{exc}", "warn")
+                self._status_text = f"重启恢复排队失败：{safe_err[:120]}"
+            self._push_log(f"重启恢复排队抢卡失败：{safe_err}", "warn")
             self._save_state()
-            return {"restored": True, "resumed": False, "reason": str(exc)}
+            return {"restored": True, "resumed": False, "reason": safe_err}
 
         sched_dt: Optional[datetime] = None
         raw_sched = str(raw.get("scheduled_start_at") or "").strip()
@@ -773,6 +882,7 @@ class SniperQueueManager:
             self._stop_event.set()
             self._run_id += 1
             my_run_id = self._run_id
+            self._run_uuid = restored_uuid
             my_stop = threading.Event()
             self._stop_event = my_stop
             self._running = True
@@ -810,7 +920,11 @@ class SniperQueueManager:
             f"{owner_note}排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s（接续第 {prev_attempts + 1} 轮）",
             "info",
         )
-        self._save_state()
+        if not self._save_state(expected_run_id=my_run_id):
+            with self._lock:
+                if my_run_id == self._run_id:
+                    self._running = False
+            return {"restored": True, "resumed": False, "reason": "superseded_or_stopped"}
         threading.Thread(
             target=self._worker,
             args=(
@@ -828,6 +942,7 @@ class SniperQueueManager:
                 init_auto_stop,
                 init_label,
                 eff_off_peak_mode,
+                True,
             ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
@@ -876,6 +991,7 @@ class SniperQueueManager:
         attempt: Optional[int] = None,
         account: str = "",
     ) -> None:
+        safe_message = scrub_secrets(str(message or ""), use_cache_only=True)
         now_local = datetime.now().astimezone()
         ts = now_local.strftime("%H:%M:%S")
         date_str = now_local.strftime("%Y-%m-%d")
@@ -892,14 +1008,14 @@ class SniperQueueManager:
             eff_acct = (account or self._account_label or "").strip()
             eff_attempt = attempt if attempt is not None else (self._attempts if self._attempts > 0 else None)
             primary_hw = eff_hws[0] if eff_hws else ""
-            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": message}
+            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": safe_message}
             if primary_hw:
                 row["hardware"] = primary_hw
             self._logs.insert(0, row)
             del self._logs[MAX_SNIPER_LOGS:]
         try:
             append_sniper_log(
-                message,
+                safe_message,
                 level=level,
                 mode="poll",
                 hardware=hardware,
@@ -910,7 +1026,7 @@ class SniperQueueManager:
             )
         except Exception as exc:
             logger.debug("Skipping sniper_logs append: %s", exc)
-        append_hub_log(level, "sniper", message)
+        append_hub_log(level, "sniper", safe_message)
 
     def _resolve_accounts_pool(
         self, settings: dict[str, Any], account: str, accounts: Any
@@ -1034,6 +1150,7 @@ class SniperQueueManager:
             self._stop_event.set()
             self._run_id += 1
             my_run_id = self._run_id
+            self._run_uuid = uuid.uuid4().hex
             my_stop = threading.Event()
             self._stop_event = my_stop
             self._running = True
@@ -1079,7 +1196,7 @@ class SniperQueueManager:
             self._acquired_runtime = None
             self._start_params = {
                 "accelerator": primary["accelerator"],
-                "high_mem": bool(high_mem),
+                "high_mem": bool(primary["high_mem"]),
                 "interval": clamped_interval,
                 "account": (account or "").strip(),
                 "session_name": (session_name or "").strip(),
@@ -1136,7 +1253,7 @@ class SniperQueueManager:
         self._push_log(
             f"启动排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s{extra_str}"
         )
-        self._save_state()
+        self._save_state(force=True)
         if self._ensure_daemon_fn is not None:
             threading.Thread(
                 target=self._safe_ensure_daemon,
@@ -1160,6 +1277,7 @@ class SniperQueueManager:
                 clean_init_auto_stop,
                 clean_init_label,
                 eff_off_peak_mode,
+                False,
             ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
@@ -1190,7 +1308,7 @@ class SniperQueueManager:
                 self._status_text = "已手动停止"
         if was_running:
             self._push_log("已停止当前排队抢卡任务")
-        self._save_state()
+        self._save_state(force=True)
         return {"ok": True, **self.get_status()}
 
     def _inspect_vram_gb(self, sess: Any, account_id: str) -> Optional[float]:
@@ -1260,8 +1378,9 @@ class SniperQueueManager:
                         "warn",
                     )
             except Exception as drv_exc:
-                meta["drive_error"] = str(drv_exc)[:180]
-                self._push_log(f"抢后自动挂载 Drive 失败（实例已保留）：{str(drv_exc)[:160]}", "warn")
+                safe_drv_err = scrub_secrets(str(drv_exc), use_cache_only=True)
+                meta["drive_error"] = safe_drv_err[:180]
+                self._push_log(f"抢后自动挂载 Drive 失败（实例已保留）：{safe_drv_err[:160]}", "warn")
 
         # 2. Deploy Cloud Watchdog & Cost Cap BEFORE running long scripts
         if wd and self._watchdog is not None:
@@ -1281,8 +1400,9 @@ class SniperQueueManager:
                 meta["watchdog_applied"] = True
                 self._push_log(f"已为 {sess.name} 自动部署云端看门狗与止损策略", "info")
             except Exception as wd_exc:
-                meta["watchdog_error"] = str(wd_exc)[:180]
-                self._push_log(f"自动部署看门狗失败（实例已保留）：{str(wd_exc)[:160]}", "warn")
+                safe_wd_err = scrub_secrets(str(wd_exc), use_cache_only=True)
+                meta["watchdog_error"] = safe_wd_err[:180]
+                self._push_log(f"自动部署看门狗失败（实例已保留）：{safe_wd_err[:160]}", "warn")
 
         # 3. Launch detached init / training job
         if init_script:
@@ -1340,29 +1460,139 @@ class SniperQueueManager:
                 )
                 return {"init_status": "ok" if ok else "error"}
         except Exception as exc:
-            self._push_log(f"抢后初始化脚本启动失败：{str(exc)[:160]}", "warn")
-            return {"init_status": "error", "init_error": str(exc)[:160]}
+            safe_init_err = scrub_secrets(str(exc), use_cache_only=True)
+            self._push_log(f"抢后初始化脚本启动失败：{safe_init_err[:160]}", "warn")
+            return {"init_status": "error", "init_error": safe_init_err[:160]}
         return {}
 
-    def _try_acquire_once(
+    def _snapshot_assignments(self, account_id: str) -> tuple[Optional[set[str]], dict[str, str]]:
+        """Return `(endpoint_set_or_none, endpoint_to_hw_map)` supporting both rich assignments and legacy endpoint sets."""
+        raw: Any
+        if self._list_assignments_fn is not None:
+            raw = self._list_assignments_fn(account_id)
+        elif self._list_endpoints_fn is not None:
+            raw = self._list_endpoints_fn(account_id)
+        else:
+            raw = _default_list_assignments(account_id)
+        if raw is None:
+            return None, {}
+        eps: set[str] = set()
+        hw_map: dict[str, str] = {}
+        if isinstance(raw, dict):
+            for k, v in raw.items():
+                ep = str(k or "").strip()
+                if not ep:
+                    continue
+                eps.add(ep)
+                if isinstance(v, str) and v.strip():
+                    hw_map[ep] = hardware_label(v).upper()
+                elif hasattr(v, "accelerator"):
+                    acc = getattr(v, "accelerator", None)
+                    acc_val = acc.value if hasattr(acc, "value") else str(acc or "NONE")
+                    hw_map[ep] = hardware_label(acc_val).upper()
+            return eps, hw_map
+        if isinstance(raw, (list, tuple, set, frozenset)):
+            for item in raw:
+                if isinstance(item, str):
+                    ep = item.strip()
+                    if ep:
+                        eps.add(ep)
+                else:
+                    ep = str(getattr(item, "endpoint", "") or "").strip()
+                    if not ep:
+                        continue
+                    eps.add(ep)
+                    acc = getattr(item, "accelerator", None)
+                    if acc is not None:
+                        acc_val = acc.value if hasattr(acc, "value") else str(acc or "NONE")
+                        hw_map[ep] = hardware_label(acc_val).upper()
+            return eps, hw_map
+        return None, {}
+
+    def _expand_id_set(self, raw_ids: set[str], account_id: str) -> set[str]:
+        out: set[str] = set()
+        aid = (account_id or "").strip() or None
+        for item in raw_ids:
+            clean = (item or "").strip()
+            if not clean:
+                continue
+            out.add(clean)
+            if clean.startswith("runtimes/"):
+                stripped = clean.removeprefix("runtimes/").strip()
+                if stripped:
+                    out.add(stripped)
+            else:
+                rn = lookup_runtime_name(clean, account_id=aid)
+                if rn:
+                    out.add(rn)
+                    stripped = rn.removeprefix("runtimes/").strip()
+                    if stripped:
+                        out.add(stripped)
+            rev = lookup_endpoint_by_runtime_name(clean, account_id=aid)
+            if rev:
+                out.add(rev)
+        return out
+
+    def _get_managed_and_leased_endpoints(self, account_id: str) -> tuple[set[str], set[str]]:
+        """Return `(managed_ids, leased_ids)` from StateStore and GpuLeaseManager with dual-key expansion."""
+        managed_raw: set[str] = set()
+        try:
+            store_fn = getattr(self._engine, "_state_store", None)
+            if callable(store_fn):
+                store = store_fn(account_id)
+                sessions = store.list() if hasattr(store, "list") else {}
+                if isinstance(sessions, dict):
+                    for s in sessions.values():
+                        ep = str(getattr(s, "endpoint", "") or "").strip()
+                        rn = str(getattr(s, "runtime_name", "") or "").strip()
+                        if ep:
+                            managed_raw.add(ep)
+                        if rn:
+                            managed_raw.add(rn)
+        except Exception:
+            pass
+
+        leased_raw: set[str] = set()
+        try:
+            from gpu_leases import GpuLeaseManager
+
+            leases = GpuLeaseManager().list_leases(account_id=account_id, filter_by_account=True)
+            if isinstance(leases, dict):
+                for lep, lentry in leases.items():
+                    if lep:
+                        leased_raw.add(str(lep).strip())
+                    if isinstance(lentry, dict) and lentry.get("runtime_name"):
+                        leased_raw.add(str(lentry["runtime_name"]).strip())
+        except Exception:
+            pass
+
+        return (
+            self._expand_id_set(managed_raw, account_id),
+            self._expand_id_set(leased_raw, account_id),
+        )
+
+    def _try_acquire_once_with_meta(
         self,
         *,
         acct: dict[str, str],
         target: dict[str, Any],
         session_name: str,
         min_vram_gb: float,
-    ) -> tuple[Optional[Any], Optional[float], Optional[Exception], bool]:
+    ) -> tuple[Optional[Any], Optional[float], Optional[Exception], bool, Optional[int]]:
         """Attempt one allocation with Anti-Duplicate Guard & Min VRAM Guard.
 
-        Returns `(session_or_none, vram_gb, error_or_none, rejected_for_vram)`.
+        Returns `(session_or_none, vram_gb, error_or_none, rejected_for_vram, active_count)`.
         """
         aid = acct["id"]
         hw_name = target["accelerator"]
         high_mem = bool(target["high_mem"])
-        before_eps = self._list_endpoints_fn(aid)
-        self._last_attempt_active_count = len(before_eps) if before_eps is not None else None
+        before_eps, _before_hw = self._snapshot_assignments(aid)
+        active_count = len(before_eps) if before_eps is not None else None
+        self._last_attempt_active_count = active_count
 
         sess = None
+        recovered_via_reconcile = False
+        pre_reconcile_managed: set[str] = set()
         create_kw: dict[str, Any] = {
             "accelerator": hw_name,
             "name": session_name,
@@ -1384,11 +1614,47 @@ class SniperQueueManager:
         except Exception as exc:
             # Anti-Duplicate Allocation Guard: reconcile before retrying on uncertain timeouts
             if before_eps is not None and _is_uncertain_network_error(exc):
-                after_eps = self._list_endpoints_fn(aid)
+                after_eps, after_hw = self._snapshot_assignments(aid)
                 if after_eps is not None:
-                    new_eps = sorted(after_eps - before_eps)
-                    if new_eps:
-                        adopted_ep = new_eps[0]
+                    pre_reconcile_managed, pre_reconcile_leased = self._get_managed_and_leased_endpoints(aid)
+                    want_hw = hardware_label(hw_name).upper()
+                    before_expanded = self._expand_id_set(before_eps, aid)
+                    candidates: list[str] = []
+                    for ep in sorted(after_eps - before_eps):
+                        ep_ids = self._expand_id_set({ep}, aid)
+                        if ep_ids & before_expanded:
+                            continue
+                        # (a) Skip endpoints already registered in StateStore
+                        if ep_ids & pre_reconcile_managed:
+                            continue
+                        # (b) Skip endpoints actively leased in GpuLeaseManager
+                        if ep_ids & pre_reconcile_leased:
+                            continue
+                        # (c) Skip endpoints whose hardware doesn't match target hw_name
+                        if ep in after_hw and after_hw[ep] != want_hw:
+                            continue
+                        candidates.append(ep)
+
+                    for adopted_ep in candidates:
+                        try:
+                            cand_sess, _ = self._engine.resolve_or_create_session(
+                                session=adopted_ep, auto_create=False, account=aid
+                            )
+                        except Exception:
+                            continue
+                        cand_acc = getattr(cand_sess, "accelerator", None)
+                        if cand_acc is not None:
+                            cand_hw_val = cand_acc.value if hasattr(cand_acc, "value") else str(cand_acc)
+                            cand_hw = hardware_label(cand_hw_val).upper()
+                            if cand_hw and cand_hw != want_hw:
+                                continue
+                        cand_ep_ids = self._expand_id_set(
+                            {str(getattr(cand_sess, "endpoint", "") or adopted_ep)}, aid
+                        )
+                        if (cand_ep_ids & pre_reconcile_managed) or (cand_ep_ids & pre_reconcile_leased):
+                            continue
+                        sess = cand_sess
+                        recovered_via_reconcile = True
                         with self._lock:
                             self._anti_dup_recoveries += 1
                         self._push_log(
@@ -1397,39 +1663,69 @@ class SniperQueueManager:
                             hardware=hw_name,
                             account=acct["label"],
                         )
-                        try:
-                            sess, _ = self._engine.resolve_or_create_session(
-                                session=adopted_ep, auto_create=False, account=aid
-                            )
-                            if min_vram_gb > 0 and hasattr(self._engine, "probe_runtime_specs"):
-                                try:
-                                    self._engine.probe_runtime_specs(session=adopted_ep, account=aid)
-                                except Exception:
-                                    pass
-                        except Exception:
-                            return None, None, exc, False
+                        if min_vram_gb > 0 and hasattr(self._engine, "probe_runtime_specs"):
+                            try:
+                                self._engine.probe_runtime_specs(session=adopted_ep, account=aid)
+                            except Exception:
+                                pass
+                        break
             if sess is None:
-                return None, None, exc, False
+                return None, None, exc, False, active_count
 
         # Min VRAM Guard (e.g. reject A100 40GB when min_vram_gb=80)
-        vram_gb = self._inspect_vram_gb(sess, aid) if min_vram_gb > 0 else self._inspect_vram_gb(sess, aid)
+        vram_gb = self._inspect_vram_gb(sess, aid)
         if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
             with self._lock:
                 self._vram_rejections += 1
             actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
-            self._push_log(
-                f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
-                "warn",
-                hardware=hw_name,
-                account=acct["label"],
-            )
-            try:
-                self._engine.stop_runtime(sess.endpoint, account=aid)
-            except Exception as stop_exc:
-                self._push_log(f"自动释放不达标实例失败：{stop_exc}", "warn")
-            return None, vram_gb, RuntimeError(f"显存不达标（{actual_str} < {min_vram_gb:g} GB）"), True
+            # Never auto-stop a VM recovered via reconciliation if it is leased or was already managed
+            stop_blocked = False
+            if recovered_via_reconcile:
+                _, leased_now = self._get_managed_and_leased_endpoints(aid)
+                sess_ids = self._expand_id_set({str(getattr(sess, "endpoint", "") or "")}, aid)
+                if (sess_ids & pre_reconcile_managed) or (sess_ids & leased_now):
+                    stop_blocked = True
+            if stop_blocked:
+                self._push_log(
+                    f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，但对账实例 {sess.endpoint} 已被托管或租用，已跳过自动释放",
+                    "warn",
+                    hardware=hw_name,
+                    account=acct["label"],
+                )
+            else:
+                self._push_log(
+                    f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
+                    "warn",
+                    hardware=hw_name,
+                    account=acct["label"],
+                )
+                try:
+                    self._engine.stop_runtime(sess.endpoint, account=aid)
+                except Exception as stop_exc:
+                    self._push_log(f"自动释放不达标实例失败：{stop_exc}", "warn")
+            return None, vram_gb, RuntimeError(f"显存不达标（{actual_str} < {min_vram_gb:g} GB）"), True, active_count
 
-        return sess, vram_gb, None, False
+        return sess, vram_gb, None, False, active_count
+
+    def _try_acquire_once(
+        self,
+        *,
+        acct: dict[str, str],
+        target: dict[str, Any],
+        session_name: str,
+        min_vram_gb: float,
+    ) -> tuple[Optional[Any], Optional[float], Optional[Exception], bool]:
+        """Attempt one allocation with Anti-Duplicate Guard & Min VRAM Guard.
+
+        Returns `(session_or_none, vram_gb, error_or_none, rejected_for_vram)`.
+        """
+        sess, vram_gb, exc, rejected_vram, _active_cnt = self._try_acquire_once_with_meta(
+            acct=acct,
+            target=target,
+            session_name=session_name,
+            min_vram_gb=min_vram_gb,
+        )
+        return sess, vram_gb, exc, rejected_vram
 
     def _should_yield(self) -> bool:
         if self._yield_when_fn is None:
@@ -1470,6 +1766,7 @@ class SniperQueueManager:
         init_auto_stop: bool = False,
         init_label: str = "",
         off_peak_mode: str = "off",
+        resumed: bool = False,
     ) -> None:
         proc_lock_fh: Any = None
         if self._use_process_lock:
@@ -1486,22 +1783,34 @@ class SniperQueueManager:
                 if proc_lock_fh is not None:
                     break
                 if time.monotonic() >= lock_deadline:
+                    should_save = False
                     with self._lock:
                         if run_id == self._run_id:
                             self._running = False
                             self._status_text = "等待另一进程移交抢卡锁超时"
+                            should_save = True
+                    if should_save:
+                        self._save_state(expected_run_id=run_id)
                     return
                 if stop_ev.wait(0.4):
                     return
 
-            # Reconcile latest disk state after acquiring single-owner lock (daemon might have just won!)
-            try:
-                sp = _sniper_state_path()
-                if sp.is_file():
-                    fresh = json.loads(sp.read_text(encoding="utf-8"))
+            # Reconcile latest disk state ONLY when resuming (never merge stale disk state onto a brand-new start())
+            if resumed:
+                try:
+                    fresh = None
+                    with file_lock(get_data_dir() / ".sniper_state.lock"):
+                        sp = _sniper_state_path()
+                        if sp.is_file():
+                            fresh = json.loads(sp.read_text(encoding="utf-8"))
                     if isinstance(fresh, dict):
                         with self._lock:
                             if run_id != self._run_id:
+                                release_sniper_lock(proc_lock_fh)
+                                return
+                            disk_uuid = str(fresh.get("run_uuid") or "").strip()
+                            if disk_uuid and self._run_uuid and disk_uuid != self._run_uuid:
+                                self._running = False
                                 release_sniper_lock(proc_lock_fh)
                                 return
                             disk_attempts = max(0, int(fresh.get("attempts") or 0))
@@ -1523,8 +1832,8 @@ class SniperQueueManager:
                                     self._acquired_runtime = dict(fresh["acquired_runtime"])
                                 release_sniper_lock(proc_lock_fh)
                                 return
-            except Exception:
-                pass
+                except Exception:
+                    pass
 
         try:
             # 1. Scheduled start wait (if configured)
@@ -1538,14 +1847,14 @@ class SniperQueueManager:
                     if w == "stop":
                         return
                     if w == "yield":
-                        self._save_state()
+                        self._save_state(expected_run_id=run_id)
                         with self._lock:
                             if run_id == self._run_id:
                                 self._running = False
                         return
                     if (time.monotonic() - last_heartbeat_save) >= 1800.0:
                         last_heartbeat_save = time.monotonic()
-                        self._save_state()
+                        self._save_state(expected_run_id=run_id)
                 with self._lock:
                     if run_id != self._run_id:
                         return
@@ -1555,11 +1864,12 @@ class SniperQueueManager:
             eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
             primary_hw = targets[0]["accelerator"] if targets else ""
             last_phase = ""
+            known_ineligible_keys: set[str] = set()
 
             # 2. Main priority-queue & multi-account polling loop
             while not stop_ev.is_set():
                 if self._should_yield():
-                    self._save_state()
+                    self._save_state(expected_run_id=run_id)
                     with self._lock:
                         if run_id == self._run_id:
                             self._running = False
@@ -1588,12 +1898,12 @@ class SniperQueueManager:
                                 f"当前处于{op_now['label_zh']}，「仅错峰窗口抢」已自动休眠，将于 {op_now['next_offpeak_local']} 进入错峰后自动唤醒开抢",
                                 "info",
                             )
-                        self._save_state()
+                        self._save_state(expected_run_id=run_id)
                         w = self._wait_interruptible(stop_ev, min(1800.0, float(wake_sec)))
                         if w == "stop":
                             return
                         if w == "yield":
-                            self._save_state()
+                            self._save_state(expected_run_id=run_id)
                             with self._lock:
                                 if run_id == self._run_id:
                                     self._running = False
@@ -1628,6 +1938,12 @@ class SniperQueueManager:
                 round_ineligible: list[str] = []
                 attempted_this_round = 0
 
+                eligible_targets = [
+                    t
+                    for t in targets
+                    if f"{t['accelerator']}:{'hm' if t['high_mem'] else 'std'}" not in known_ineligible_keys
+                ]
+                active_targets_count = len(eligible_targets) if eligible_targets else len(targets)
                 with self._lock:
                     any_warm = any(
                         int(
@@ -1636,7 +1952,7 @@ class SniperQueueManager:
                             )
                         )
                         < COLD_STREAK_THRESHOLD
-                        for t in targets
+                        for t in eligible_targets
                     )
 
                 # Strict priority order: try highest-priority hardware across accounts before falling back
@@ -1650,7 +1966,7 @@ class SniperQueueManager:
                     if not should_probe_target_in_round(
                         cur_streak,
                         attempt_no,
-                        len(targets),
+                        active_targets_count,
                         hot_pool_focus=hot_pool_on,
                         any_warm_target=any_warm,
                     ):
@@ -1658,11 +1974,12 @@ class SniperQueueManager:
                         continue
 
                     target_attempted = False
+                    target_ineligible_count = 0
                     for acct in acct_pool:
                         if stop_ev.is_set():
                             return
                         if self._should_yield():
-                            self._save_state()
+                            self._save_state(expected_run_id=run_id)
                             with self._lock:
                                 if run_id == self._run_id:
                                     self._running = False
@@ -1681,16 +1998,18 @@ class SniperQueueManager:
                                 elig = pub_client.is_spec_eligible(hw_name, high_mem=bool(target["high_mem"]))
                                 if elig is False:
                                     round_ineligible.append(f"{hw_name}/{acct['label']}")
+                                    target_ineligible_count += 1
                                     continue
                         except Exception:
                             pass
 
+                        known_ineligible_keys.discard(hw_key)
                         target_attempted = True
                         attempted_this_round += 1
                         attempt_t0 = time.monotonic()
                         attempt_iso = datetime.now(timezone.utc).isoformat()
                         with self._lock:
-                            if run_id != self._run_id:
+                            if run_id != self._run_id or stop_ev.is_set():
                                 return
                             self._active_engine = engine_label
                             self._attempt_started_mono = attempt_t0
@@ -1706,19 +2025,24 @@ class SniperQueueManager:
                             account=acct["label"],
                         )
 
-                        sess, vram_gb, exc, rejected_vram = self._try_acquire_once(
+                        sess, vram_gb, exc, rejected_vram, active_cnt = self._try_acquire_once_with_meta(
                             acct=acct,
                             target=target,
                             session_name=session_name,
                             min_vram_gb=min_vram_gb,
                         )
                         attempt_elapsed = round(max(0.0, time.monotonic() - attempt_t0), 1)
+                        # Guard stale/stopped worker immediately before mutating any shared state or running post-acquire actions
                         with self._lock:
+                            if run_id != self._run_id or stop_ev.is_set():
+                                return
                             self._attempt_started_mono = 0.0
                             self._attempt_started_at = ""
                         record_sniper_outcome(hw_name, hit=(sess is not None), source="api")
                         if sess is not None:
                             with self._lock:
+                                if run_id != self._run_id or stop_ev.is_set():
+                                    return
                                 self._card_miss_streak[hw_key] = 0
                             post_meta = self._run_post_acquire_pipeline(
                                 sess,
@@ -1754,7 +2078,7 @@ class SniperQueueManager:
                                 f"已成功分配 {acquired['hardware']}{vram_note} ({sess.name})，可直接连接使用！",
                             )
                             with self._lock:
-                                if run_id != self._run_id:
+                                if run_id != self._run_id or stop_ev.is_set():
                                     return
                                 self._consecutive_429 = 0
                                 self._consecutive_zero_precondition = 0
@@ -1764,7 +2088,7 @@ class SniperQueueManager:
                                 self._acquired_runtime = acquired
                                 self._status_text = f"已抢到 {acquired['hardware']}{vram_note} ({sess.name})！"
                                 self._running = False
-                            self._save_state()
+                            self._save_state(expected_run_id=run_id)
                             if self._on_acquired is not None:
                                 try:
                                     self._on_acquired(acquired)
@@ -1773,7 +2097,6 @@ class SniperQueueManager:
                             return
 
                         if exc is not None:
-                            active_cnt = self._last_attempt_active_count
                             if _is_rate_limit_error(exc):
                                 saw_429 = True
                                 rate_limited_accounts.add(acct["id"])
@@ -1793,15 +2116,21 @@ class SniperQueueManager:
                                 abort_round = True
                                 break
 
+                    if not target_attempted and target_ineligible_count >= len(acct_pool) and len(acct_pool) > 0:
+                        known_ineligible_keys.add(hw_key)
                     if target_attempted:
                         with self._lock:
+                            if run_id != self._run_id or stop_ev.is_set():
+                                return
                             self._card_miss_streak[hw_key] = int(self._card_miss_streak.get(hw_key, 0)) + 1
 
                 with self._lock:
+                    if run_id != self._run_id or stop_ev.is_set():
+                        return
                     self._throttled_cards = round_throttled
                     self._ineligible_skipped = round_ineligible
 
-                if attempted_this_round == 0 and round_ineligible:
+                if attempted_this_round == 0 and round_ineligible and not round_throttled:
                     inelig_list = ", ".join(round_ineligible[:6])
                     err_summary = (
                         f"目标规格全部无分配资格（Public API runtimespecs ineligible）：{inelig_list}。"
@@ -1813,10 +2142,10 @@ class SniperQueueManager:
                         self._running = False
                         self._next_attempt_at = ""
                         self._backoff_seconds = 0
-                        self._last_error = err_summary[:260]
+                        self._last_error = scrub_secrets(err_summary, use_cache_only=True)[:260]
                         self._status_text = f"已自动停止：目标规格均无分配资格（{inelig_list}）"
                     self._push_log(err_summary, "warn")
-                    self._save_state()
+                    self._save_state(expected_run_id=run_id)
                     self._notify_fn("ColabHub 抢卡已停止（无规格资格）", err_summary[:180])
                     return
 
@@ -1877,7 +2206,7 @@ class SniperQueueManager:
                     )
                     next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
                     self._next_attempt_at = next_dt.isoformat()
-                    self._last_error = err_summary[:260]
+                    self._last_error = scrub_secrets(err_summary, use_cache_only=True)[:260]
                     phase_tag = (
                         f" · {op_after['label_zh']}"
                         if (op_after is not None and eff_off_peak_mode != "off")
@@ -1915,12 +2244,12 @@ class SniperQueueManager:
                         attempt=attempt_no,
                         account=single_acct,
                     )
-                self._save_state()
+                self._save_state(expected_run_id=run_id)
                 w = self._wait_interruptible(stop_ev, float(wait_sec))
                 if w == "stop":
                     return
                 if w == "yield":
-                    self._save_state()
+                    self._save_state(expected_run_id=run_id)
                     with self._lock:
                         if run_id == self._run_id:
                             self._running = False

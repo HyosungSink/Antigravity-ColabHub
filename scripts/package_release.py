@@ -61,6 +61,13 @@ def _check_versions(expected_version: str, expect_tag: str | None = None) -> Non
             f"Version mismatch: plugin.json={expected_version} vs extension/manifest.json={ext_manifest.get('version')}"
         )
 
+    bg_js = (ROOT / "extension" / "background.js").read_text(encoding="utf-8")
+    m_bg = re.search(r'^const\s+EXT_VERSION\s*=\s*"([^"]+)"\s*;', bg_js, flags=re.M)
+    if not m_bg or m_bg.group(1) != expected_version:
+        raise RuntimeError(
+            f"Version mismatch: plugin.json={expected_version} vs extension/background.js EXT_VERSION={m_bg.group(1) if m_bg else 'missing'}"
+        )
+
     ui_pkg = json.loads((ROOT / "ui" / "package.json").read_text(encoding="utf-8"))
     if ui_pkg.get("version") != expected_version:
         raise RuntimeError(
@@ -81,6 +88,17 @@ def _check_versions(expected_version: str, expect_tag: str | None = None) -> Non
     if not m_py or m_py.group(1) != expected_version:
         raise RuntimeError(
             f"Version mismatch: plugin.json={expected_version} vs server/pyproject.toml={m_py.group(1) if m_py else 'missing'}"
+        )
+
+    uv_lock_txt = (ROOT / "server" / "uv.lock").read_text(encoding="utf-8")
+    m_uv = re.search(
+        r'^\[\[package\]\]\s*\nname\s*=\s*"antigravity-colabhub"\s*\nversion\s*=\s*"([^"]+)"',
+        uv_lock_txt,
+        flags=re.M,
+    )
+    if not m_uv or m_uv.group(1) != expected_version:
+        raise RuntimeError(
+            f"Version mismatch: plugin.json={expected_version} vs server/uv.lock={m_uv.group(1) if m_uv else 'missing'}"
         )
 
     docs_pkg = json.loads((ROOT / "docs" / "package.json").read_text(encoding="utf-8"))

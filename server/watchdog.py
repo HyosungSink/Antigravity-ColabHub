@@ -33,6 +33,7 @@ from typing import Any, Callable, Optional
 
 from gpu_leases import GpuLeaseManager
 from keepalive import append_hub_log
+from notifications import send_macos_notification
 from settings import (
     DEFAULT_KEEP_DEST_DIR,
     atomic_write_json,
@@ -346,17 +347,57 @@ def is_in_quiet_hours_vm(now_epoch: float, state: dict) -> bool:
     return cur_m >= start_m or cur_m < end_m
 
 
+def _check_shutdown_cancelled(reason: str, init_cancel_seq: int) -> bool:
+    fresh = load_state()
+    if not fresh or not fresh.get("enabled", True):
+        log("Pre-shutdown cancelled: watchdog disabled")
+        return True
+    if int(fresh.get("cancel_seq") or 0) > init_cancel_seq:
+        log("Pre-shutdown cancelled by user cancel_seq")
+        return True
+    if reason == "max_runtime_deadline":
+        new_dl = float(fresh.get("deadline_epoch") or 0)
+        if new_dl <= 0 or new_dl > time.time() + 10:
+            log("Pre-shutdown cancelled: deadline extended")
+            return True
+    if reason == "quiet_hours":
+        if not fresh.get("quiet_hours_enabled"):
+            log("Pre-shutdown cancelled: quiet hours disabled")
+            return True
+        if float(fresh.get("snooze_quiet_until") or 0) > time.time():
+            log("Pre-shutdown cancelled: quiet hours snoozed")
+            return True
+    return False
+
+
 def wait_pre_shutdown_grace(reason: str, state: dict, grace_sec: int = 60) -> bool:
     """Write warning.json and wait up to 60s so user can cancel shutdown via updated state.json."""
     warn_path = BASE_DIR / "warning.json"
     init_cancel_seq = int(state.get("cancel_seq") or 0)
-    shutdown_at = time.time() + max(0, int(grace_sec))
-    log(f"PRE-SHUTDOWN WARNING ({grace_sec}s buffer): reason={reason}")
+    cur_dl = float(state.get("deadline_epoch") or 0)
+
+    already_warned = False
+    if warn_path.is_file():
+        try:
+            prev_w = json.loads(warn_path.read_text(encoding="utf-8"))
+            if isinstance(prev_w, dict) and prev_w.get("reason") == reason:
+                if reason != "max_runtime_deadline" or abs(float(prev_w.get("deadline_epoch") or 0) - cur_dl) < 1.0:
+                    already_warned = True
+        except Exception:
+            pass
+
+    eff_grace = max(0, int(grace_sec))
+    if eff_grace == 0 and not already_warned:
+        eff_grace = min(max(1, int(state.get("pre_shutdown_grace_sec") or 60)), 60)
+
+    shutdown_at = time.time() + eff_grace
+    log(f"PRE-SHUTDOWN WARNING ({eff_grace}s buffer): reason={reason}")
     try:
         warn_path.write_text(
             json.dumps(
                 {
                     "reason": reason,
+                    "deadline_epoch": cur_dl,
                     "shutdown_at": shutdown_at,
                     "warned_at": datetime.now(timezone.utc).isoformat(),
                 },
@@ -366,32 +407,23 @@ def wait_pre_shutdown_grace(reason: str, state: dict, grace_sec: int = 60) -> bo
         )
     except OSError:
         pass
+
+    # Always reload state.json at least once even if eff_grace == 0
+    if _check_shutdown_cancelled(reason, init_cancel_seq):
+        warn_path.unlink(missing_ok=True)
+        return False
+
     while time.time() < shutdown_at:
-        time.sleep(2)
-        fresh = load_state()
-        if not fresh or not fresh.get("enabled", True):
-            log("Pre-shutdown cancelled: watchdog disabled")
+        time.sleep(min(2, max(0.05, shutdown_at - time.time())))
+        if _check_shutdown_cancelled(reason, init_cancel_seq):
             warn_path.unlink(missing_ok=True)
             return False
-        if int(fresh.get("cancel_seq") or 0) > init_cancel_seq:
-            log("Pre-shutdown cancelled by user cancel_seq")
-            warn_path.unlink(missing_ok=True)
-            return False
-        if reason == "max_runtime_deadline":
-            new_dl = float(fresh.get("deadline_epoch") or 0)
-            if new_dl <= 0 or new_dl > time.time() + 10:
-                log("Pre-shutdown cancelled: deadline extended")
-                warn_path.unlink(missing_ok=True)
-                return False
-        if reason == "quiet_hours":
-            if not fresh.get("quiet_hours_enabled"):
-                log("Pre-shutdown cancelled: quiet hours disabled")
-                warn_path.unlink(missing_ok=True)
-                return False
-            if float(fresh.get("snooze_quiet_until") or 0) > time.time():
-                log("Pre-shutdown cancelled: quiet hours snoozed")
-                warn_path.unlink(missing_ok=True)
-                return False
+
+    # Final state.json reload right before self-destruct so last-moment cancels/extends are honored
+    if _check_shutdown_cancelled(reason, init_cancel_seq):
+        warn_path.unlink(missing_ok=True)
+        return False
+
     warn_path.unlink(missing_ok=True)
     return True
 
@@ -413,9 +445,10 @@ def main() -> None:
         deadline = float(state.get("deadline_epoch") or 0)
         if deadline > 0 and now >= (deadline - 60):
             rem = max(0, int(deadline - now))
-            if wait_pre_shutdown_grace("max_runtime_deadline", state, grace_sec=max(rem, 0)):
-                trigger_self_destruct("max_runtime_deadline", load_state() or state)
-                return
+            if wait_pre_shutdown_grace("max_runtime_deadline", state, grace_sec=rem):
+                if not _check_shutdown_cancelled("max_runtime_deadline", int(state.get("cancel_seq") or 0)):
+                    trigger_self_destruct("max_runtime_deadline", load_state() or state)
+                    return
             last_active = time.time()
             continue
 
@@ -465,23 +498,7 @@ if __name__ == "__main__":
 
 
 def _send_macos_notification(title: str, body: str) -> None:
-    if sys.platform != "darwin":
-        return
-    try:
-        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
-        proc = subprocess.Popen(
-            [
-                "osascript",
-                "-e",
-                f'display notification "{safe_body}" with title "{safe_title}" sound name "Basso"',
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        threading.Thread(target=proc.wait, name="colabhub-notify-reap", daemon=True).start()
-    except Exception:
-        pass
+    send_macos_notification(title, body, sound="Basso")
 
 
 def normalize_keep_paths(raw: Any) -> list[str]:
@@ -1514,6 +1531,7 @@ class WatchdogManager:
                             "spending_cap_cu": eff_cap,
                             "keep_paths": keep_paths,
                             "keep_dest_dir": keep_dest,
+                            "keep_local_dir": keep_local,
                         }
                     if wd_view is not None:
                         wd_view["session_spent_cu"] = spent_cu
@@ -1637,6 +1655,7 @@ class WatchdogManager:
                                 "spending_cap_cu": eff_cap,
                                 "keep_paths": keep_paths,
                                 "keep_dest_dir": keep_dest,
+                                "keep_local_dir": keep_local,
                                 "session_spent_cu": spent_cu,
                             }
                         wd_view["warning_countdown_sec"] = warn_entry["remaining_sec"]

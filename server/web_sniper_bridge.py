@@ -50,12 +50,15 @@ from auth_adapter import (
 )
 from engine_utils import build_colab_web_url, hardware_label
 from keepalive import append_hub_log, mark_endpoint_active
+from secrets_vault import scrub_secrets
 from settings import (
     PLUGIN_ROOT,
     atomic_write_json,
     get_active_account_id,
     get_data_dir,
     load_settings,
+    lookup_endpoint_by_runtime_name,
+    lookup_runtime_name,
     resolve_account_id,
     update_settings,
 )
@@ -100,8 +103,59 @@ _ALLOWED_PAIR_ORIGIN_RE = re.compile(
     r")$",
     flags=re.I,
 )
+_WEBHOOK_TOKEN_PATH_RE = re.compile(r"/webhook/[^/\s\"']+")
 PAIR_NONCE_TTL_SEC = 300.0
 MAX_PENDING_PAIR_NONCES = 16
+
+
+def _expand_endpoint_ids(
+    ep: str, runtime_name: str = "", account_id: str = ""
+) -> set[str]:
+    """Expand an endpoint / runtime_name into all equivalent dual-key IDs (Tunnel endpoint + Public API runtime_name)."""
+    ids: set[str] = set()
+    clean_ep = (ep or "").strip()
+    clean_rn = (runtime_name or "").strip().lstrip("/")
+    aid = (account_id or "").strip() or None
+
+    def _add_rn_forms(raw_rn: str) -> None:
+        r = (raw_rn or "").strip().lstrip("/")
+        if not r:
+            return
+        if r.startswith("runtimes/"):
+            ids.add(r)
+            stripped = r.removeprefix("runtimes/").strip()
+            if stripped:
+                ids.add(stripped)
+        else:
+            ids.add(r)
+            ids.add(f"runtimes/{r}")
+
+    if clean_ep:
+        ids.add(clean_ep)
+        if clean_ep.startswith("runtimes/"):
+            stripped = clean_ep.removeprefix("runtimes/").strip()
+            if stripped:
+                ids.add(stripped)
+    if clean_rn:
+        _add_rn_forms(clean_rn)
+
+    # Forward lookup: endpoint -> runtime_name
+    for cand in list(ids):
+        if not cand.startswith("runtimes/"):
+            found_rn = lookup_runtime_name(cand, account_id=aid)
+            if found_rn:
+                _add_rn_forms(found_rn)
+
+    # Reverse lookup: runtime_name (or stripped runtime ID) -> endpoint
+    for cand in list(ids):
+        found_ep = lookup_endpoint_by_runtime_name(cand, account_id=aid)
+        if found_ep:
+            ids.add(found_ep)
+            found_rn2 = lookup_runtime_name(found_ep, account_id=aid)
+            if found_rn2:
+                _add_rn_forms(found_rn2)
+
+    return ids
 
 
 def _default_open_chrome_url(url: str, background: bool = False) -> bool:
@@ -191,6 +245,25 @@ def mask_token(token: str) -> str:
     return f"{raw[:4]}...{raw[-4:]}"
 
 
+def _read_bridge_credentials_readonly(
+    *, preferred_port: Optional[int] = None
+) -> tuple[str, int]:
+    """Read existing loopback bridge token and port from settings.json without creating or mutating disk."""
+    settings = load_settings()
+    token = str(settings.get("web_bridge_token") or "").strip()
+    port_raw = settings.get("web_bridge_port")
+    port = (
+        int(preferred_port)
+        if preferred_port is not None
+        else (
+            int(port_raw)
+            if isinstance(port_raw, int) and 1024 <= port_raw <= 65535
+            else DEFAULT_WEB_BRIDGE_PORT
+        )
+    )
+    return token, port
+
+
 def ensure_bridge_credentials(
     *, rotate: bool = False, preferred_port: Optional[int] = None
 ) -> tuple[str, int]:
@@ -272,6 +345,7 @@ class LocalWebBridgeServer:
     ) -> None:
         self._manager = manager
         self._token_lock = threading.RLock()
+        self._lifecycle_lock = threading.Lock()
         self._token = token
         self._pair_nonces: dict[str, tuple[float, bool]] = {}
         self._preferred_port = preferred_port
@@ -351,189 +425,211 @@ class LocalWebBridgeServer:
         }
 
     def start(self) -> int:
-        if self.running:
-            return self._port
+        with self._lifecycle_lock:
+            if self.running:
+                return self._port
 
-        bridge = self
+            bridge = self
 
-        class Handler(BaseHTTPRequestHandler):
-            protocol_version = "HTTP/1.1"
+            class Handler(BaseHTTPRequestHandler):
+                protocol_version = "HTTP/1.1"
+                timeout = 10
 
-            def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
-                logger.debug("web-bridge: " + format, *args)
+                def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
+                    try:
+                        rendered = format % args if args else str(format)
+                    except Exception:
+                        rendered = f"{format} {args}"
+                    redacted = _WEBHOOK_TOKEN_PATH_RE.sub("/webhook/***", rendered)
+                    redacted = scrub_secrets(redacted, use_cache_only=True)
+                    logger.debug("web-bridge: %s", redacted)
 
-            def _apply_cors(self) -> None:
-                origin = (self.headers.get("Origin") or "").strip()
-                if origin and _ALLOWED_ORIGIN_RE.match(origin):
-                    self.send_header("Access-Control-Allow-Origin", origin)
-                    self.send_header("Vary", "Origin")
-                    self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-                    self.send_header(
-                        "Access-Control-Allow-Headers",
-                        "Content-Type, Authorization, X-ColabHub-Token, X-ColabHub-Extension",
-                    )
-                    self.send_header("Access-Control-Allow-Private-Network", "true")
-                    self.send_header("Access-Control-Max-Age", "600")
+                def _apply_cors(self) -> None:
+                    origin = (self.headers.get("Origin") or "").strip()
+                    if origin and _ALLOWED_ORIGIN_RE.match(origin):
+                        self.send_header("Access-Control-Allow-Origin", origin)
+                        self.send_header("Vary", "Origin")
+                        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+                        self.send_header(
+                            "Access-Control-Allow-Headers",
+                            "Content-Type, Authorization, X-ColabHub-Token, X-ColabHub-Extension",
+                        )
+                        self.send_header("Access-Control-Allow-Private-Network", "true")
+                        self.send_header("Access-Control-Max-Age", "600")
 
-            def _send_json(self, status: int, payload: dict[str, Any]) -> None:
-                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-                self.send_response(status)
-                self._apply_cors()
-                self.send_header("Content-Type", "application/json; charset=utf-8")
-                self.send_header("Content-Length", str(len(body)))
-                self.send_header("Cache-Control", "no-store")
-                self.end_headers()
-                self.wfile.write(body)
-
-            def _extract_token(self, parsed_path: str) -> tuple[str, str]:
-                """Return (normalized_route, provided_token). Never accepts ?token= query strings."""
-                path_tok = ""
-                route = parsed_path.rstrip("/") or "/"
-                if route.startswith("/webhook/"):
-                    path_tok = route[len("/webhook/") :].strip("/")
-                    route = "/webhook"
-                auth_hdr = (self.headers.get("Authorization") or "").strip()
-                bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
-                hdr_tok = (self.headers.get("X-ColabHub-Token") or "").strip()
-                return route, (path_tok or bearer or hdr_tok)
-
-            def _read_body_dict(self) -> Optional[dict[str, Any]]:
-                cl_raw = self.headers.get("Content-Length")
-                if not cl_raw:
-                    return {}
-                try:
-                    length = int(cl_raw)
-                except ValueError:
-                    return None
-                if length < 0 or length > MAX_WEBHOOK_BODY_BYTES:
-                    return None
-                if length == 0:
-                    return {}
-                raw = self.rfile.read(length)
-                text = raw.decode("utf-8", errors="replace").strip()
-                if not text:
-                    return {}
-                try:
-                    parsed = json.loads(text)
-                    return parsed if isinstance(parsed, dict) else {"value": parsed}
-                except json.JSONDecodeError:
-                    return {"raw_text": text[:1000]}
-
-            def do_OPTIONS(self) -> None:  # noqa: N802
-                self.send_response(204)
-                self._apply_cors()
-                self.send_header("Content-Length", "0")
-                self.end_headers()
-
-            def do_GET(self) -> None:  # noqa: N802
-                parsed = urlparse(self.path)
-                route, tok = self._extract_token(parsed.path)
-                if route == "/health":
-                    self._send_json(
-                        200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.7"},
-                    )
-                    return
-                if route == "/pair":
-                    body = _render_pair_page_html(str(EXTENSION_DIR), bridge.base_url)
-                    self.send_response(200)
-                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                def _send_json(self, status: int, payload: dict[str, Any]) -> None:
+                    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+                    self.close_connection = True
+                    self.send_response(status)
+                    self._apply_cors()
+                    self.send_header("Content-Type", "application/json; charset=utf-8")
                     self.send_header("Content-Length", str(len(body)))
                     self.send_header("Cache-Control", "no-store")
-                    self.send_header("X-Frame-Options", "DENY")
+                    self.send_header("Connection", "close")
                     self.end_headers()
                     self.wfile.write(body)
-                    return
-                if not bridge.verify_token(tok):
-                    self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
-                    return
-                if route == "/api/state":
-                    self._send_json(200, bridge._manager.get_extension_state())
-                    return
-                self._send_json(404, {"ok": False, "error": "Not found"})
 
-            def do_POST(self) -> None:  # noqa: N802
-                parsed = urlparse(self.path)
-                route, tok = self._extract_token(parsed.path)
-                if route == "/api/pair":
-                    origin = (self.headers.get("Origin") or "").strip()
-                    if origin and not _ALLOWED_PAIR_ORIGIN_RE.match(origin):
-                        self._send_json(403, {"ok": False, "error": "Forbidden origin for pairing"})
+                def _extract_token(self, parsed_path: str) -> tuple[str, str]:
+                    """Return (normalized_route, provided_token). Never accepts ?token= query strings."""
+                    path_tok = ""
+                    route = parsed_path.rstrip("/") or "/"
+                    if route.startswith("/webhook/"):
+                        path_tok = route[len("/webhook/") :].strip("/")
+                        route = "/webhook"
+                    auth_hdr = (self.headers.get("Authorization") or "").strip()
+                    bearer = auth_hdr[7:].strip() if auth_hdr.lower().startswith("bearer ") else ""
+                    hdr_tok = (self.headers.get("X-ColabHub-Token") or "").strip()
+                    return route, (path_tok or bearer or hdr_tok)
+
+                def _read_body_dict(self) -> Optional[dict[str, Any]]:
+                    cl_raw = self.headers.get("Content-Length")
+                    if not cl_raw:
+                        return {}
+                    try:
+                        length = int(cl_raw)
+                    except ValueError:
+                        return None
+                    if length < 0 or length > MAX_WEBHOOK_BODY_BYTES:
+                        return None
+                    if length == 0:
+                        return {}
+                    raw = self.rfile.read(length)
+                    text = raw.decode("utf-8", errors="replace").strip()
+                    if not text:
+                        return {}
+                    try:
+                        parsed = json.loads(text)
+                        return parsed if isinstance(parsed, dict) else {"value": parsed}
+                    except json.JSONDecodeError:
+                        return {"raw_text": text[:1000]}
+
+                def do_OPTIONS(self) -> None:  # noqa: N802
+                    self.close_connection = True
+                    self.send_response(204)
+                    self._apply_cors()
+                    self.send_header("Content-Length", "0")
+                    self.send_header("Connection", "close")
+                    self.end_headers()
+
+                def do_GET(self) -> None:  # noqa: N802
+                    parsed = urlparse(self.path)
+                    route, tok = self._extract_token(parsed.path)
+                    if route == "/health":
+                        self._send_json(
+                            200,
+                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.8"},
+                        )
                         return
-                    if (self.headers.get("X-ColabHub-Extension") or "").strip() != "1":
-                        self._send_json(403, {"ok": False, "error": "Missing extension pairing header"})
+                    if route == "/pair":
+                        body = _render_pair_page_html(str(EXTENSION_DIR), bridge.base_url)
+                        self.close_connection = True
+                        self.send_response(200)
+                        self.send_header("Content-Type", "text/html; charset=utf-8")
+                        self.send_header("Content-Length", str(len(body)))
+                        self.send_header("Cache-Control", "no-store")
+                        self.send_header("X-Frame-Options", "DENY")
+                        self.send_header("Connection", "close")
+                        self.end_headers()
+                        self.wfile.write(body)
+                        return
+                    if not bridge.verify_token(tok):
+                        self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
+                        return
+                    if route == "/api/state":
+                        self._send_json(200, bridge._manager.get_extension_state())
+                        return
+                    self._send_json(404, {"ok": False, "error": "Not found"})
+
+                def do_POST(self) -> None:  # noqa: N802
+                    parsed = urlparse(self.path)
+                    route, tok = self._extract_token(parsed.path)
+                    if route == "/api/pair":
+                        origin = (self.headers.get("Origin") or "").strip()
+                        if origin and not _ALLOWED_PAIR_ORIGIN_RE.match(origin):
+                            self._send_json(403, {"ok": False, "error": "Forbidden origin for pairing"})
+                            return
+                        if (self.headers.get("X-ColabHub-Extension") or "").strip() != "1":
+                            self._send_json(403, {"ok": False, "error": "Missing extension pairing header"})
+                            return
+                        payload = self._read_body_dict()
+                        if payload is None:
+                            self._send_json(413, {"ok": False, "error": "Payload too large or invalid"})
+                            return
+                        redeemed = bridge.redeem_pair_nonce(str(payload.get("nonce") or ""))
+                        if redeemed is None:
+                            self._send_json(
+                                401,
+                                {"ok": False, "error": "配对凭证无效或已过期，请在 ColabHub 面板重新点击一键连接"},
+                            )
+                            return
+                        redeemed["state"] = bridge._manager.get_extension_state()
+                        bridge._manager.on_extension_paired(payload)
+                        self._send_json(200, redeemed)
+                        return
+                    if not bridge.verify_token(tok):
+                        self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
                         return
                     payload = self._read_body_dict()
                     if payload is None:
                         self._send_json(413, {"ok": False, "error": "Payload too large or invalid"})
                         return
-                    redeemed = bridge.redeem_pair_nonce(str(payload.get("nonce") or ""))
-                    if redeemed is None:
-                        self._send_json(
-                            401,
-                            {"ok": False, "error": "配对凭证无效或已过期，请在 ColabHub 面板重新点击一键连接"},
-                        )
+                    if route == "/webhook":
+                        res = bridge._manager.on_webhook(payload)
+                        self._send_json(200, res)
                         return
-                    redeemed["state"] = bridge._manager.get_extension_state()
-                    bridge._manager.on_extension_paired(payload)
-                    self._send_json(200, redeemed)
-                    return
-                if not bridge.verify_token(tok):
-                    self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
-                    return
-                payload = self._read_body_dict()
-                if payload is None:
-                    self._send_json(413, {"ok": False, "error": "Payload too large or invalid"})
-                    return
-                if route == "/webhook":
-                    res = bridge._manager.on_webhook(payload)
-                    self._send_json(200, res)
-                    return
-                if route == "/api/heartbeat":
-                    res = bridge._manager.on_extension_heartbeat(payload)
-                    self._send_json(200, res)
-                    return
-                if route == "/api/acquired":
-                    res = bridge._manager.on_extension_acquired(payload)
-                    self._send_json(200, res)
-                    return
-                if route == "/api/pause_human":
-                    res = bridge._manager.on_extension_pause_human(payload)
-                    self._send_json(200, res)
-                    return
-                if route == "/api/resume":
-                    res = bridge._manager.resume_after_human()
-                    self._send_json(200, res)
-                    return
-                self._send_json(404, {"ok": False, "error": "Not found"})
+                    if route == "/api/heartbeat":
+                        res = bridge._manager.on_extension_heartbeat(payload)
+                        self._send_json(200, res)
+                        return
+                    if route == "/api/acquired":
+                        res = bridge._manager.on_extension_acquired(payload)
+                        self._send_json(200, res)
+                        return
+                    if route == "/api/pause_human":
+                        res = bridge._manager.on_extension_pause_human(payload)
+                        self._send_json(200, res)
+                        return
+                    if route == "/api/resume":
+                        res = bridge._manager.resume_after_human()
+                        self._send_json(200, res)
+                        return
+                    self._send_json(404, {"ok": False, "error": "Not found"})
 
-        try:
-            srv = _BridgeHTTPServer(("127.0.0.1", self._preferred_port), Handler)
-        except OSError:
-            srv = _BridgeHTTPServer(("127.0.0.1", 0), Handler)
+            try:
+                srv = _BridgeHTTPServer(("127.0.0.1", self._preferred_port), Handler)
+            except OSError:
+                srv = _BridgeHTTPServer(("127.0.0.1", 0), Handler)
 
-        self._server = srv
-        self._port = int(srv.server_address[1])
-        self._thread = threading.Thread(
-            target=srv.serve_forever,
-            kwargs={"poll_interval": 0.3},
-            name=f"colabhub-web-bridge-{self._port}",
-            daemon=True,
-        )
-        self._thread.start()
-        logger.info("Local Web Sniper bridge listening on http://127.0.0.1:%d", self._port)
-        return self._port
+            self._server = srv
+            self._port = int(srv.server_address[1])
+            self._thread = threading.Thread(
+                target=srv.serve_forever,
+                kwargs={"poll_interval": 0.3},
+                name=f"colabhub-web-bridge-{self._port}",
+                daemon=True,
+            )
+            self._thread.start()
+            logger.info("Local Web Sniper bridge listening on http://127.0.0.1:%d", self._port)
+            return self._port
 
     def stop(self) -> None:
-        srv = self._server
-        self._server = None
-        self._port = 0
-        if srv is not None:
-            try:
-                srv.shutdown()
-                srv.server_close()
-            except Exception:
-                pass
+        with self._lifecycle_lock:
+            srv = self._server
+            thread = self._thread
+            self._server = None
+            self._thread = None
+            self._port = 0
+            if srv is not None:
+                try:
+                    srv.shutdown()
+                    srv.server_close()
+                except Exception:
+                    pass
+            if thread is not None and thread.is_alive():
+                try:
+                    thread.join(timeout=2.0)
+                except Exception:
+                    pass
 
 
 class WebSniperManager:
@@ -625,13 +721,17 @@ class WebSniperManager:
         self._backend_downgraded_hardwares: list[str] = []
         self._backend_has_new_gpu: bool = False
 
-        token, port = ensure_bridge_credentials(preferred_port=preferred_port)
-        self._bridge = LocalWebBridgeServer(self, token=token, preferred_port=port)
+        self._preferred_port = preferred_port
         if auto_start_bridge:
+            token, port = ensure_bridge_credentials(preferred_port=preferred_port)
+            self._bridge = LocalWebBridgeServer(self, token=token, preferred_port=port)
             try:
                 self._bridge.start()
             except Exception as exc:
                 logger.warning("Failed starting local Web Sniper bridge: %s", exc)
+        else:
+            token, port = _read_bridge_credentials_readonly(preferred_port=preferred_port)
+            self._bridge = LocalWebBridgeServer(self, token=token, preferred_port=port)
 
     def _state_file_path(self) -> Path:
         return get_data_dir() / "web_sniper_state.json"
@@ -707,7 +807,7 @@ class WebSniperManager:
             self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
             self._downgrade_releases = max(0, int(raw.get("downgrade_releases") or 0))
             self._status_text = str(raw.get("status_text") or self._status_text)
-            self._last_error = str(raw.get("last_error") or "")
+            self._last_error = scrub_secrets(str(raw.get("last_error") or ""), use_cache_only=True)
             self._adopted_runtime = (
                 dict(raw["adopted_runtime"]) if isinstance(raw.get("adopted_runtime"), dict) else None
             )
@@ -836,7 +936,18 @@ class WebSniperManager:
         if drive_mount_manager is not None:
             self._drive_mount_manager = drive_mount_manager
 
+    def _ensure_bridge_token_initialized(self) -> str:
+        tok = self._bridge.token
+        if tok:
+            return tok
+        token, port = ensure_bridge_credentials(preferred_port=self._preferred_port)
+        self._bridge.set_token(token)
+        if not self._bridge.running:
+            self._bridge._preferred_port = port
+        return token
+
     def ensure_bridge_running(self) -> int:
+        self._ensure_bridge_token_initialized()
         if not self._bridge.running:
             return self._bridge.start()
         return self._bridge.port
@@ -860,6 +971,7 @@ class WebSniperManager:
         attempt: Optional[int] = None,
         account: str = "",
     ) -> None:
+        safe_message = scrub_secrets(str(message or ""), use_cache_only=True)
         now_local = datetime.now().astimezone()
         ts = now_local.strftime("%H:%M:%S")
         date_str = now_local.strftime("%Y-%m-%d")
@@ -876,14 +988,14 @@ class WebSniperManager:
             eff_acct = (account or self._account_label or "").strip()
             eff_attempt = attempt if attempt is not None else (self._ext_attempt if self._ext_attempt > 0 else None)
             primary_hw = eff_hws[0] if eff_hws else ""
-            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": message}
+            row: dict[str, Any] = {"time": ts, "date": date_str, "level": level, "message": safe_message}
             if primary_hw:
                 row["hardware"] = primary_hw
             self._logs.insert(0, row)
             del self._logs[MAX_WEB_SNIPER_LOGS:]
         try:
             append_sniper_log(
-                message,
+                safe_message,
                 level=level,
                 mode="web",
                 hardware=hardware,
@@ -894,7 +1006,7 @@ class WebSniperManager:
             )
         except Exception as exc:
             logger.debug("Skipping web sniper_logs append: %s", exc)
-        append_hub_log(level, "web_sniper", message)
+        append_hub_log(level, "web_sniper", safe_message)
 
     def _resolve_account(self, account: str = "") -> tuple[str, str]:
         settings = load_settings()
@@ -909,7 +1021,7 @@ class WebSniperManager:
 
     def reload_credentials_from_settings(self) -> None:
         """Reload bridge token/port after set_data_dir() is configured in server.main()."""
-        token, port = ensure_bridge_credentials()
+        token, port = ensure_bridge_credentials(preferred_port=self._preferred_port)
         self._bridge.set_token(token)
         if not self._bridge.running:
             self._bridge._preferred_port = port
@@ -920,12 +1032,17 @@ class WebSniperManager:
         if not ep:
             return
         with self._lock:
-            self._baseline_endpoints.discard(ep)
-            self._rejected_endpoints.discard(ep)
+            aid = self._account_id
+            expanded = _expand_endpoint_ids(ep, account_id=aid)
+            self._baseline_endpoints -= expanded
+            self._rejected_endpoints -= expanded
             self._backend_cache_mono = 0.0
-            if self._adopted_runtime and self._adopted_runtime.get("endpoint") == ep:
-                self._adopted_runtime = None
-                self._acquired_in_watch = False
+            if self._adopted_runtime:
+                ad_ep = str(self._adopted_runtime.get("endpoint") or "")
+                ad_rn = str(self._adopted_runtime.get("runtime_name") or "")
+                if (ad_ep and ad_ep in expanded) or (ad_rn and ad_rn in expanded):
+                    self._adopted_runtime = None
+                    self._acquired_in_watch = False
 
     def get_bridge_credentials(self) -> dict[str, Any]:
         """Return full loopback bridge credentials (intended ONLY for App-Only UI tools)."""
@@ -945,8 +1062,10 @@ class WebSniperManager:
             }
 
     def rotate_token(self, *, include_secrets: bool = False) -> dict[str, Any]:
-        new_token, _ = ensure_bridge_credentials(rotate=True)
+        new_token, port = ensure_bridge_credentials(rotate=True, preferred_port=self._preferred_port)
         self._bridge.set_token(new_token)
+        if not self._bridge.running:
+            self._bridge._preferred_port = port
         self._push_log("已轮换本地 Web 桥接鉴权 Token，旧 Webhook URL 已立即失效", "warn")
         return {"ok": True, **self.get_status(include_secrets=include_secrets)}
 
@@ -1045,14 +1164,17 @@ class WebSniperManager:
         eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
         aid, alabel = self._resolve_account(account)
 
-        # Snapshot existing endpoints so pre-existing runtimes are not mistakenly re-adopted.
+        # Snapshot existing endpoints (with dual-key expansion) so pre-existing runtimes are not mistakenly re-adopted.
         # Fail closed if list_assignments fails so we never silently treat existing VMs as new.
         existing = self._list_assignments_fn(aid)
         if existing is None:
             raise RuntimeError("查询云端存量实例失败，无法安全建立基线，请检查网络连接或账号授权后重试")
-        baseline = {
-            str(a.endpoint) for a in existing if getattr(a, "endpoint", None)
-        }
+        baseline: set[str] = set()
+        for a in existing:
+            ep = str(getattr(a, "endpoint", "") or "").strip()
+            rn = str(getattr(a, "runtime_name", "") or "").strip()
+            if ep or rn:
+                baseline.update(_expand_endpoint_ids(ep, rn, account_id=aid))
 
         wd_preset: dict[str, Any] = {}
         if max_runtime_minutes is not None and int(max_runtime_minutes) > 0:
@@ -1126,7 +1248,7 @@ class WebSniperManager:
             self._status_text = (
                 f"已预约网页抢卡接管（{sched_dt.astimezone().strftime('%H:%M:%S')} 开始 · {chain_label}）"
                 if sched_dt
-                else f"网页抢卡接管监听中（目标 {chain_label} · 账号 {alabel} · 已过滤 {len(baseline)} 台存量实例）"
+                else f"网页抢卡接管监听中（目标 {chain_label} · 账号 {alabel} · 已过滤 {len(existing)} 台存量实例）"
             )
             self._start_params = {
                 "accelerator": targets[0]["accelerator"],
@@ -1222,14 +1344,36 @@ class WebSniperManager:
 
         Returns `(adopted_info_or_none, rejected_for_vram)`.
         """
-        ep = str(getattr(assignment, "endpoint", ""))
+        ep = str(getattr(assignment, "endpoint", "") or "").strip()
+        rn = str(getattr(assignment, "runtime_name", "") or "").strip()
+        ep_ids = _expand_endpoint_ids(ep, rn, account_id=account_id)
         with self._lock:
-            if ep and ep in self._adopting_endpoints:
+            if ep_ids and any(
+                (_expand_endpoint_ids(active_ep, account_id=account_id) & ep_ids)
+                for active_ep in self._adopting_endpoints
+            ):
                 self._push_log(f"实例 {ep} 正在接管中，跳过重复并发触发", "info")
                 return None, False
             if ep:
                 self._adopting_endpoints.add(ep)
         try:
+            # Check BEFORE adopt_web_assignment whether this endpoint is already managed in StateStore
+            was_already_managed = False
+            try:
+                store_fn = getattr(self._engine, "_state_store", None)
+                if callable(store_fn):
+                    store = store_fn(account_id)
+                    sessions = store.list() if hasattr(store, "list") else {}
+                    if isinstance(sessions, dict):
+                        for existing_sess in sessions.values():
+                            s_ep = str(getattr(existing_sess, "endpoint", "") or "").strip()
+                            s_rn = str(getattr(existing_sess, "runtime_name", "") or "").strip()
+                            if _expand_endpoint_ids(s_ep, s_rn, account_id=account_id) & ep_ids:
+                                was_already_managed = True
+                                break
+            except Exception:
+                pass
+
             hw = hardware_label(getattr(getattr(assignment, "accelerator", None), "value", "CPU"))
             self._push_log(
                 f"发现网页端新实例 {hw} ({ep})（触发来源：{source}），开始自动接管与硬件验收…",
@@ -1250,13 +1394,40 @@ class WebSniperManager:
                 if isinstance(raw_v, (int, float)) and raw_v > 0:
                     vram_gb = float(raw_v)
 
+            def _is_leased_now() -> bool:
+                try:
+                    from gpu_leases import GpuLeaseManager
+
+                    leases = GpuLeaseManager().list_leases(
+                        account_id=account_id, filter_by_account=True
+                    )
+                    if isinstance(leases, dict):
+                        check_ids = ep_ids | _expand_endpoint_ids(
+                            str(getattr(sess, "endpoint", "") or ""),
+                            str(getattr(sess, "runtime_name", "") or rn),
+                            account_id=account_id,
+                        )
+                        for lep, lentry in leases.items():
+                            lrn = (
+                                str(lentry.get("runtime_name") or "")
+                                if isinstance(lentry, dict)
+                                else ""
+                            )
+                            if _expand_endpoint_ids(str(lep or ""), lrn, account_id=account_id) & check_ids:
+                                return True
+                except Exception:
+                    pass
+                return False
+
             vram_warning = ""
             if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
                 actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
-                if auto_reject_low_vram:
+                if auto_reject_low_vram and not was_already_managed and not _is_leased_now():
                     with self._lock:
                         self._vram_rejections += 1
-                        self._rejected_endpoints.add(sess.endpoint)
+                        self._rejected_endpoints.update(
+                            ep_ids | _expand_endpoint_ids(sess.endpoint, rn, account_id=account_id)
+                        )
                     self._push_log(
                         f"显存验收未通过：{hw} 实测 {actual_str} < {min_vram_gb:g} GB，已自动释放降级实例 {sess.endpoint} 并继续等待",
                         "warn",
@@ -1266,8 +1437,14 @@ class WebSniperManager:
                     except Exception as stop_exc:
                         self._push_log(f"自动释放不达标网页实例失败：{stop_exc}", "warn")
                     return None, True
-                vram_warning = f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（已按保守模式保留）"
-                self._push_log(vram_warning, "warn")
+                if auto_reject_low_vram and (was_already_managed or _is_leased_now()):
+                    vram_warning = (
+                        f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（实例已由 ColabHub 托管或持有 GPU 租约，已跳过自动停机保护）"
+                    )
+                    self._push_log(vram_warning, "warn")
+                else:
+                    vram_warning = f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（已按保守模式保留）"
+                    self._push_log(vram_warning, "warn")
 
             # Auto-Mount Drive (Zero-browser DriveFS / RO / cross-account) BEFORE watchdog & init script
             drive_meta: dict[str, Any] = {}
@@ -1295,11 +1472,13 @@ class WebSniperManager:
                         drive_meta["drive_status"] = str(dres.get("status") or "pending")
                         self._push_log(f"接管后自动挂载 Drive 状态：{drive_meta['drive_status']}", "warn")
                 except Exception as drv_exc:
-                    drive_meta["drive_error"] = str(drv_exc)[:180]
-                    self._push_log(f"接管后自动挂载 Drive 失败（实例已保留）：{str(drv_exc)[:160]}", "warn")
+                    safe_drv_err = scrub_secrets(str(drv_exc), use_cache_only=True)
+                    drive_meta["drive_error"] = safe_drv_err[:180]
+                    self._push_log(f"接管后自动挂载 Drive 失败（实例已保留）：{safe_drv_err[:160]}", "warn")
 
             # Auto-attach Cloud Watchdog if configured
             watchdog_applied = False
+            watchdog_error = ""
             if watchdog_preset and self._watchdog is not None:
                 try:
                     self._watchdog.configure(
@@ -1310,7 +1489,8 @@ class WebSniperManager:
                     watchdog_applied = True
                     self._push_log(f"已为接管实例 {sess.name} 自动部署云端看门狗与保护策略", "info")
                 except Exception as wd_exc:
-                    self._push_log(f"自动挂载看门狗失败（实例已保留）：{str(wd_exc)[:160]}", "warn")
+                    watchdog_error = scrub_secrets(str(wd_exc), use_cache_only=True)[:180]
+                    self._push_log(f"自动挂载看门狗失败（实例已保留）：{watchdog_error[:160]}", "warn")
 
             # Auto-run init script as detached background job if configured
             init_meta: dict[str, Any] = {}
@@ -1344,12 +1524,14 @@ class WebSniperManager:
                         )
                         init_meta = {"init_status": "ok" if res.get("ok") else "error"}
                 except Exception as init_exc:
-                    self._push_log(f"接管后初始化脚本启动失败：{str(init_exc)[:160]}", "warn")
-                    init_meta = {"init_status": "error", "init_error": str(init_exc)[:160]}
+                    safe_init_err = scrub_secrets(str(init_exc), use_cache_only=True)
+                    self._push_log(f"接管后初始化脚本启动失败：{safe_init_err[:160]}", "warn")
+                    init_meta = {"init_status": "error", "init_error": safe_init_err[:160]}
 
             adopted = {
                 "session": sess.name,
                 "endpoint": sess.endpoint,
+                "runtime_name": str(getattr(sess, "runtime_name", "") or rn),
                 "hardware": hardware_label(sess.accelerator),
                 "shape": shape_display_label(sess.machine_shape),
                 "account_id": account_id,
@@ -1360,6 +1542,7 @@ class WebSniperManager:
                 "web_url": build_colab_web_url(sess.endpoint),
                 "source": source,
                 "watchdog_applied": watchdog_applied,
+                **({"watchdog_error": watchdog_error} if watchdog_error else {}),
                 "vram_warning": vram_warning,
                 "acquired_at": datetime.now(timezone.utc).isoformat(),
                 **drive_meta,
@@ -1401,6 +1584,8 @@ class WebSniperManager:
         drive_account: str = "",
         drive_mode: str = "auto",
         only_unmanaged: bool = False,
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Scan current cloud assignments immediately and adopt any unmanaged browser runtime."""
         aid, alabel = self._resolve_account(account)
@@ -1413,16 +1598,27 @@ class WebSniperManager:
         local_eps: set[str] = set()
         try:
             store = self._engine._state_store(aid)
-            local_eps = {s.endpoint for s in store.list().values()}
+            for s in store.list().values():
+                s_ep = str(getattr(s, "endpoint", "") or "").strip()
+                s_rn = str(getattr(s, "runtime_name", "") or "").strip()
+                if s_ep or s_rn:
+                    local_eps.update(_expand_endpoint_ids(s_ep, s_rn, account_id=aid))
         except Exception:
             pass
 
+        def _is_in_local(a: Any) -> bool:
+            a_ep = str(getattr(a, "endpoint", "") or "").strip()
+            a_rn = str(getattr(a, "runtime_name", "") or "").strip()
+            return bool(_expand_endpoint_ids(a_ep, a_rn, account_id=aid) & local_eps)
+
         # Prefer unadopted browser `[?]` assignments; only fall back to managed assignment on explicit manual click.
-        candidates = [a for a in assignments if str(getattr(a, "endpoint", "")) not in local_eps]
+        candidates = [a for a in assignments if not _is_in_local(a)]
+        selected_already_managed = False
         if not candidates:
             if only_unmanaged:
                 return {"ok": True, "adopted": None, "skipped_already_managed": True, **self.get_status()}
             target_assignment = assignments[0]
+            selected_already_managed = True
         else:
             candidates.sort(
                 key=lambda a: (
@@ -1432,6 +1628,27 @@ class WebSniperManager:
                 )
             )
             target_assignment = candidates[0]
+
+        # Enforce GPU lease lock before mutating Watchdog / running init_script / re-adopting
+        target_ep = str(getattr(target_assignment, "endpoint", "") or "").strip()
+        target_rn = str(getattr(target_assignment, "runtime_name", "") or "").strip()
+        target_ids = _expand_endpoint_ids(target_ep, target_rn, account_id=aid)
+        if selected_already_managed or target_ids:
+            try:
+                from gpu_leases import GpuLeaseManager
+
+                lease_mgr = GpuLeaseManager()
+                for check_id in sorted(target_ids):
+                    lease_mgr.check_mutation_allowed(
+                        check_id,
+                        caller_owner=owner,
+                        force=force,
+                        action_label="重新接管/变更配置",
+                    )
+            except RuntimeError:
+                raise
+            except Exception:
+                pass
 
         wd_preset: dict[str, Any] = {}
         if max_runtime_minutes is not None and int(max_runtime_minutes) > 0:
@@ -1459,21 +1676,25 @@ class WebSniperManager:
             else {}
         )
 
-        adopted, rejected = self._run_post_adopt_pipeline(
+        # NEVER allow auto_reject_low_vram termination on an already-managed endpoint
+        eff_auto_reject = False if selected_already_managed else bool(auto_reject_low_vram)
+        adopted, was_rejected = self._run_post_adopt_pipeline(
             target_assignment,
             account_id=aid,
             account_label=alabel,
             session_name=(session_name or "").strip(),
             min_vram_gb=float(min_vram_gb or 0.0),
-            auto_reject_low_vram=bool(auto_reject_low_vram),
+            auto_reject_low_vram=eff_auto_reject,
             watchdog_preset=wd_preset,
             init_script=(init_script or "").strip(),
             source="manual_adopt_now",
             drive_preset=drv_preset,
             init_auto_stop=bool(init_auto_stop),
         )
-        if rejected or adopted is None:
-            return {"ok": False, "rejected_for_vram": True, **self.get_status()}
+        if was_rejected:
+            return {"ok": False, "rejected_for_vram": True, "already_adopting": False, **self.get_status()}
+        if adopted is None:
+            return {"ok": False, "rejected_for_vram": False, "already_adopting": True, **self.get_status()}
 
         with self._lock:
             self._adopted_runtime = adopted
@@ -1490,18 +1711,24 @@ class WebSniperManager:
         return {"ok": True, "adopted": adopted, **self.get_status()}
 
     def _get_protected_endpoints(self, account_id: str) -> set[str]:
-        """Endpoints that MUST NEVER be auto-released as unwanted downgraded GPUs.
+        """Endpoints (dual-key expanded) that MUST NEVER be auto-released as unwanted downgraded GPUs.
 
         Protects:
         - pre-existing baseline endpoints present before start_watch()
         - endpoints currently being adopted or already adopted
         - endpoints explicitly managed in ColabHub's StateStore (created via ColabHub)
-        - endpoints holding an active multi-agent GPU lease
+        - endpoints holding an active multi-agent GPU lease (including lease runtime_name)
         """
+        protected: set[str] = set()
         with self._lock:
-            protected = set(self._baseline_endpoints) | set(self._adopting_endpoints)
-            if self._adopted_runtime and self._adopted_runtime.get("endpoint"):
-                protected.add(str(self._adopted_runtime["endpoint"]))
+            raw_protected = set(self._baseline_endpoints) | set(self._adopting_endpoints)
+            if self._adopted_runtime:
+                if self._adopted_runtime.get("endpoint"):
+                    raw_protected.add(str(self._adopted_runtime["endpoint"]))
+                if self._adopted_runtime.get("runtime_name"):
+                    raw_protected.add(str(self._adopted_runtime["runtime_name"]))
+        for item in raw_protected:
+            protected.update(_expand_endpoint_ids(item, account_id=account_id))
         # Protect runtimes explicitly created/managed through ColabHub
         try:
             store_fn = getattr(self._engine, "_state_store", None)
@@ -1511,8 +1738,9 @@ class WebSniperManager:
                 if isinstance(sessions, dict):
                     for sess in sessions.values():
                         ep = str(getattr(sess, "endpoint", "") or "")
-                        if ep:
-                            protected.add(ep)
+                        rn = str(getattr(sess, "runtime_name", "") or "")
+                        if ep or rn:
+                            protected.update(_expand_endpoint_ids(ep, rn, account_id=account_id))
         except Exception:
             pass
         # Protect runtimes leased by concurrent subagents
@@ -1521,9 +1749,12 @@ class WebSniperManager:
 
             leases = GpuLeaseManager().list_leases(account_id=account_id, filter_by_account=True)
             if isinstance(leases, dict):
-                for ep in leases.keys():
-                    if ep:
-                        protected.add(str(ep))
+                for ep, lease in leases.items():
+                    lrn = str(lease.get("runtime_name") or "") if isinstance(lease, dict) else ""
+                    if ep or lrn:
+                        protected.update(
+                            _expand_endpoint_ids(str(ep or ""), lrn, account_id=account_id)
+                        )
         except Exception:
             pass
         return protected
@@ -1564,13 +1795,18 @@ class WebSniperManager:
             return []
 
         protected = self._get_protected_endpoints(aid)
+        rejected_expanded: set[str] = set()
+        for r_id in rejected:
+            rejected_expanded.update(_expand_endpoint_ids(r_id, account_id=aid))
         primary_hw = target_order[0]
         now_mono = time.monotonic()
         released: list[dict[str, str]] = []
 
         for a in assignments:
             ep = str(getattr(a, "endpoint", "") or "").strip()
-            if not ep or ep in protected or ep in rejected:
+            rn = str(getattr(a, "runtime_name", "") or "").strip()
+            a_ids = _expand_endpoint_ids(ep, rn, account_id=aid)
+            if not ep or (a_ids & protected) or (a_ids & rejected_expanded):
                 continue
             if retry_after.get(ep, 0.0) > now_mono:
                 continue
@@ -1579,7 +1815,6 @@ class WebSniperManager:
             hw = hardware_label(acc_val).upper()
             if hw in target_hws:
                 continue
-            rn = str(getattr(a, "runtime_name", "") or "").strip()
             ok = False
             try:
                 ok = bool(self._unassign_endpoint_fn(aid, ep, rn))
@@ -1589,7 +1824,7 @@ class WebSniperManager:
 
             if ok:
                 with self._lock:
-                    self._rejected_endpoints.add(ep)
+                    self._rejected_endpoints.update(a_ids)
                     self._downgrade_releases += 1
                     self._downgrade_release_retry_after.pop(ep, None)
                     self._backend_cache_mono = 0.0
@@ -1643,10 +1878,20 @@ class WebSniperManager:
                     self._last_error = "查询 list_assignments 暂时失败，下周期重试"
             return False
 
-        # Prune stopped endpoints from baseline so re-allocations are cleanly tracked.
-        live_eps = {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
+        # Prune stopped endpoints from baseline using dual-key expansion (only prune a baseline entry
+        # if NONE of its expanded IDs appear in live expanded IDs).
+        live_expanded: set[str] = set()
+        for a in assignments:
+            a_ep = str(getattr(a, "endpoint", "") or "").strip()
+            a_rn = str(getattr(a, "runtime_name", "") or "").strip()
+            if a_ep or a_rn:
+                live_expanded.update(_expand_endpoint_ids(a_ep, a_rn, account_id=aid))
         with self._lock:
-            self._baseline_endpoints &= live_eps
+            kept_baseline: set[str] = set()
+            for b_id in self._baseline_endpoints:
+                if _expand_endpoint_ids(b_id, account_id=aid) & live_expanded:
+                    kept_baseline.add(b_id)
+            self._baseline_endpoints = kept_baseline
 
         # Automatically release any newly-spawned silent downgrade (e.g. H100 -> A100/L4/T4)
         # outside baseline/managed/leased endpoints so downgraded GPUs never burn CU or cause "会话太多".
@@ -1658,10 +1903,19 @@ class WebSniperManager:
                 record_miss=True,
             )
 
+        baseline_expanded: set[str] = set()
+        for b_id in baseline:
+            baseline_expanded.update(_expand_endpoint_ids(b_id, account_id=aid))
+        rejected_expanded: set[str] = set()
+        for r_id in rejected:
+            rejected_expanded.update(_expand_endpoint_ids(r_id, account_id=aid))
+
         new_assignments = []
         for a in assignments:
-            ep = str(getattr(a, "endpoint", "") or "")
-            if not ep or ep in baseline or ep in rejected:
+            ep = str(getattr(a, "endpoint", "") or "").strip()
+            rn = str(getattr(a, "runtime_name", "") or "").strip()
+            a_ids = _expand_endpoint_ids(ep, rn, account_id=aid)
+            if not a_ids or (a_ids & baseline_expanded) or (a_ids & rejected_expanded):
                 continue
             acc_obj = getattr(a, "accelerator", None)
             acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
@@ -1700,10 +1954,11 @@ class WebSniperManager:
                     init_auto_stop=init_auto_stop,
                 )
             except Exception as exc:
+                safe_exc = scrub_secrets(str(exc), use_cache_only=True)
                 with self._lock:
                     if run_id == self._run_id:
-                        self._last_error = f"接管异常：{str(exc)[:200]}"
-                self._push_log(f"自动接管网页实例出错：{str(exc)[:180]}", "warn")
+                        self._last_error = f"接管异常：{safe_exc[:200]}"
+                self._push_log(f"自动接管网页实例出错：{safe_exc[:180]}", "warn")
                 continue
 
             if was_rejected:
@@ -1803,17 +2058,18 @@ class WebSniperManager:
         title = str(payload.get("title") or "").strip()
         msg = str(payload.get("message") or payload.get("body") or payload.get("raw_text") or "").strip()
         summary = " · ".join(p for p in (event, title, msg[:120]) if p) or "webhook ping"
+        safe_summary = scrub_secrets(summary, use_cache_only=True)
 
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._webhook_hits += 1
             self._last_webhook_at = now_iso
-            self._last_webhook_summary = summary[:200]
+            self._last_webhook_summary = safe_summary[:200]
             watching = self._watching
             if watching:
                 self._wake_event.set()
 
-        self._push_log(f"收到网页抢卡 Webhook 通知：{summary[:160]}", "info")
+        self._push_log(f"收到网页抢卡 Webhook 通知：{safe_summary[:160]}", "info")
 
         # Never block HTTP handler synchronously; only trigger async adoption on explicit acquisition events
         adopting_async = False
@@ -1864,23 +2120,33 @@ class WebSniperManager:
                     list(self._backend_downgraded_hardwares),
                     self._backend_has_new_gpu,
                 )
+        protected = self._get_protected_endpoints(aid)
+        baseline_expanded: set[str] = set()
+        for b_id in baseline:
+            baseline_expanded.update(_expand_endpoint_ids(b_id, account_id=aid))
+        rejected_expanded: set[str] = set()
+        for r_id in rejected:
+            rejected_expanded.update(_expand_endpoint_ids(r_id, account_id=aid))
         eps: list[str] = []
         hws: list[str] = []
         new_hws: list[str] = []
         downgraded_hws: list[str] = []
         has_new_gpu = False
         for a in assignments:
-            ep = str(getattr(a, "endpoint", "") or "")
+            ep = str(getattr(a, "endpoint", "") or "").strip()
+            rn = str(getattr(a, "runtime_name", "") or "").strip()
             if not ep:
                 continue
+            a_ids = _expand_endpoint_ids(ep, rn, account_id=aid)
             acc_obj = getattr(a, "accelerator", None)
             acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
             hw = hardware_label(acc_val)
             eps.append(ep)
             hws.append(hw)
-            if watching and ep not in baseline and ep not in rejected:
+            if watching and not (a_ids & baseline_expanded) and not (a_ids & rejected_expanded):
                 if target_hws and hw.upper() not in target_hws:
-                    downgraded_hws.append(hw)
+                    if not (a_ids & protected):
+                        downgraded_hws.append(hw)
                 elif hw != "CPU":
                     has_new_gpu = True
                     new_hws.append(hw)
@@ -1925,6 +2191,7 @@ class WebSniperManager:
                 "min_vram_gb": self._min_vram_gb,
                 "interval_seconds": eff_ext_iv,
                 "scheduled_start_at": eff_sched,
+                "adopting": bool(self._adopting_endpoints),
                 "acquired": bool(self._acquired_in_watch and self._adopted_runtime is not None),
                 "backend_active_count": len(eps),
                 "backend_active_hardwares": hws,
@@ -2101,10 +2368,15 @@ class WebSniperManager:
         return {"ok": True, "triggered": True, "watching": watching, "adopting_async": adopting_async}
 
     def on_extension_pause_human(self, payload: dict[str, Any]) -> dict[str, Any]:
-        reason = str(payload.get("reason") or "captcha_or_login").strip()[:80]
-        msg = str(
-            payload.get("message") or "Colab 网页端出现登录确认或人机验证，已自动暂停抢卡"
-        ).strip()[:200]
+        reason = scrub_secrets(
+            str(payload.get("reason") or "captcha_or_login").strip(), use_cache_only=True
+        )[:80]
+        msg = scrub_secrets(
+            str(
+                payload.get("message") or "Colab 网页端出现登录确认或人机验证，已自动暂停抢卡"
+            ).strip(),
+            use_cache_only=True,
+        )[:200]
         now_iso = datetime.now(timezone.utc).isoformat()
         with self._lock:
             self._ext_last_seen_mono = time.monotonic()
@@ -2115,6 +2387,7 @@ class WebSniperManager:
             self._paused_reason = reason
             self._status_text = f"已暂停：等待人工在 Chrome 完成验证（{reason}）"
         self._push_log(f"人工介入提醒：{msg}（原因：{reason}），已停止自动操作", "warn")
+        self._save_state()
         self._notify_fn("ColabHub 需要人工验证", f"{msg}，请在 Chrome 浏览器中手动处理后继续。")
         return {"ok": True, "paused_human": True}
 

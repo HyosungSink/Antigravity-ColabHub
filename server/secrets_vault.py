@@ -15,7 +15,9 @@ from __future__ import annotations
 
 import logging
 import re
+import sys
 import threading
+import traceback
 from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
@@ -406,8 +408,20 @@ class SecretScrubbingFilter(logging.Filter):
             if scrubbed != rendered:
                 record.msg = scrubbed
                 record.args = ()
-            if record.exc_text:
+            if record.exc_info and not record.exc_text:
+                exc_info = record.exc_info
+                if exc_info is True:
+                    exc_info = sys.exc_info()
+                elif isinstance(exc_info, BaseException):
+                    exc_info = (type(exc_info), exc_info, exc_info.__traceback__)
+                if isinstance(exc_info, tuple) and len(exc_info) == 3 and any(exc_info):
+                    tb_text = "".join(traceback.format_exception(*exc_info)).rstrip("\n")
+                    record.exc_text = scrub_secrets(tb_text, use_cache_only=True)
+                    record.exc_info = None
+            elif record.exc_text:
                 record.exc_text = scrub_secrets(record.exc_text, use_cache_only=True)
+            if isinstance(record.stack_info, str) and record.stack_info:
+                record.stack_info = scrub_secrets(record.stack_info, use_cache_only=True)
         except Exception:
             pass
         finally:

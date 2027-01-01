@@ -315,10 +315,11 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                     ep, stop_reason="cost_breaker", balance_val=usage_dict.get("balance")
                 )
                 _invalidate_accounts_cache(account_id)
-        return {"urgent_pending": bool(watchdog_manager.has_urgent_pending())}
+        urgent = bool(watchdog_manager.has_urgent_pending())
+        return {"urgent": urgent, "urgent_pending": urgent}
     except Exception as exc:
         logger.debug("Background cost breaker sweep skipped for %s: %s", account_id, exc)
-        return {"urgent_pending": False}
+        return {"urgent": False, "urgent_pending": False}
 
 
 def _post_keepalive_maintenance() -> None:

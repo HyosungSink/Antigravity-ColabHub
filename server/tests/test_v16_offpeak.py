@@ -208,11 +208,15 @@ def test_web_sniper_extension_state_applies_off_peak_cadence_and_sleep(
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _a: [],
         open_url_fn=lambda _u, _bg: True,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    ws.start_watch(accelerator="H100", extension_interval=30, off_peak_mode="offpeak_only", auto_launch_chrome=False)
-    ext_st = ws.get_extension_state()
-    assert ext_st["paused_off_peak"] is True
-    assert ext_st["interval_seconds"] == 90
-    assert ext_st["scheduled_start_at"] == "2027-01-05T20:00:00+00:00"
-    ws.stop_watch()
+    try:
+        ws.start_watch(accelerator="H100", extension_interval=30, off_peak_mode="offpeak_only", auto_launch_chrome=False)
+        ext_st = ws.get_extension_state()
+        assert ext_st["paused_off_peak"] is True
+        assert ext_st["interval_seconds"] == 90
+        assert ext_st["scheduled_start_at"] == "2027-01-05T20:00:00+00:00"
+        ws.stop_watch()
+    finally:
+        ws.shutdown()

@@ -88,40 +88,45 @@ def test_auto_release_newly_downgraded_gpu_protects_baseline_managed_and_leased(
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
+        open_url_fn=lambda _u, _bg=False: False,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    mgr.start_watch(accelerator="H100", account="u@example.com")
-    # Stop background worker thread so we drive _scan_and_adopt_once deterministically
-    with mgr._lock:
-        mgr._stop_event.set()
-        run_id = mgr._run_id
+    try:
+        mgr.start_watch(accelerator="H100", account="u@example.com")
+        # Stop background worker thread so we drive _scan_and_adopt_once deterministically
+        with mgr._lock:
+            mgr._stop_event.set()
+            run_id = mgr._run_id
 
-    # Now Colab Web silently downgrades two H100 attempts into T4 and L4 alongside managed & leased runtimes
-    live_list.extend([managed_l4, leased_t4, downgraded_t4, downgraded_l4])
+        # Now Colab Web silently downgrades two H100 attempts into T4 and L4 alongside managed & leased runtimes
+        live_list.extend([managed_l4, leased_t4, downgraded_t4, downgraded_l4])
 
-    adopted = mgr._scan_and_adopt_once(run_id, source="poll")
-    assert adopted is False
+        adopted = mgr._scan_and_adopt_once(run_id, source="poll")
+        assert adopted is False
 
-    # Only the two newly-spawned unprotected downgraded GPUs must be released!
-    released_eps = [ep for (_aid, ep, _rn) in unassigned]
-    assert released_eps == ["ep-downgraded-t4", "ep-downgraded-l4"]
-    assert ("u@example.com", "ep-downgraded-t4", "runtimes/r-down-t4") in unassigned
-    assert ("u@example.com", "ep-downgraded-l4", "runtimes/r-down-l4") in unassigned
+        # Only the two newly-spawned unprotected downgraded GPUs must be released!
+        released_eps = [ep for (_aid, ep, _rn) in unassigned]
+        assert released_eps == ["ep-downgraded-t4", "ep-downgraded-l4"]
+        assert ("u@example.com", "ep-downgraded-t4", "runtimes/r-down-t4") in unassigned
+        assert ("u@example.com", "ep-downgraded-l4", "runtimes/r-down-l4") in unassigned
 
-    st = mgr.get_status()
-    assert st["downgrade_releases"] == 2
-    assert any("静默降级为 T4" in row["message"] for row in st["logs"])
-    assert any("静默降级为 L4" in row["message"] for row in st["logs"])
+        st = mgr.get_status()
+        assert st["downgrade_releases"] == 2
+        assert any("静默降级为 T4" in row["message"] for row in st["logs"])
+        assert any("静默降级为 L4" in row["message"] for row in st["logs"])
 
-    # Full per-chip archive under H100.jsonl captures both releases
-    h100_archive = sniper_logs.query_sniper_logs(hardware="H100", mode="web")
-    assert any("静默降级为 T4" in e["message"] for e in h100_archive["entries"])
-    assert any("静默降级为 L4" in e["message"] for e in h100_archive["entries"])
+        # Full per-chip archive under H100.jsonl captures both releases
+        h100_archive = sniper_logs.query_sniper_logs(hardware="H100", mode="web")
+        assert any("静默降级为 T4" in e["message"] for e in h100_archive["entries"])
+        assert any("静默降级为 L4" in e["message"] for e in h100_archive["entries"])
 
-    # Heatmap records 2 misses for H100
-    hm = sniper_heatmap.get_heatmap_summary()
-    assert hm["total_attempts"] == 2
-    assert hm["total_hits"] == 0
+        # Heatmap records 2 misses for H100
+        hm = sniper_heatmap.get_heatmap_summary()
+        assert hm["total_attempts"] == 2
+        assert hm["total_hits"] == 0
+    finally:
+        mgr.shutdown()
 
 
 def test_allowed_fallback_card_is_not_released_as_downgrade(tmp_path: Path):
@@ -150,18 +155,23 @@ def test_allowed_fallback_card_is_not_released_as_downgrade(tmp_path: Path):
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
+        open_url_fn=lambda _u, _bg=False: False,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    mgr.start_watch(accelerator="H100", fallback_accelerators="A100", account="u@example.com")
-    with mgr._lock:
-        mgr._stop_event.set()
-        run_id = mgr._run_id
+    try:
+        mgr.start_watch(accelerator="H100", fallback_accelerators="A100", account="u@example.com")
+        with mgr._lock:
+            mgr._stop_event.set()
+            run_id = mgr._run_id
 
-    live_list.append(_make_assignment("ep-fallback-a100", "A100", "runtimes/r-fb"))
-    adopted = mgr._scan_and_adopt_once(run_id, source="poll")
-    assert adopted is True
-    assert unassigned == []
-    assert mgr.get_status()["downgrade_releases"] == 0
+        live_list.append(_make_assignment("ep-fallback-a100", "A100", "runtimes/r-fb"))
+        adopted = mgr._scan_and_adopt_once(run_id, source="poll")
+        assert adopted is True
+        assert unassigned == []
+        assert mgr.get_status()["downgrade_releases"] == 0
+    finally:
+        mgr.shutdown()
 
 
 def test_extension_too_many_sessions_heartbeat_triggers_immediate_recovery(tmp_path: Path):
@@ -179,37 +189,42 @@ def test_extension_too_many_sessions_heartbeat_triggers_immediate_recovery(tmp_p
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda aid, ep, rn: (unassigned.append((aid, ep, rn)) or True),
+        open_url_fn=lambda _u, _bg=False: False,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    mgr.start_watch(accelerator="H100", account="u@example.com")
-    with mgr._lock:
-        mgr._stop_event.set()
+    try:
+        mgr.start_watch(accelerator="H100", account="u@example.com")
+        with mgr._lock:
+            mgr._stop_event.set()
 
-    # A silently downgraded L4 sits active while Colab pops "会话太多"
-    live_list.append(_make_assignment("ep-down-l4", "L4", "runtimes/r-down-l4"))
+        # A silently downgraded L4 sits active while Colab pops "会话太多"
+        live_list.append(_make_assignment("ep-down-l4", "L4", "runtimes/r-down-l4"))
 
-    resp = mgr.on_extension_heartbeat(
-        {
-            "state": "sniping",
-            "reply_status": "too_many_sessions",
-            "outcome": "miss",
-            "attempt": 5,
-            "current_target": "H100",
-            "too_many_sessions": True,
-            "cleanup_downgraded": True,
-            "downgraded_to": "L4",
-            "extension_version": "1.6.4",
-            "message": "Colab 弹出「会话太多」上限提示（同时检测到静默降级为 L4），已关闭弹窗并通知后端检查清理降级会话",
-        }
-    )
+        resp = mgr.on_extension_heartbeat(
+            {
+                "state": "sniping",
+                "reply_status": "too_many_sessions",
+                "outcome": "miss",
+                "attempt": 5,
+                "current_target": "H100",
+                "too_many_sessions": True,
+                "cleanup_downgraded": True,
+                "downgraded_to": "L4",
+                "extension_version": "1.6.4",
+                "message": "Colab 弹出「会话太多」上限提示（同时检测到静默降级为 L4），已关闭弹窗并通知后端检查清理降级会话",
+            }
+        )
 
-    assert resp["recovered_downgraded"] == 1
-    assert [ep for (_a, ep, _r) in unassigned] == ["ep-down-l4"]
+        assert resp["recovered_downgraded"] == 1
+        assert [ep for (_a, ep, _r) in unassigned] == ["ep-down-l4"]
 
-    # Miss is recorded ONCE (from the heartbeat, not double-counted by cleanup_downgraded_runtimes)
-    hm = sniper_heatmap.get_heatmap_summary()
-    assert hm["total_attempts"] == 1
-    assert hm["total_hits"] == 0
+        # Miss is recorded ONCE (from the heartbeat, not double-counted by cleanup_downgraded_runtimes)
+        hm = sniper_heatmap.get_heatmap_summary()
+        assert hm["total_attempts"] == 1
+        assert hm["total_hits"] == 0
+    finally:
+        mgr.shutdown()
 
 
 def test_extension_state_exposes_backend_downgraded_hardwares(tmp_path: Path):
@@ -225,19 +240,24 @@ def test_extension_state_exposes_backend_downgraded_hardwares(tmp_path: Path):
         notify_fn=lambda _t, _b: None,
         list_assignments_fn=lambda _aid: list(live_list),
         unassign_endpoint_fn=lambda _a, _e, _r: True,
+        open_url_fn=lambda _u, _bg=False: False,
+        preferred_port=0,
         auto_start_bridge=False,
     )
-    mgr.start_watch(accelerator="H100", account="u@example.com")
-    with mgr._lock:
-        mgr._stop_event.set()
+    try:
+        mgr.start_watch(accelerator="H100", account="u@example.com")
+        with mgr._lock:
+            mgr._stop_event.set()
 
-    live_list.append(down_l4)
-    st = mgr.get_extension_state()
-    assert st["backend_has_new_gpu"] is False
-    assert st["backend_downgraded_hardwares"] == ["L4"]
-    assert "L4" in st["backend_active_hardwares"]
-    # Pre-existing baseline T4 must NOT be listed in backend_downgraded_hardwares
-    assert "T4" not in st["backend_downgraded_hardwares"]
+        live_list.append(down_l4)
+        st = mgr.get_extension_state()
+        assert st["backend_has_new_gpu"] is False
+        assert st["backend_downgraded_hardwares"] == ["L4"]
+        assert "L4" in st["backend_active_hardwares"]
+        # Pre-existing baseline T4 must NOT be listed in backend_downgraded_hardwares
+        assert "T4" not in st["backend_downgraded_hardwares"]
+    finally:
+        mgr.shutdown()
 
 
 def test_extension_content_and_background_guard_ordering():
@@ -246,8 +266,8 @@ def test_extension_content_and_background_guard_ordering():
     bg_js = (REPO_ROOT / "extension" / "background.js").read_text(encoding="utf-8")
     manifest = json.loads((REPO_ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
 
-    assert manifest["version"] == "1.6.7"
-    assert 'EXT_VERSION = "1.6.7"' in bg_js
+    assert manifest["version"] == "1.6.8"
+    assert 'EXT_VERSION = "1.6.8"' in bg_js
 
     # Key handlers present in content.js
     for symbol in (

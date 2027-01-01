@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.6.8
+
+- **全仓库深度审查 48 项 Bug 全量修复（覆盖后端运行时、DriveFS、抢卡与 Public API、Chrome 扩展、前端面板、守护进程、测试隔离与文档）**：
+  - **文件与 DriveFS 数据安全**：禁止 `colab_files(delete|download)` 在未传 `remote_path` 时静默回落 `/content`，`delete_file()` 拦截系统目录与 Drive 挂载路径；DriveFS 挂载前校验子挂载点并改用安全空目录清理（杜绝 `shutil.rmtree` 误删），修复 `already_mounted` 误拆旧隧道与谎报只读/账号、`heal_mount()` 阻塞探测、`ControlPersist` 残留 `-R` 端口冲突与远端日志 FD 泄漏。
+  - **抢卡、Public API 与 GPU 租约保护**：修复 `public` 模式下 `unassign()` 吞超时谎报成功、POST 发出后回退旧通道导致重复开卡、HTTP `503 Service Unavailable` 绕过防重复对账、Public API 429 退避被误判为缺货与异常自引用链；补齐 4 处 GPU 租约绕过与 `WebSniperManager` 双主键（`endpoint`/`runtime_name`）基线保护；修复多卡无资格第 13 轮误停、跨进程 `sniper_state.json` `run_uuid` 并发覆盖、同进程启停竞态、配额项目原子 CAS、验证码暂停持久化、`:highmem` 重载保留、日志与桥接脱敏及 HTTP/1.1 桥接硬化。
+  - **守护进程、保活、SSH、看门狗、热重载与热更新**：修复 `SecretScrubbingFilter` 堆栈密钥脱敏与全局通知静音；`ssh_forwards.json` 与 `drive_mounts.json` 改用 `file_lock` 合并写入防跨进程清空；双进程并存时持续刷新 `dfs_push` 令牌；`ssh_bridge.py` 开启 `stdout_fd` 非阻塞；修复繁忙内核保活误报、看门狗 60s 取消缓冲边界与 `keep_local_dir`、`supervisor.py` 热重载代际竞态与崩溃熔断挂死、`colab_sniper(mode="all")`、热更新保护 `tests`/`screenshots`/Git 跟踪文件及 `resolve_or_create_session()` `runtime_name` 匹配。
+  - **Chrome 伴生扩展与前端面板**：修复单卡第 2 轮「保存」置灰卡死弹窗、`resolveBackendHwHint()` 错用基线 `activeHardwares` 误删新卡、`confirmTerminateSessionDialog()` 嵌套 Shadow DOM 误点、`V2-8`/通用 `TPU` 误删、未登录无限开 tab、`runIdleHeartbeat()` 接管期误重启与状态覆盖；修复面板自锁 `"dashboard-user"` 租约、控制台与抢卡轮询抢焦点/丢滚动条、后台任务列表不更新、删除账号草稿残留与浅/暗色对比度问题。
+  - **测试隔离、CI 校验与文档同步**：全局隔离 pytest 与 `~/.gemini`、macOS Keychain、实盘 `19731` 端口及 `osascript`（新增 53 项测试，全量 `157 passed`）；CI/打包补齐 `extension/pair.js`、`EXT_VERSION` 与 `server/uv.lock` 校验；全量 11 篇在线文档迁移至 v1.4+ 精简 MCP 工具名。
+
 ## v1.6.7
 
 - **完整透出 Google `FAILED_PRECONDITION`（`code=9` / `412`）原始报错并增加 0 实例冷却退避（`server/public_api.py`、`server/sniper.py`、`server/engine_utils.py`）**：

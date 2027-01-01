@@ -188,6 +188,7 @@
   function normalizeHwName(raw) {
     const u = String(raw || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
     if (!u) return "";
+    if (u === "V28" || u === "V2-8") return "V2-8";
     if (u === "V5E" || u === "V5E-1" || u === "V5E1") return "V5E1";
     if (u === "V6E" || u === "V6E-1" || u === "V6E1") return "V6E1";
     return u;
@@ -217,8 +218,8 @@
       if (!isDowngrade) continue;
       const m =
         rawTxt.match(
-          /(?:已连接到|已連線至|connected\s+to(?:\s+an?)?)\s*(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/i
-        ) || rawTxt.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/i);
+          /(?:已连接到|已連線至|connected\s+to(?:\s+an?)?)\s*(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/i
+        ) || rawTxt.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/i);
       return {
         element: el,
         hardware: m ? normalizeHwName(m[1]) : "",
@@ -250,15 +251,17 @@
   }
 
   function dismissInformationalDialog(dlg) {
-    if (!dlg) return;
+    if (!dlg) return false;
     const buttons = queryAllDeep("button, md-text-button, md-filled-button, mwc-button", dlg);
     for (const btn of buttons) {
+      if (!isVisible(btn)) continue;
       const t = getDeepText(btn).trim().toLowerCase();
-      if (["ok", "close", "dismiss", "cancel", "关闭", "确定", "取消", "知道了"].includes(t)) {
+      if (["ok", "close", "dismiss", "cancel", "关闭", "關閉", "确定", "確定", "取消", "知道了"].includes(t)) {
         btn.click();
-        return;
+        return true;
       }
     }
+    return false;
   }
 
   function getDeepAttributesText(root) {
@@ -332,7 +335,7 @@
 
     if (hasSystemMeters || hasAccelMeters) {
       // Check BOTH visible text and aria-label/title attributes (Colab often puts "(L4)" / "(A100)" / "(T4)" in tooltip/aria-label!)
-      const m = combined.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU)\b/i);
+      const m = combined.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU)\b/i);
       if (m) {
         return { connected: true, isCpu: false, gpuHint: normalizeHwName(m[1]) };
       }
@@ -553,13 +556,14 @@
   }
 
   async function selectHardwareInDialog(dlg, targetHw, highMem) {
-    const targetUpper = String(targetHw || "A100").toUpperCase();
+    const targetUpper = normalizeHwName(targetHw || "A100") || "A100";
     const matchers = {
       H100: /\bh100\b/i,
       G4: /\bg4\b/i,
       A100: /\ba100\b/i,
       L4: /\bl4\b/i,
       T4: /\bt4\b/i,
+      "V2-8": /\bv2-?8\b/i,
       V5E1: /\bv5e-?1\b|\bv5e\b/i,
       V6E1: /\bv6e-?1\b|\bv6e\b/i,
       CPU: /\bcpu\b/i,
@@ -673,9 +677,38 @@
       if (!isVisible(btn)) continue;
       const txt = getDeepText(btn).trim().toLowerCase();
       if (["save", "保存", "儲存", "保存する"].includes(txt)) {
+        const innerBtn = btn.shadowRoot ? btn.shadowRoot.querySelector("button") : null;
+        const btnRoot = btn.getRootNode ? btn.getRootNode() : null;
+        const btnHost = btnRoot instanceof ShadowRoot ? btnRoot.host : null;
+        const saveDisabled = Boolean(
+          btn.disabled ||
+            btn.getAttribute("aria-disabled") === "true" ||
+            (innerBtn && (innerBtn.disabled || innerBtn.getAttribute("aria-disabled") === "true")) ||
+            (btnHost && (btnHost.disabled || btnHost.getAttribute("aria-disabled") === "true"))
+        );
+        if (saveDisabled) {
+          // Target hardware + High-RAM are already selected (Round 2+): close cleanly instead of clicking disabled Save
+          const dismissed = dismissInformationalDialog(dlg);
+          if (!dismissed) {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          }
+          await sleep(250);
+          if (findActiveRuntimeDialog()) {
+            document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+            await sleep(250);
+          }
+          if (findActiveRuntimeDialog()) {
+            return { ok: false, reason: "运行时弹窗关闭失败（保存按钮为禁用态）" };
+          }
+          return { ok: true, unchanged: true };
+        }
         btn.click();
         await sleep(450);
         await confirmRuntimeChangeDialog();
+        if (findActiveRuntimeDialog() && !detectBackendErrorDialog() && !detectTooManySessionsDialog()) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await sleep(250);
+        }
         return { ok: true };
       }
     }
@@ -692,7 +725,10 @@
         txt.includes("会话太多") ||
         txt.includes("too many sessions") ||
         txt.includes("manage sessions") ||
-        txt.includes("管理会话")
+        txt.includes("管理会话") ||
+        txt.includes("hardware accelerator") ||
+        txt.includes("硬件加速器") ||
+        txt.includes("硬體加速器")
       ) {
         continue;
       }
@@ -890,17 +926,21 @@
     return { ok: true, disconnected: !finalSt.connected };
   }
 
-  const SPECIFIC_ACCEL_TARGETS = new Set(["H100", "G4", "A100", "L4", "T4", "V5E1", "V6E1"]);
+  const SPECIFIC_ACCEL_TARGETS = new Set(["H100", "G4", "A100", "L4", "T4", "V2-8", "V5E1", "V6E1"]);
+
+  function isGenericAccelHint(hwUpper) {
+    return hwUpper === "GPU" || hwUpper === "TPU";
+  }
 
   function matchesSingleTarget(hwUpper, isCpu, targetHw) {
     const targetUpper = normalizeHwName(targetHw || "A100") || "A100";
     if (targetUpper === "CPU") return true;
     if (isCpu || hwUpper === "CPU") return false;
     if (SPECIFIC_ACCEL_TARGETS.has(targetUpper)) {
-      if (!hwUpper || hwUpper === "GPU") return false;
+      if (!hwUpper || isGenericAccelHint(hwUpper)) return false;
       return hwUpper === targetUpper || targetUpper.startsWith(hwUpper);
     }
-    if (hwUpper && hwUpper !== "GPU") {
+    if (hwUpper && !isGenericAccelHint(hwUpper)) {
       return hwUpper === targetUpper || targetUpper.startsWith(hwUpper);
     }
     return Boolean(hwUpper);
@@ -930,7 +970,7 @@
     const allowed = normalizeAllowedTargets(targetHw, allowedTargets);
     for (const candidate of allowed) {
       if (matchesSingleTarget(hintUpper, Boolean(conn.isCpu), candidate)) {
-        return hintUpper && hintUpper !== "GPU" ? hintUpper : candidate;
+        return hintUpper && !isGenericAccelHint(hintUpper) ? hintUpper : candidate;
       }
     }
     return "";
@@ -1063,7 +1103,7 @@
   function classifySessionRowForCleanup(rowText, targetHw, allowedTargets) {
     const raw = String(rowText || "").trim();
     const lower = raw.toLowerCase();
-    const hwMatches = raw.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/gi) || [];
+    const hwMatches = raw.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/gi) || [];
     const uniqueHws = [];
     for (const m of hwMatches) {
       const n = normalizeHwName(m);
@@ -1116,9 +1156,27 @@
 
   async function confirmTerminateSessionDialog(excludeDlg) {
     for (const dlg of getOpenDialogs()) {
-      if (dlg === excludeDlg) continue;
+      if (
+        dlg === excludeDlg ||
+        (excludeDlg && (isShadowAncestor(excludeDlg, dlg) || isShadowAncestor(dlg, excludeDlg)))
+      ) {
+        continue;
+      }
       const txt = getDeepText(dlg).toLowerCase();
-      if (txt.includes("captcha") || txt.includes("sign in") || txt.includes("登录")) {
+      if (
+        txt.includes("captcha") ||
+        txt.includes("sign in") ||
+        txt.includes("登录") ||
+        txt.includes("管理会话") ||
+        txt.includes("活跃会话") ||
+        txt.includes("活动会话") ||
+        txt.includes("会话太多") ||
+        txt.includes("manage sessions") ||
+        txt.includes("active sessions") ||
+        txt.includes("too many sessions") ||
+        txt.includes("使用中的工作階段") ||
+        txt.includes("工作階段過多")
+      ) {
         continue;
       }
       if (
@@ -1213,7 +1271,18 @@
     };
   }
 
-  async function handleTooManySessions(tooManyDlg, targetHw, allowedTargets, withPrev) {
+  function canAdoptManageSessionsTarget(foundHw, backendHints) {
+    if (!foundHw) return false;
+    if (!backendHints || !backendHints.watching) return true;
+    if (backendHints.hasNewGpu) return true;
+    const normFound = normalizeHwName(foundHw);
+    return (
+      Array.isArray(backendHints.newHardwares) &&
+      backendHints.newHardwares.some((h) => normalizeHwName(h) === normFound)
+    );
+  }
+
+  async function handleTooManySessions(tooManyDlg, targetHw, allowedTargets, withPrev, backendHints) {
     const downgradeToast = detectDowngradeToast();
     const downgradedTo = downgradeToast ? downgradeToast.hardware : "";
     if (downgradeToast && downgradeToast.element) {
@@ -1263,11 +1332,16 @@
         terminatedLabels = cleanRes.terminatedLabels;
         skippedProtected = cleanRes.skippedProtected;
         if (cleanRes.foundAllowedTarget) {
-          return withPrev({
-            status: "connected",
-            gpuHint: cleanRes.foundAllowedTarget,
-            message: `在「管理会话」中检测到目标规格 ${cleanRes.foundAllowedTarget} 已在运行，通知后端接管`,
-          });
+          if (canAdoptManageSessionsTarget(cleanRes.foundAllowedTarget, backendHints)) {
+            return withPrev({
+              status: "connected",
+              gpuHint: cleanRes.foundAllowedTarget,
+              message: `在「管理会话」中检测到目标规格 ${cleanRes.foundAllowedTarget} 已在运行，通知后端接管`,
+            });
+          }
+          if (!skippedProtected.includes(cleanRes.foundAllowedTarget)) {
+            skippedProtected.push(cleanRes.foundAllowedTarget);
+          }
         }
       }
     }
@@ -1314,19 +1388,26 @@
     if (!backendHints || typeof backendHints !== "object") {
       return { hasInfo: false, matchedAllowed: "", downgradedHw: "", emptyOnBackend: false };
     }
+    const watching = Boolean(backendHints.watching);
     const active = Array.isArray(backendHints.activeHardwares)
       ? backendHints.activeHardwares.map(normalizeHwName).filter(Boolean)
+      : [];
+    const newHws = Array.isArray(backendHints.newHardwares)
+      ? backendHints.newHardwares.map(normalizeHwName).filter(Boolean)
       : [];
     const downgraded = Array.isArray(backendHints.downgradedHardwares)
       ? backendHints.downgradedHardwares.map(normalizeHwName).filter(Boolean)
       : [];
-    const matchedAllowed = active.find((h) => isHardwareAllowed(h, targetHw, allowedTargets)) || "";
-    const downgradedHw =
-      downgraded[0] ||
-      (!matchedAllowed ? active.find((h) => !isHardwareAllowed(h, targetHw, allowedTargets)) || "" : "");
-    const emptyOnBackend = Boolean(backendHints.watching && Number(backendHints.activeCount) === 0 && active.length === 0);
+    const matchedAllowed = watching
+      ? newHws.find((h) => isHardwareAllowed(h, targetHw, allowedTargets)) || ""
+      : active.find((h) => isHardwareAllowed(h, targetHw, allowedTargets)) || "";
+    const downgradedHw = watching
+      ? downgraded[0] || ""
+      : downgraded[0] ||
+        (!matchedAllowed ? active.find((h) => !isHardwareAllowed(h, targetHw, allowedTargets)) || "" : "");
+    const emptyOnBackend = Boolean(watching && Number(backendHints.activeCount) === 0 && active.length === 0);
     return {
-      hasInfo: Boolean(backendHints.watching || active.length > 0 || downgraded.length > 0),
+      hasInfo: Boolean(watching || active.length > 0 || newHws.length > 0 || downgraded.length > 0),
       matchedAllowed,
       downgradedHw,
       emptyOnBackend,
@@ -1342,14 +1423,14 @@
     //    (Colab keeps showing "正在连接" in the top-right behind this modal!)
     const tooManyFirst = detectTooManySessionsDialog();
     if (tooManyFirst) {
-      return await handleTooManySessions(tooManyFirst, targetHw, allowedTargets, (x) => x);
+      return await handleTooManySessions(tooManyFirst, targetHw, allowedTargets, (x) => x, backendHints);
     }
 
     // 2b. If an open "管理会话 / Active sessions" dialog is already on screen, auto-clean and close it
     const existingManageDlg = detectManageSessionsDialog();
     if (existingManageDlg) {
       const cleanRes = await autoCleanManageSessionsDialog(existingManageDlg, targetHw, allowedTargets);
-      if (cleanRes.foundAllowedTarget) {
+      if (cleanRes.foundAllowedTarget && canAdoptManageSessionsTarget(cleanRes.foundAllowedTarget, backendHints)) {
         return {
           status: "connected",
           gpuHint: cleanRes.foundAllowedTarget,
@@ -1364,6 +1445,15 @@
           terminatedSummary: cleanRes.terminatedLabels.slice(0, 4).join(", "),
           backoffSec: 20,
           message: `已在「管理会话」自动终止 ${cleanRes.terminatedCount} 个降级/临时会话（${cleanRes.terminatedLabels.slice(0, 3).join("、")}），即将重新抢卡`,
+        };
+      }
+      if (cleanRes.foundAllowedTarget) {
+        return {
+          status: "too_many_sessions",
+          outcome: "miss",
+          autoCleanedSessions: 0,
+          backoffSec: 35,
+          message: `「管理会话」中已有基线目标会话 ${cleanRes.foundAllowedTarget}（已受保护跳过），暂不误判接管`,
         };
       }
     }
@@ -1414,12 +1504,13 @@
     const bh = resolveBackendHwHint(backendHints, targetHw, allowedTargets);
 
     // Detect silent downgrade from toast, toolbar tooltip/text, OR backend active hardware telemetry
+    const connHintNorm = normalizeHwName(conn.gpuHint || "");
     const observedDowngradeHw =
       (downgradeToast && downgradeToast.hardware) ||
       (conn.connected && conn.isCpu
         ? "CPU"
-        : conn.connected && conn.gpuHint && conn.gpuHint !== "GPU"
-        ? normalizeHwName(conn.gpuHint)
+        : conn.connected && connHintNorm && !isGenericAccelHint(connHintNorm)
+        ? connHintNorm
         : "") ||
       (conn.connected ? bh.downgradedHw : "");
     const isUnwantedDowngrade = Boolean(
@@ -1433,7 +1524,7 @@
     }
 
     // CRITICAL ANTI-MISCLICK GUARD:
-    // If the tab is ALREADY connected to a generic "GPU" meter (without visible model text after toast faded),
+    // If the tab is ALREADY connected to a generic "GPU" / "TPU" meter (without visible model text after toast faded),
     // NEVER fall through to openChangeRuntimeDialog() and click wildly on top of a live runtime!
     if (conn.connected) {
       if (bh.matchedAllowed) {
@@ -1449,7 +1540,7 @@
       }
       return withPrev({
         status: "waiting",
-        message: `网页端已连上 GPU（型号核验中），等待 ColabHub 后端确认是否为 ${targetHw}（跳过盲点重选）`,
+        message: `网页端已连上 ${connHintNorm || "GPU"}（型号核验中），等待 ColabHub 后端确认是否为 ${targetHw}（跳过盲点重选）`,
       });
     }
 
@@ -1458,9 +1549,12 @@
     }
 
     // 5. Open Change Runtime Type dialog & select target hardware (ONLY when cleanly disconnected!)
-    const opened = await openChangeRuntimeDialog();
-    const dlg = opened ? findActiveRuntimeDialog() : null;
-    if (!opened || !dlg) {
+    let dlg = findActiveRuntimeDialog();
+    if (!dlg) {
+      const opened = await openChangeRuntimeDialog();
+      dlg = opened ? findActiveRuntimeDialog() : null;
+    }
+    if (!dlg) {
       return withPrev({
         status: "retry",
         message: "未能打开「更改运行时类型」弹窗（请确认 Colab 笔记本已加载完成），跳过盲点连接",
@@ -1480,7 +1574,7 @@
     if (gate2) return withPrev({ status: "paused_human", ...gate2 });
     const tooManyMid = detectTooManySessionsDialog();
     if (tooManyMid) {
-      return await handleTooManySessions(tooManyMid, targetHw, allowedTargets, withPrev);
+      return await handleTooManySessions(tooManyMid, targetHw, allowedTargets, withPrev, backendHints);
     }
 
     // Saving a new runtime type may already trigger auto-connect; click Connect only if not already connecting/connected
@@ -1500,7 +1594,7 @@
 
     const tooManyAfter = detectTooManySessionsDialog();
     if (tooManyAfter) {
-      return await handleTooManySessions(tooManyAfter, targetHw, allowedTargets, withPrev);
+      return await handleTooManySessions(tooManyAfter, targetHw, allowedTargets, withPrev, backendHints);
     }
 
     const afterToast = detectDowngradeToast();
@@ -1515,12 +1609,13 @@
       });
     }
 
+    const afterHintNorm = normalizeHwName(afterConn.gpuHint || "");
     const afterDownHw =
       (afterToast && afterToast.hardware) ||
       (afterConn.connected && afterConn.isCpu
         ? "CPU"
-        : afterConn.connected && afterConn.gpuHint && afterConn.gpuHint !== "GPU"
-        ? normalizeHwName(afterConn.gpuHint)
+        : afterConn.connected && afterHintNorm && !isGenericAccelHint(afterHintNorm)
+        ? afterHintNorm
         : "");
     if (
       (afterToast && (!afterDownHw || !isHardwareAllowed(afterDownHw, targetHw, allowedTargets))) ||
@@ -1529,10 +1624,14 @@
       return await handleUnwantedDowngrade(targetHw, afterDownHw, afterToast, withPrev);
     }
 
-    if (afterConn.connected && !afterConn.isCpu && (!afterConn.gpuHint || afterConn.gpuHint === "GPU")) {
+    if (
+      afterConn.connected &&
+      !afterConn.isCpu &&
+      (!afterHintNorm || isGenericAccelHint(afterHintNorm))
+    ) {
       return withPrev({
         status: "waiting",
-        message: `网页端已连上 GPU（型号待确认），等待 ColabHub 后端核验是否为 ${targetHw}`,
+        message: `网页端已连上 ${afterHintNorm || "GPU"}（型号待确认），等待 ColabHub 后端核验是否为 ${targetHw}`,
       });
     }
 

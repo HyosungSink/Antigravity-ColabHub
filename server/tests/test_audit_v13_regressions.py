@@ -663,9 +663,12 @@ def test_c7_h9_h17_m16_m17_l3_additional_regressions(tmp_path: Path) -> None:
     assert dec["can_install"] is False
 
 
-def test_public_api_runtimespecs_key_schema_and_sniper_single_shot(tmp_path: Path) -> None:
+def test_public_api_runtimespecs_key_schema_and_sniper_single_shot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Verify live Google /v1beta/runtimespecs `key` wire schema, single-shot sniper assign, and live sniper logs."""
     settings.set_data_dir(tmp_path)
+    monkeypatch.setattr(sniper, "load_credentials_for_account", lambda _a: (None, None, _a))
     settings.save_settings(
         {
             "active_account": "u@example.com",

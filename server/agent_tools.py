@@ -15,6 +15,7 @@ Design principles:
 from __future__ import annotations
 
 import asyncio
+import inspect
 import os
 import threading
 from typing import Any, Literal, Optional
@@ -686,18 +687,32 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                         force=force,
                         action_label="任务完成后自动停机",
                     )
+                start_kwargs: dict[str, Any] = {
+                    "code": code,
+                    "command": command,
+                    "file_path": file_path,
+                    "label": label,
+                    "session": session,
+                    "accelerator": accelerator,
+                    "high_mem": high_mem,
+                    "auto_create": auto_create,
+                    "auto_stop_on_complete": auto_stop_on_complete,
+                    "account": account,
+                }
+                try:
+                    sig_params = inspect.signature(srv.detached_job_manager.start_job).parameters
+                    has_varkw = any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values()
+                    )
+                    if has_varkw or "owner" in sig_params:
+                        start_kwargs["owner"] = owner
+                    if has_varkw or "force" in sig_params:
+                        start_kwargs["force"] = force
+                except (TypeError, ValueError):
+                    pass
                 res = await asyncio.to_thread(
                     srv.detached_job_manager.start_job,
-                    code=code,
-                    command=command,
-                    file_path=file_path,
-                    label=label,
-                    session=session,
-                    accelerator=accelerator,
-                    high_mem=high_mem,
-                    auto_create=auto_create,
-                    auto_stop_on_complete=auto_stop_on_complete,
-                    account=account,
+                    **start_kwargs,
                 )
                 srv.mark_endpoint_active(str(res.get("endpoint") or ""), account_id=account or None)
                 if res.get("auto_created"):
@@ -802,7 +817,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
     )
     async def colab_files(
         action: Literal["list", "upload", "download", "delete"] = "list",
-        path: str = "/content",
+        path: str = "",
         local_path: str = "",
         remote_path: str = "",
         session: str = "",
@@ -814,7 +829,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         act = (action or "list").strip().lower()
         try:
             if act == "list":
-                target_path = path or remote_path or "/content"
+                target_path = (path or remote_path or "").strip() or "/content"
                 res = await asyncio.to_thread(
                     srv.engine.list_files, path=target_path, session=session, account=account
                 )
@@ -858,8 +873,8 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
 
             if act == "download":
-                target_remote = remote_path or path
-                if not (target_remote or "").strip():
+                target_remote = (remote_path or path or "").strip()
+                if not target_remote:
                     return srv._error_result("下载文件需要指定 remote_path")
                 res = await asyncio.to_thread(
                     srv.engine.download_file,
@@ -881,8 +896,8 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
 
             if act == "delete":
-                target_remote = remote_path or path
-                if not (target_remote or "").strip():
+                target_remote = (remote_path or path or "").strip()
+                if not target_remote:
                     return srv._error_result("删除文件需要指定 remote_path")
                 await asyncio.to_thread(
                     srv._check_lease_for_session,
@@ -1215,6 +1230,41 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     )
                 return srv._error_result(f"后台抢卡模式不支持 action='{action}'（可用 start/status/stop）")
 
+            if m == "all":
+                if act == "status":
+                    poll_st = srv.sniper_manager.get_status()
+                    web_st = srv.web_sniper_manager.get_status(include_secrets=False)
+                    summary = (
+                        f"API Sniper: {poll_st.get('status_text', '')} | running={poll_st.get('running')} | attempts={poll_st.get('attempts')}\n"
+                        f"Web Sniper: {web_st.get('status_text', '')} | watching={web_st.get('watching')} | "
+                        f"bridge={web_st.get('bridge_url', '')} | ext={web_st.get('extension_state', '')} | webhook_hits={web_st.get('webhook_hits', 0)}"
+                    )
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text=summary)],
+                        structuredContent={"ok": True, "sniper": poll_st, "web_sniper": web_st},
+                    )
+                if act == "stop":
+                    poll_res = await asyncio.to_thread(srv.sniper_manager.stop)
+                    web_res = await asyncio.to_thread(srv.web_sniper_manager.stop_watch)
+                    snap = await asyncio.to_thread(
+                        srv._collect_snapshot, "已停止全部抢卡队列（后台轮询 + 网页接管）", False, False, account
+                    )
+                    return types.CallToolResult(
+                        content=[types.TextContent(type="text", text="All snipers stopped (poll + web).")],
+                        structuredContent={
+                            "ok": True,
+                            "sniper": poll_res,
+                            "web_sniper": web_res,
+                            "snapshot": snap,
+                        },
+                    )
+                return srv._error_result(
+                    f"mode='all' 仅支持 status、stop、logs 和 export_logs，不支持 action='{action}'"
+                )
+
+            if m != "web":
+                return srv._error_result(f"不支持的抢卡模式：mode='{mode}'（可用 web/poll/all）")
+
             # mode == "web"
             await asyncio.to_thread(srv.web_sniper_manager.ensure_bridge_running)
             if act == "status":
@@ -1327,6 +1377,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=notice)],
                     structuredContent={"ok": bool(res.get("ok")), "web_sniper": res, "snapshot": snap},
+                    isError=not bool(res.get("ok")),
                 )
             if act == "resume":
                 res = await asyncio.to_thread(srv.web_sniper_manager.resume_after_human)
@@ -1388,7 +1439,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     structuredContent={"ok": True, "watchdog": st},
                 )
             if act == "configure":
-                if session and any(
+                has_runtime_cfg = any(
                     v is not None
                     for v in (
                         max_runtime_minutes,
@@ -1398,7 +1449,8 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                         keep_dest_dir,
                         keep_local_dir,
                     )
-                ):
+                )
+                if has_runtime_cfg:
                     await asyncio.to_thread(
                         srv._check_lease_for_session,
                         session,
@@ -1458,15 +1510,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
                 )
             if act == "disable":
-                if session:
-                    await asyncio.to_thread(
-                        srv._check_lease_for_session,
-                        session,
-                        account=account,
-                        owner=owner,
-                        force=force,
-                        action_label="关闭看门狗",
-                    )
+                await asyncio.to_thread(
+                    srv._check_lease_for_session,
+                    session,
+                    account=account,
+                    owner=owner,
+                    force=force,
+                    action_label="关闭看门狗",
+                )
                 res = await asyncio.to_thread(
                     srv.watchdog_manager.disable, session=session, account=account
                 )
@@ -1670,11 +1721,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
     ) -> types.CallToolResult:
         act = (action or "list").strip().lower()
         try:
-            resolved_aid = srv.resolve_account_id(srv.load_settings(), account, strict=False) or ""
+            acct_query = (account or "").strip()
+            resolved_aid = (
+                srv.resolve_account_id(srv.load_settings(), acct_query, strict=bool(acct_query))
+                or ""
+            )
             if act == "list":
                 leases = srv.gpu_lease_manager.list_leases(
                     account_id=resolved_aid,
-                    filter_by_account=bool(account.strip() and resolved_aid),
+                    filter_by_account=bool(acct_query),
                 )
                 lines = [f"Active GPU Leases ({len(leases)}):"]
                 for ep, l in leases.items():

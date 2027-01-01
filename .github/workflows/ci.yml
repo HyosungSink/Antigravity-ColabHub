@@ -37,5 +37,6 @@ jobs:
           node --check extension/background.js
           node --check extension/content.js
           node --check extension/popup.js
+          node --check extension/pair.js
       - name: Dry-run release packaging
         run: python3 scripts/package_release.py --dry-run

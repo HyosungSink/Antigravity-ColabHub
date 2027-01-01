@@ -229,6 +229,10 @@ def _bridge_stdio_websocket(ws: websocket.WebSocket) -> int:
         os.set_blocking(stdin_fd, False)
     except OSError:
         pass
+    try:
+        os.set_blocking(stdout_fd, False)
+    except OSError:
+        pass
 
     max_buf = 262144
     stdout_buf = bytearray()

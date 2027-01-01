@@ -629,20 +629,22 @@ def list_assignments_with_retry(
     timeout_retries_used = 0
     attempt = 0
 
+    _missing = object()
     while True:
+        target_client = cur_client
         rem_budget = max(2.0, deadline - time.monotonic())
         req_timeout = min(10.0, rem_budget)
-        sess_obj = getattr(cur_client, "session", None)
-        has_pub_timeout = hasattr(cur_client, "_list_assignments_public_v1beta")
-        prev_list_to = getattr(cur_client, "_active_list_timeout", None)
+        sess_obj = getattr(target_client, "session", None)
+        has_pub_timeout = hasattr(target_client, "_list_assignments_public_v1beta")
+        prev_list_to = getattr(target_client, "_active_list_timeout", _missing)
         try:
             if has_pub_timeout:
                 try:
-                    setattr(cur_client, "_active_list_timeout", req_timeout)
+                    setattr(target_client, "_active_list_timeout", req_timeout)
                 except Exception:
                     pass
             with _scoped_session_timeout(sess_obj, req_timeout):
-                return cur_client.list_assignments()
+                return target_client.list_assignments()
         except Exception as exc:
             is_retryable, is_timeout = _is_transient_transport_error(exc)
             if not is_retryable or attempt >= retries_allowed:
@@ -665,19 +667,19 @@ def list_assignments_with_retry(
                     fresh_sess,
                     creds=creds,
                     account_id=account_id,
-                    api_backend=getattr(cur_client, "_api_backend_override", None),
-                    quota_project_fn=getattr(cur_client, "_quota_project_fn", None),
+                    api_backend=getattr(target_client, "_api_backend_override", None),
+                    quota_project_fn=getattr(target_client, "_quota_project_fn", None),
                 )
             elif account_id:
                 invalidate_session_pool(account_id)
         finally:
             if has_pub_timeout:
                 try:
-                    if prev_list_to is None:
-                        if hasattr(cur_client, "_active_list_timeout"):
-                            delattr(cur_client, "_active_list_timeout")
+                    if prev_list_to is _missing:
+                        if hasattr(target_client, "_active_list_timeout"):
+                            delattr(target_client, "_active_list_timeout")
                     else:
-                        setattr(cur_client, "_active_list_timeout", prev_list_to)
+                        setattr(target_client, "_active_list_timeout", prev_list_to)
                 except Exception:
                     pass
 

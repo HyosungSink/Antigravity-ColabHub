@@ -27,9 +27,9 @@
 Colab 限制单台实例同时存在的 SSH 会话数。如果之前外部终端异常断开在云端留下了僵尸 `sshd` 进程，传入 `force=True` 会先清理再重连：
 
 ```text
-colab_port_forward(action="start", remote_port=6006, force=True)
+colab_ssh(action="forward_start", remote_port=6006, force=True)
 # 或
-colab_ssh_config(force=True, write_ssh_config=True)
+colab_ssh(action="config", force=True, write_ssh_config=True)
 ```
 
 ### 报错提示公钥类型被拒绝
@@ -47,7 +47,7 @@ Colab 服务端不接受 RSA 公钥（`ssh-rsa`），只支持 `ssh-ed25519` 或
 不需要重启运行时。在实例卡片点击「修复 FUSE」，或者运行：
 
 ```text
-mount_colab_drive(action="heal", session="<实例名>")
+colab_drive(action="heal", session="<实例名>")
 ```
 
 ColabHub 会在云端卸载失效挂载点并重新挂载，Python 内核和显存里的状态不会丢。

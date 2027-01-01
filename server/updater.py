@@ -230,6 +230,28 @@ def _parse_sha256sums(text: str, target_filename: str) -> str:
     return ""
 
 
+def _list_git_tracked_files(plugin_root: Path) -> frozenset[str]:
+    if not (plugin_root / ".git").exists():
+        return frozenset()
+    try:
+        proc = subprocess.run(
+            ["git", "ls-files", "-z"],
+            cwd=str(plugin_root),
+            capture_output=True,
+            timeout=8,
+            check=False,
+        )
+        if proc.returncode == 0 and proc.stdout:
+            return frozenset(
+                part.decode("utf-8", errors="surrogateescape")
+                for part in proc.stdout.split(b"\x00")
+                if part
+            )
+    except Exception:
+        pass
+    return frozenset()
+
+
 def _check_dirty_git(plugin_root: Path) -> Optional[str]:
     if not (plugin_root / ".git").exists():
         return None
@@ -673,13 +695,21 @@ def install_update(
                         "__pycache__",
                         ".pytest_cache",
                         ".env",
+                        "tests",
+                        "screenshots",
                     }
                 )
+                git_tracked_posix = _list_git_tracked_files(plugin_root)
+
+                def _is_preserved_name(name: str) -> bool:
+                    return name in preserve_names or name.startswith(".env.")
 
                 def _has_preserved_part(rel_path: Path) -> bool:
-                    return any(part in preserve_names for part in rel_path.parts)
+                    return any(_is_preserved_name(part) for part in rel_path.parts)
 
-                def _sync_dir_contents(src_dir: Path, dst_dir: Path) -> None:
+                def _sync_dir_contents(
+                    src_dir: Path, dst_dir: Path, *, rel_prefix: Path = Path(".")
+                ) -> None:
                     """Copy src_dir into dst_dir and prune stale files absent from src_dir while preserving user data."""
                     dst_dir.mkdir(parents=True, exist_ok=True)
                     expected_files: set[Path] = set()
@@ -687,13 +717,13 @@ def install_update(
 
                     for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
                         rel_root = Path(dirpath).relative_to(src_dir)
-                        dirnames[:] = [d for d in dirnames if d not in preserve_names]
+                        dirnames[:] = [d for d in dirnames if not _is_preserved_name(d)]
                         for d in dirnames:
                             rel_d = rel_root / d
                             expected_dirs.add(rel_d)
                             (dst_dir / rel_d).mkdir(parents=True, exist_ok=True)
                         for fn in filenames:
-                            if fn in preserve_names:
+                            if _is_preserved_name(fn):
                                 continue
                             rel_f = rel_root / fn
                             expected_files.add(rel_f)
@@ -708,16 +738,21 @@ def install_update(
                         if _has_preserved_part(rel_root):
                             continue
                         for fn in filenames:
-                            if fn in preserve_names:
+                            if _is_preserved_name(fn):
                                 continue
                             rel_f = rel_root / fn
                             if rel_f not in expected_files:
+                                if (
+                                    git_tracked_posix
+                                    and (rel_prefix / rel_f).as_posix() in git_tracked_posix
+                                ):
+                                    continue
                                 try:
                                     (dst_dir / rel_f).unlink(missing_ok=True)
                                 except OSError:
                                     pass
                         for d in dirnames:
-                            if d in preserve_names:
+                            if _is_preserved_name(d):
                                 continue
                             rel_d = rel_root / d
                             if rel_d not in expected_dirs:
@@ -729,20 +764,20 @@ def install_update(
                 # Collect sync targets; when release contains only ui/dist, sync ui/dist so ui/src stays intact.
                 sync_targets: list[Path] = []
                 for item in extracted_root.iterdir():
-                    if item.name in preserve_names:
+                    if _is_preserved_name(item.name):
                         continue
                     if (
                         item.is_dir()
                         and item.name == "ui"
                         and (item / "dist").is_dir()
-                        and [c.name for c in item.iterdir() if c.name not in preserve_names] == ["dist"]
+                        and [c.name for c in item.iterdir() if not _is_preserved_name(c.name)] == ["dist"]
                     ):
                         sync_targets.append(Path("ui") / "dist")
                     else:
                         sync_targets.append(Path(item.name))
 
                 backed_up: list[tuple[Path, bool, bool]] = []
-                ignore_fn = shutil.ignore_patterns(*preserve_names)
+                ignore_fn = shutil.ignore_patterns(*preserve_names, ".env.*")
                 try:
                     for rel_target in sync_targets:
                         src = extracted_root / rel_target
@@ -760,7 +795,7 @@ def install_update(
                             backed_up.append((rel_target, False, src.is_dir()))
 
                         if src.is_dir():
-                            _sync_dir_contents(src, dst)
+                            _sync_dir_contents(src, dst, rel_prefix=rel_target)
                         else:
                             dst.parent.mkdir(parents=True, exist_ok=True)
                             shutil.copy2(src, dst)
@@ -776,7 +811,7 @@ def install_update(
                                 elif dst.exists():
                                     dst.unlink(missing_ok=True)
                             elif was_dir and bak.is_dir():
-                                _sync_dir_contents(bak, dst)
+                                _sync_dir_contents(bak, dst, rel_prefix=rel_target)
                             elif bak.is_file():
                                 dst.parent.mkdir(parents=True, exist_ok=True)
                                 shutil.copy2(bak, dst)
@@ -877,7 +912,13 @@ def check_and_notify_on_startup() -> None:
             if not settings.get("auto_check_updates", True):
                 return
             info = check_for_updates(manual=False)
-            if info.get("has_update") and not info.get("dismissed") and sys.platform == "darwin":
+            if (
+                info.get("has_update")
+                and not info.get("dismissed")
+                and sys.platform == "darwin"
+                and not os.environ.get("PYTEST_CURRENT_TEST")
+                and os.environ.get("COLABHUB_DISABLE_NOTIFICATIONS") != "1"
+            ):
                 ver = info.get("latest_version")
                 proc = subprocess.Popen(
                     [

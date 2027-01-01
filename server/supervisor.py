@@ -65,6 +65,8 @@ class StdioHotSwapSupervisor:
         self._in_flight_drained.set()
 
         self._swapping = False
+        self._crash_paused = False
+        self._child_reader_exited = False
         self._pending_lines: list[str] = []
         self._last_trigger_sig = self._read_trigger_sig()
         self._init_reply_event = threading.Event()
@@ -119,6 +121,8 @@ class StdioHotSwapSupervisor:
         with self._lock:
             self._child = proc
             self._child_gen += 1
+            self._child_reader_exited = False
+            self._crash_paused = False
             gen = self._child_gen
         threading.Thread(
             target=self._child_stdout_reader,
@@ -146,11 +150,6 @@ class StdioHotSwapSupervisor:
                     proc.wait(timeout=1.5)
                 except Exception:
                     pass
-        try:
-            if proc.stdout:
-                proc.stdout.close()
-        except OSError:
-            pass
 
     def _send_to_child(self, proc: subprocess.Popen[str], line: str) -> None:
         if not line.endswith("\n"):
@@ -164,8 +163,11 @@ class StdioHotSwapSupervisor:
     def _replay_handshake(self, proc: subprocess.Popen[str]) -> bool:
         if self._cached_init_params is None:
             return True
-        self._init_reply_ok = False
-        self._init_reply_event.clear()
+        with self._lock:
+            if self._child is proc and self._child_reader_exited:
+                return False
+            self._init_reply_ok = False
+            self._init_reply_event.clear()
         init_req = {
             "jsonrpc": "2.0",
             "id": INTERNAL_INIT_ID,
@@ -192,6 +194,10 @@ class StdioHotSwapSupervisor:
 
     def hot_swap(self, reason: str = "trigger") -> None:
         """Seamlessly restart child server process without interrupting host stdio."""
+        burst_tripped = False
+        burst_old_proc: Optional[subprocess.Popen[str]] = None
+        burst_dropped_ids: list[Any] = []
+        burst_queued: list[str] = []
         with self._lock:
             if self._stop_event.is_set():
                 return
@@ -207,13 +213,38 @@ class StdioHotSwapSupervisor:
                     sys.stderr.write(
                         f"[colabhub-supervisor] Too many crashes ({MAX_CRASH_BURST} within {int(CRASH_WINDOW_SEC)}s); pausing auto-restart\n"
                     )
-                    return
-                self._crash_timestamps.append(now)
-                backoff = min(5.0, 0.25 * (2 ** (len(self._crash_timestamps) - 1)))
+                    self._crash_paused = True
+                    burst_old_proc = self._child
+                    self._child = None
+                    burst_dropped_ids = list(self._in_flight_ids)
+                    self._in_flight_ids.clear()
+                    self._in_flight_drained.set()
+                    burst_queued = list(self._pending_lines)
+                    self._pending_lines.clear()
+                    burst_tripped = True
+                else:
+                    self._crash_timestamps.append(now)
+                    backoff = min(5.0, 0.25 * (2 ** (len(self._crash_timestamps) - 1)))
             else:
+                self._crash_paused = False
+                self._crash_timestamps.clear()
                 backoff = 0.0
-            self._swapping = True
-            old_proc = self._child
+            if not burst_tripped:
+                self._swapping = True
+                old_proc = self._child
+
+        if burst_tripped:
+            self._terminate_child(burst_old_proc)
+            err_ids: list[Any] = []
+            for req_id in [*burst_dropped_ids, *self._extract_request_ids(burst_queued)]:
+                if req_id not in err_ids:
+                    err_ids.append(req_id)
+            if err_ids:
+                self._synthesize_reload_errors(
+                    err_ids,
+                    "ColabHub server crashed repeatedly; auto-restart paused. Please check logs and reload.",
+                )
+            return
 
         if backoff > 0 and self._stop_event.wait(backoff):
             with self._lock:
@@ -348,32 +379,40 @@ class StdioHotSwapSupervisor:
                     continue
 
                 if isinstance(msg, dict) and msg.get("id") == INTERNAL_INIT_ID:
-                    self._init_reply_ok = "error" not in msg
-                    self._init_reply_event.set()
+                    with self._lock:
+                        if self._child is proc and self._child_gen == gen:
+                            self._init_reply_ok = "error" not in msg
+                            self._init_reply_event.set()
                     continue
 
                 if isinstance(msg, dict) and "id" in msg and "method" not in msg:
                     with self._lock:
-                        self._in_flight_ids.discard(msg["id"])
-                        if not self._in_flight_ids:
-                            self._in_flight_drained.set()
+                        is_current = self._child is proc and self._child_gen == gen
+                        if is_current:
+                            self._in_flight_ids.discard(msg["id"])
+                            if not self._in_flight_ids:
+                                self._in_flight_drained.set()
+                    if not is_current:
+                        continue
 
                 self._write_host(stripped + "\n")
         except Exception as exc:
             sys.stderr.write(f"[colabhub-supervisor] Child stdout reader error: {exc}\n")
         finally:
-            # Wake up any _replay_handshake waiting on a child that crashed before answering.
-            if not self._init_reply_event.is_set():
-                self._init_reply_ok = False
-                self._init_reply_event.set()
             try:
                 if proc.stdout and not proc.stdout.closed:
                     proc.stdout.close()
             except OSError:
                 pass
             with self._lock:
-                is_current = (self._child is proc and self._child_gen == gen)
+                is_current = self._child is proc and self._child_gen == gen
                 swapping = self._swapping
+                if is_current:
+                    self._child_reader_exited = True
+                    # Wake up any _replay_handshake waiting on the current child that crashed before answering.
+                    if not self._init_reply_event.is_set():
+                        self._init_reply_ok = False
+                        self._init_reply_event.set()
             if is_current and not swapping and not self._stop_event.is_set():
                 sys.stderr.write("[colabhub-supervisor] Child exited unexpectedly; auto-restarting...\n")
                 threading.Thread(
@@ -400,6 +439,8 @@ class StdioHotSwapSupervisor:
         except ValueError:
             msg = None
 
+        proc: Optional[subprocess.Popen[str]] = None
+        crash_paused_drop = False
         with self._lock:
             if isinstance(msg, dict):
                 method = msg.get("method")
@@ -408,7 +449,15 @@ class StdioHotSwapSupervisor:
                 elif method == "notifications/initialized":
                     self._cached_initialized_line = stripped
 
-            if self._swapping or self._child is None:
+            req_id = (
+                msg["id"]
+                if isinstance(msg, dict) and "id" in msg and msg.get("method") is not None
+                else None
+            )
+
+            if self._crash_paused and not self._swapping and self._child is None:
+                crash_paused_drop = True
+            elif self._swapping or self._child is None:
                 self._pending_lines.append(stripped)
                 should_recover = (not self._swapping and self._child is None and not self._stop_event.is_set())
                 if should_recover:
@@ -416,27 +465,40 @@ class StdioHotSwapSupervisor:
                         target=self.hot_swap, args=("crash_recovery",), daemon=True
                     ).start()
                 return
+            else:
+                proc = self._child
+                if req_id is not None:
+                    self._in_flight_ids.add(req_id)
+                    self._in_flight_drained.clear()
 
-            proc = self._child
-            req_id = (
-                msg["id"]
-                if isinstance(msg, dict) and "id" in msg and msg.get("method") is not None
-                else None
-            )
+        if crash_paused_drop:
             if req_id is not None:
-                self._in_flight_ids.add(req_id)
-                self._in_flight_drained.clear()
+                self._synthesize_reload_errors(
+                    [req_id],
+                    "ColabHub server auto-restart is paused after repeated crashes; please check logs and reload.",
+                )
+            return
+        assert proc is not None
 
         try:
             self._send_to_child(proc, stripped)
         except OSError:
+            paused_now = False
             with self._lock:
                 if req_id is not None:
                     self._in_flight_ids.discard(req_id)
                     if not self._in_flight_ids:
                         self._in_flight_drained.set()
-                self._pending_lines.append(stripped)
-            if not self._stop_event.is_set():
+                paused_now = self._crash_paused
+                if not paused_now:
+                    self._pending_lines.append(stripped)
+            if paused_now:
+                if req_id is not None:
+                    self._synthesize_reload_errors(
+                        [req_id],
+                        "ColabHub server auto-restart is paused after repeated crashes; please check logs and reload.",
+                    )
+            elif not self._stop_event.is_set():
                 threading.Thread(
                     target=self.hot_swap, args=("crash_recovery",), daemon=True
                 ).start()

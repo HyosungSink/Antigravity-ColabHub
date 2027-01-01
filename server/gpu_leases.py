@@ -369,6 +369,7 @@ class GpuLeaseManager:
         caller_owner: str = "",
         force: bool = False,
         action_label: str = "停止/重启",
+        account_id: str = "",
         now_ts: Optional[float] = None,
     ) -> None:
         """Guard stop/restart calls so one subagent never kills another agent's actively leased GPU."""
@@ -379,28 +380,58 @@ class GpuLeaseManager:
             return
         now = now_ts if now_ts is not None else time.time()
         clean_caller = (caller_owner or "").strip()
+        norm_acct = normalize_account_id(account_id)
+
+        def _norm_rn(val: Any) -> str:
+            s = str(val or "").strip().lstrip("/")
+            if not s:
+                return ""
+            return s if s.startswith("runtimes/") else f"runtimes/{s}"
+
+        target_rn = _norm_rn(ep)
         with self._lock:
             with file_lock(get_data_dir() / ".gpu_leases.lock"):
                 leases = self._load_locked()
-                entry = leases.get(ep)
-                if not entry or self._is_expired(entry, now):
-                    return
-                if str(entry.get("state") or "in_use") != "in_use":
-                    return
-                holder = str(entry.get("owner") or "").strip()
-                if not holder or holder == clean_caller:
-                    return
-                shard_txt = (
-                    f" [分片 {entry.get('shard_index', 1)}/{entry.get('shard_total', 1)}]"
-                    if int(entry.get("shard_total") or 1) > 1
-                    else ""
-                )
-                raise RuntimeError(
-                    f"操作被多 Agent GPU 租约锁拦截：实例 {entry.get('session') or ep} 当前正由 "
-                    f"owner='{holder}'{shard_txt} 独占使用（备注：{entry.get('note') or '无'}，"
-                    f"租约到期 {entry.get('expires_at') or '未知'}）。"
-                    f"如需{action_label}，请传入相同的 owner='{holder}'，或显式传 force=True 强制操作。"
-                )
+                matches: list[dict[str, Any]] = []
+                direct = leases.get(ep)
+                if direct is not None:
+                    matches.append(direct)
+                else:
+                    for cand in leases.values():
+                        if not isinstance(cand, dict):
+                            continue
+                        if norm_acct:
+                            cand_acct = normalize_account_id(cand.get("account_id"))
+                            if cand_acct and cand_acct != norm_acct:
+                                continue
+                        cand_ep = str(cand.get("endpoint") or "").strip()
+                        cand_sess = str(cand.get("session") or "").strip()
+                        cand_rn = _norm_rn(cand.get("runtime_name"))
+                        if (
+                            cand_ep == ep
+                            or (cand_sess and cand_sess == ep)
+                            or (cand_rn and target_rn and cand_rn == target_rn)
+                        ):
+                            matches.append(cand)
+                for entry in matches:
+                    if not entry or self._is_expired(entry, now):
+                        continue
+                    if str(entry.get("state") or "in_use") != "in_use":
+                        continue
+                    holder = str(entry.get("owner") or "").strip()
+                    if not holder or holder == clean_caller:
+                        continue
+                    shard_txt = (
+                        f" [分片 {entry.get('shard_index', 1)}/{entry.get('shard_total', 1)}]"
+                        if int(entry.get("shard_total") or 1) > 1
+                        else ""
+                    )
+                    raise RuntimeError(
+                        f"操作被多 Agent GPU 租约锁拦截：实例 {entry.get('session') or ep} 当前正由 "
+                        f"owner='{holder}'{shard_txt} 独占使用（备注：{entry.get('note') or '无'}，"
+                        f"租约到期 {entry.get('expires_at') or '未知'}）。"
+                        f"如需{action_label}，请传入相同的 owner='{holder}'，或显式传 force=True 强制操作。"
+                    )
 
     def clear_endpoint(self, endpoint: str) -> None:
         ep = (endpoint or "").strip()

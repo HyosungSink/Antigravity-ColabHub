@@ -59,4 +59,4 @@
 - 每次巡检根据内核 `busy` 状态、GPU 利用率（>= 5%）和后台任务情况，将消耗拆分为 `active_cu`（活跃计算）和 `idle_cu`（闲置待机）；
 - 记录实例结束原因：`manual`（手动停止）、`cost_breaker`（触发费用限制）或 `reclaimed_or_external`（外部停止或被回收）。
 
-可以通过 `colab_cu_ledger(days=14)` 查询，或在概览页底部查看近 14 天的柱状图与流水。
+可以通过 `colab_status(action="ledger", days=14)` 查询，或在概览页底部查看近 14 天的柱状图与流水。

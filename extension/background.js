@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.6.7";
+const EXT_VERSION = "1.6.8";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -23,6 +23,8 @@ const DEFAULT_RUNTIME = {
   remoteControlled: false,
   userStoppedManually: false,
   autoOpenedAt: 0,
+  autoOpenedTabId: null,
+  connectedAt: 0,
   remoteTargets: [],
   pausedHuman: false,
   pausedReason: "",
@@ -137,6 +139,18 @@ async function findColabTab() {
   return preferred.find((t) => t.active) || preferred[0] || null;
 }
 
+function isColabOriginUrl(url) {
+  return String(url || "").startsWith("https://colab.research.google.com/");
+}
+
+function isTabLoadingColab(tab) {
+  return Boolean(
+    tab &&
+      tab.status === "loading" &&
+      (isColabOriginUrl(tab.url) || isColabOriginUrl(tab.pendingUrl))
+  );
+}
+
 async function waitForTabComplete(tabId, timeoutMs = 12000) {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
@@ -145,6 +159,14 @@ async function waitForTabComplete(tabId, timeoutMs = 12000) {
       if (t && t.status === "complete" && isNotebookColabUrl(t.url)) {
         await new Promise((r) => setTimeout(r, 1500));
         return t;
+      }
+      if (t && t.status === "complete" && !isColabOriginUrl(t.url)) {
+        // Brief grace period in case a fast redirect back to Colab is still firing
+        await new Promise((r) => setTimeout(r, 800));
+        const t2 = await chrome.tabs.get(tabId);
+        if (t2 && t2.status === "complete" && !isColabOriginUrl(t2.url)) {
+          return t2;
+        }
       }
     } catch {
       return null;
@@ -166,10 +188,36 @@ async function ensureNotebookColabTab() {
     }
     // Never spawn duplicate Untitled*.ipynb tabs while an existing Colab tab is still redirecting/loading
     if (existing.status === "loading" || String(existing.url || "").includes("#create=true")) {
-      return (await waitForTabComplete(existing.id, 10000)) || existing;
+      const done = (await waitForTabComplete(existing.id, 10000)) || existing;
+      if (done && !isColabOriginUrl(done.url) && !isTabLoadingColab(done)) {
+        return { loginRedirected: true, tab: done };
+      }
+      return done;
     }
   }
   const rt = await getRuntime();
+  if (typeof rt.autoOpenedTabId === "number") {
+    try {
+      const tracked = await chrome.tabs.get(rt.autoOpenedTabId);
+      if (tracked && typeof tracked.id === "number") {
+        if (!isColabOriginUrl(tracked.url)) {
+          if (isTabLoadingColab(tracked)) {
+            const settled = (await waitForTabComplete(tracked.id, 6000)) || tracked;
+            if (!isColabOriginUrl(settled.url) && !isTabLoadingColab(settled)) {
+              return { loginRedirected: true, tab: settled };
+            }
+            return isColabOriginUrl(settled.url) ? settled : null;
+          }
+          return { loginRedirected: true, tab: tracked };
+        }
+        if (isNotebookColabUrl(tracked.url)) {
+          return tracked;
+        }
+      }
+    } catch {
+      await updateRuntime({ autoOpenedTabId: null });
+    }
+  }
   const now = Date.now();
   // Avoid spawning multiple tabs if we just auto-opened one within the last 90 seconds
   if (rt.autoOpenedAt && now - Number(rt.autoOpenedAt) < 90000) {
@@ -187,7 +235,12 @@ async function ensureNotebookColabTab() {
     if (!created || typeof created.id !== "number") {
       return existing;
     }
-    return (await waitForTabComplete(created.id, 12000)) || created;
+    await updateRuntime({ autoOpenedTabId: created.id });
+    const settled = (await waitForTabComplete(created.id, 12000)) || created;
+    if (settled && !isColabOriginUrl(settled.url) && !isTabLoadingColab(settled)) {
+      return { loginRedirected: true, tab: settled };
+    }
+    return settled;
   } catch {
     return existing;
   }
@@ -228,11 +281,13 @@ async function ensureIdleHeartbeatAlarm() {
 }
 
 async function runIdleHeartbeat() {
+  if (tickInFlight) return;
   const cfg = await getConfig();
   if (!cfg.bridgeToken) return;
   const rt = await getRuntime();
   try {
     const remoteState = await callBridge("/api/state", "GET");
+    if (tickInFlight) return;
     await updateRuntime({
       connectedToBridge: true,
       remoteWatching: Boolean(remoteState.watching),
@@ -260,11 +315,15 @@ async function runIdleHeartbeat() {
       return;
     }
     // Remote auto-start from Antigravity dashboard when user clicked Start there
+    const recentlyConnected =
+      rt.state === "connected" && Date.now() - Number(rt.connectedAt || 0) < 90000;
     if (
       remoteState.watching &&
       !cfg.enabled &&
       !remoteState.paused_human &&
       !remoteState.acquired &&
+      !remoteState.adopting &&
+      !recentlyConnected &&
       !rt.userStoppedManually
     ) {
       runGeneration += 1;
@@ -276,6 +335,7 @@ async function runIdleHeartbeat() {
           awaitingResume: false,
           pausedHuman: false,
           state: "sniping",
+          connectedAt: 0,
           attempt: 0,
           pendingAttempt: null,
           autoOpenedAt: 0,
@@ -295,22 +355,33 @@ async function runIdleHeartbeat() {
       await setConfig({ enabled: true });
       await scheduleNextAlarm(cfg.intervalSec);
       await updateRuntime(
-        { awaitingResume: false, pausedHuman: false, remoteControlled: true, state: "sniping", lastMessage: "已收到 Antigravity 恢复信号，继续网页抢卡" },
+        { awaitingResume: false, pausedHuman: false, remoteControlled: true, state: "sniping", connectedAt: 0, lastMessage: "已收到 Antigravity 恢复信号，继续网页抢卡" },
         "收到 Antigravity 验证完成信号，自动恢复抢卡"
       );
       void syncAndRunTick(true);
       return;
     }
+    if (tickInFlight) return;
+    const freshCfg = await getConfig();
+    const freshRt = await getRuntime();
+    if (tickInFlight) return;
+    const hbState = freshCfg.enabled
+      ? "sniping"
+      : freshRt.pausedHuman
+      ? "paused_human"
+      : freshRt.state === "connected"
+      ? "connected"
+      : "idle";
     const hbPayload = {
-      state: cfg.enabled ? "sniping" : (rt.pausedHuman ? "paused_human" : "idle"),
-      attempt: rt.attempt || 0,
+      state: hbState,
+      attempt: freshRt.attempt || 0,
       heartbeat_only: true,
       extension_version: EXT_VERSION,
-      message: rt.lastMessage || (cfg.enabled ? "运行中" : "已连接（待机）"),
+      message: freshRt.lastMessage || (freshCfg.enabled ? "运行中" : "已连接（待机）"),
     };
-    if (cfg.enabled) {
-      if (rt.currentTarget) hbPayload.current_target = rt.currentTarget;
-      if (rt.tabUrl) hbPayload.tab_url = rt.tabUrl;
+    if (freshCfg.enabled) {
+      if (freshRt.currentTarget) hbPayload.current_target = freshRt.currentTarget;
+      if (freshRt.tabUrl) hbPayload.tab_url = freshRt.tabUrl;
     }
     await callBridge("/api/heartbeat", "POST", hbPayload);
   } catch {
@@ -399,6 +470,7 @@ async function syncAndRunTick(forceAttempt = false) {
         {
           remoteControlled: false,
           state: "connected",
+          connectedAt: Date.now(),
           pendingAttempt: null,
           currentTarget: "",
           tabUrl: "",
@@ -432,8 +504,52 @@ async function syncAndRunTick(forceAttempt = false) {
       return;
     }
 
-    const tab = await ensureNotebookColabTab();
+    const tabResult = await ensureNotebookColabTab();
     if (isStale()) return;
+    const isLoginRedirected = Boolean(
+      (tabResult && tabResult.loginRedirected) ||
+        (tabResult &&
+          typeof tabResult.id === "number" &&
+          !isColabOriginUrl(tabResult.url) &&
+          !isTabLoadingColab(tabResult))
+    );
+    if (isLoginRedirected) {
+      const redirectedTab = tabResult.loginRedirected ? tabResult.tab : tabResult;
+      const loginMsg =
+        "自动打开的 Colab 标签页已重定向至 Google 登录页（Chrome 未登录 Google 账号），已安全暂停等待您完成登录";
+      await setConfig({ enabled: false });
+      if (myGen === runGeneration) {
+        await chrome.alarms.clear(ALARM_TICK);
+      }
+      await updateRuntime(
+        {
+          state: "paused_human",
+          pendingAttempt: null,
+          pausedHuman: true,
+          awaitingResume: true,
+          pausedReason: "login_required",
+          tabUrl: redirectedTab?.url || "",
+          lastMessage: loginMsg,
+        },
+        `安全暂停（需要登录）：${loginMsg}`
+      );
+      try {
+        await callBridge("/api/pause_human", "POST", {
+          reason: "login_required",
+          message: loginMsg,
+          tab_url: redirectedTab?.url || "",
+        });
+      } catch {}
+      await ensureIdleHeartbeatAlarm();
+      chrome.notifications.create({
+        type: "basic",
+        iconUrl: "icons/icon128.png",
+        title: "ColabHub 需要登录 Google 账号",
+        message: loginMsg,
+      });
+      return;
+    }
+    const tab = tabResult;
     if (!tab || typeof tab.id !== "number") {
       // Check if user's active tab is stuck on Google login page
       let loginHint = "未找到已打开的 colab.research.google.com 笔记本标签页";
@@ -507,6 +623,7 @@ async function syncAndRunTick(forceAttempt = false) {
         await updateRuntime(
           {
             state: "connected",
+            connectedAt: Date.now(),
             pendingAttempt: null,
             currentTarget: "",
             tabUrl: "",
@@ -611,6 +728,7 @@ async function syncAndRunTick(forceAttempt = false) {
         await updateRuntime(
           {
             state: "connected",
+            connectedAt: Date.now(),
             pendingAttempt: null,
             tooManySessionsStreak: 0,
             currentTarget: "",
@@ -929,6 +1047,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               userStoppedManually: false,
               remoteTargets: Array.isArray(pairRes.state?.targets) ? pairRes.state.targets : [],
               state: "sniping",
+              connectedAt: 0,
               attempt: 0,
               pendingAttempt: null,
               tooManySessionsStreak: 0,
@@ -1020,6 +1139,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         await updateRuntime(
           {
             state: "sniping",
+            connectedAt: 0,
             remoteControlled: false,
             userStoppedManually: false,
             attempt: 0,

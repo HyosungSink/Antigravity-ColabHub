@@ -503,16 +503,31 @@ def invalidate_quota_project(
     clear_project: bool = False,
     expected_project_id: str = "",
 ) -> bool:
-    s = load_settings()
-    resolved, valid = _resolve_canonical_account(s, account_id)
-    if not valid:
-        return False
-    bucket = get_account_settings(s, resolved)
-    cur_pid = str(bucket.get("quota_project_id") or "").strip()
-    if expected_project_id and cur_pid and cur_pid != expected_project_id.strip() and bucket.get("colab_api_enabled"):
-        return False
-    _persist_quota_project(resolved, None if clear_project else (cur_pid or None), False)
-    return True
+    exp_pid = (expected_project_id or "").strip()
+
+    def _mut(s: dict[str, Any]) -> bool:
+        resolved, valid = _resolve_canonical_account(s, account_id)
+        if not valid:
+            return False
+        accounts = s.get("accounts")
+        if isinstance(accounts, dict) and accounts:
+            if not resolved or not isinstance(accounts.get(resolved), dict):
+                return False
+            bucket = accounts[resolved]
+        else:
+            bucket = s
+        cur_pid = str(bucket.get("quota_project_id") or "").strip()
+        if exp_pid and cur_pid and cur_pid != exp_pid and bucket.get("colab_api_enabled"):
+            return False
+        if clear_project or not cur_pid:
+            bucket.pop("quota_project_id", None)
+        else:
+            bucket["quota_project_id"] = cur_pid
+        bucket["colab_api_enabled"] = False
+        return True
+
+    _, mutated = update_settings(_mut)
+    return bool(mutated)
 
 
 def get_cached_quota_project(account_id: Optional[str] = None) -> tuple[str, bool]:

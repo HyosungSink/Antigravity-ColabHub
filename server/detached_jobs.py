@@ -29,6 +29,7 @@ from typing import Any, Callable, Optional
 
 from engine_utils import build_env_prelude, hardware_label, strip_ansi
 from keepalive import append_hub_log
+from notifications import send_macos_notification
 from secrets_vault import get_enabled_secrets, scrub_secrets
 from settings import (
     atomic_write_json,
@@ -43,23 +44,7 @@ logger = logging.getLogger("colabhub.detached-jobs")
 
 
 def _send_job_notification(title: str, body: str) -> None:
-    if sys.platform != "darwin":
-        return
-    try:
-        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
-        safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
-        proc = subprocess.Popen(
-            [
-                "osascript",
-                "-e",
-                f'display notification "{safe_body}" with title "{safe_title}" sound name "Glass"',
-            ],
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-        )
-        threading.Thread(target=proc.wait, name="colabhub-job-notify-reap", daemon=True).start()
-    except Exception:
-        pass
+    send_macos_notification(title, body, sound="Glass")
 
 MAX_PERSISTED_JOBS = 50
 MAX_LOSS_POINTS = 80
@@ -777,6 +762,8 @@ class DetachedJobManager:
         auto_create: bool = True,
         auto_stop_on_complete: bool = False,
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Launch a detached Python or Bash background job on a Colab VM (returns immediately)."""
         payload_text = ""
@@ -808,6 +795,18 @@ class DetachedJobManager:
             auto_create=auto_create,
             account=account,
         )
+        if auto_stop_on_complete:
+            lease_mgr = getattr(self._engine, "_gpu_lease_manager", None)
+            if lease_mgr is None:
+                from gpu_leases import GpuLeaseManager
+
+                lease_mgr = GpuLeaseManager()
+            lease_mgr.check_mutation_allowed(
+                s.endpoint,
+                caller_owner=owner,
+                force=force,
+                action_label="启用完成后自动停机的后台任务",
+            )
         job_id = f"job-{uuid.uuid4().hex[:8]}"
         start_code = _build_start_job_code(
             job_id,
