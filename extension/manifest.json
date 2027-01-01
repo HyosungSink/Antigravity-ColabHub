@@ -2,7 +2,7 @@
   "manifest_version": 3,
   "minimum_chrome_version": "120",
   "name": "Antigravity-ColabHub Web Sniper",
-  "version": "1.6.3",
+  "version": "1.6.4",
   "description": "Companion extension for Antigravity-ColabHub: coordinates native Colab Web runtime allocation on your logged-in tab and hands off to ColabHub via 127.0.0.1.",
   "permissions": [
     "storage",

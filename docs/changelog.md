@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.6.4
+
+- **彻底解决网页抢卡静默降级（H100 → A100/L4/T4）与「会话太多」卡死循环（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：
+  - 前端 `extension/content.js` 新增左下角静默降级提示条识别（`所选的 GPU 类型不可用。您现在已连接到 A100/L4/T4。` / `The selected GPU type is unavailable...`）与非目标在连卡检测：遇到不在用户回退队列内的降级卡时，立即记为目标卡本轮 `miss` 并自动触发「断开连接并删除运行时」释放该降级会话（若命中用户配置的顺位回退卡则正常保留接管）。
+  - 将「会话太多 / Too many sessions」与后端错误弹窗检测优先级提到 `正在连接` 状态判断之前，彻底杜绝顶栏仍显示 `正在连接` 时掩盖阻塞弹窗、导致扩展假死空等的问题；并防止在 Colab 笔记本跳转加载期间重复打开多个 `Untitled*.ipynb` 标签页。
+  - 后端 `WebSniperManager` 新增双保险自动清理 `cleanup_downgraded_runtimes()`：在 8 秒巡检与扩展心跳中自动释放**开抢后新出现**的非目标静默降级实例（严格保护 `baseline_endpoints` 存量实例、ColabHub 托管实例及 `GpuLeaseManager` 租约实例，绝不误碰你原本在跑的机器），防止降级卡空烧 CU 与占满并发槽位。
+  - 在 `extension/background.js` 新增「会话太多」智能自愈与安全暂停机制：若释放了降级实例则自动退避重试；若连续 2 次均无可清理降级实例（说明确有外部自建会话占满上限），则安全暂停并推送桌面通知提醒在 Chrome「管理会话」清理旧会话。
+
 ## v1.6.3
 
 - **修复网页抢卡日志停滞与 7 天热力图漏记 `miss`（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：

@@ -232,6 +232,29 @@ def _default_list_assignments(account_id: str) -> Optional[list[Any]]:
         return None
 
 
+def _default_unassign_endpoint(
+    account_id: str, endpoint: str, runtime_name: str = ""
+) -> bool:
+    ep = (endpoint or "").strip()
+    if not ep:
+        return False
+    try:
+        creds, _err, _ = load_credentials_for_account(account=account_id)
+        if creds is None:
+            return False
+        _sess, client = create_colab_client(creds, account_id=account_id)
+        client.unassign(ep, runtime_name=runtime_name)
+        return True
+    except Exception as exc:
+        logger.warning(
+            "Web Sniper auto-release of downgraded endpoint %s failed for %s: %s",
+            ep,
+            account_id,
+            exc,
+        )
+        return False
+
+
 class _BridgeHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -408,7 +431,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.3"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.4"},
                     )
                     return
                 if route == "/pair":
@@ -526,6 +549,8 @@ class WebSniperManager:
         on_acquired: Optional[Callable[[dict[str, Any]], None]] = None,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
         list_assignments_fn: Callable[[str], Optional[list[Any]]] = _default_list_assignments,
+        unassign_endpoint_fn: Callable[[str, str, str], bool] = _default_unassign_endpoint,
+        auto_release_downgraded: bool = True,
         open_url_fn: Optional[Callable[[str, bool], bool]] = None,
         preferred_port: Optional[int] = None,
         auto_start_bridge: bool = True,
@@ -537,6 +562,8 @@ class WebSniperManager:
         self._on_acquired = on_acquired
         self._notify_fn = notify_fn
         self._list_assignments_fn = list_assignments_fn
+        self._unassign_endpoint_fn = unassign_endpoint_fn
+        self._auto_release_downgraded = bool(auto_release_downgraded)
         self._open_url_fn: Callable[[str, bool], bool] = (
             open_url_fn if open_url_fn is not None else _default_open_chrome_url
         )
@@ -552,6 +579,8 @@ class WebSniperManager:
         self._min_vram_gb: float = 0.0
         self._auto_reject_low_vram: bool = False
         self._vram_rejections: int = 0
+        self._downgrade_releases: int = 0
+        self._downgrade_release_retry_after: dict[str, float] = {}
         self._poll_interval: int = 8
         self._extension_interval: int = 30
         self._session_name: str = ""
@@ -620,6 +649,7 @@ class WebSniperManager:
                 "min_vram_gb": self._min_vram_gb,
                 "auto_reject_low_vram": self._auto_reject_low_vram,
                 "vram_rejections": self._vram_rejections,
+                "downgrade_releases": self._downgrade_releases,
                 "poll_interval": self._poll_interval,
                 "extension_interval": self._extension_interval,
                 "session_name": self._session_name,
@@ -674,6 +704,7 @@ class WebSniperManager:
             self._checks = max(0, int(raw.get("checks") or 0))
             self._webhook_hits = max(0, int(raw.get("webhook_hits") or 0))
             self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
+            self._downgrade_releases = max(0, int(raw.get("downgrade_releases") or 0))
             self._status_text = str(raw.get("status_text") or self._status_text)
             self._last_error = str(raw.get("last_error") or "")
             self._adopted_runtime = (
@@ -1064,6 +1095,8 @@ class WebSniperManager:
             self._min_vram_gb = vram_floor
             self._auto_reject_low_vram = bool(auto_reject_low_vram) and vram_floor > 0
             self._vram_rejections = 0
+            self._downgrade_releases = 0
+            self._downgrade_release_retry_after.clear()
             self._poll_interval = clamped_poll
             self._extension_interval = clamped_ext_iv
             self._session_name = (session_name or "").strip()
@@ -1453,6 +1486,129 @@ class WebSniperManager:
                 pass
         return {"ok": True, "adopted": adopted, **self.get_status()}
 
+    def _get_protected_endpoints(self, account_id: str) -> set[str]:
+        """Endpoints that MUST NEVER be auto-released as unwanted downgraded GPUs.
+
+        Protects:
+        - pre-existing baseline endpoints present before start_watch()
+        - endpoints currently being adopted or already adopted
+        - endpoints explicitly managed in ColabHub's StateStore (created via ColabHub)
+        - endpoints holding an active multi-agent GPU lease
+        """
+        with self._lock:
+            protected = set(self._baseline_endpoints) | set(self._adopting_endpoints)
+            if self._adopted_runtime and self._adopted_runtime.get("endpoint"):
+                protected.add(str(self._adopted_runtime["endpoint"]))
+        # Protect runtimes explicitly created/managed through ColabHub
+        try:
+            store_fn = getattr(self._engine, "_state_store", None)
+            if callable(store_fn):
+                store = store_fn(account_id)
+                sessions = store.list() if hasattr(store, "list") else {}
+                if isinstance(sessions, dict):
+                    for sess in sessions.values():
+                        ep = str(getattr(sess, "endpoint", "") or "")
+                        if ep:
+                            protected.add(ep)
+        except Exception:
+            pass
+        # Protect runtimes leased by concurrent subagents
+        try:
+            from gpu_leases import GpuLeaseManager
+
+            leases = GpuLeaseManager().list_leases(account_id=account_id, filter_by_account=True)
+            if isinstance(leases, dict):
+                for ep in leases.keys():
+                    if ep:
+                        protected.add(str(ep))
+        except Exception:
+            pass
+        return protected
+
+    def cleanup_downgraded_runtimes(
+        self,
+        *,
+        run_id: Optional[int] = None,
+        source: str = "poll",
+        assignments: Optional[list[Any]] = None,
+        record_miss: bool = True,
+    ) -> list[dict[str, str]]:
+        """Auto-release newly spawned non-target GPUs silently downgraded by Colab Web (e.g. H100 -> A100/L4/T4).
+
+        Strictly skips baseline, ColabHub-managed, adopting, and GPU-leased endpoints so pre-existing
+        or user-owned runtimes are never affected.
+        """
+        with self._lock:
+            if not self._watching or not self._auto_release_downgraded:
+                return []
+            if run_id is not None and run_id != self._run_id:
+                return []
+            aid = self._account_id
+            target_order = [
+                str(t.get("accelerator") or "").upper()
+                for t in self._targets_queue
+                if t.get("accelerator")
+            ]
+            target_hws = set(target_order)
+            rejected = set(self._rejected_endpoints)
+            retry_after = dict(self._downgrade_release_retry_after)
+        if not aid or not target_hws:
+            return []
+
+        if assignments is None:
+            assignments = self._list_assignments_fn(aid)
+        if not assignments:
+            return []
+
+        protected = self._get_protected_endpoints(aid)
+        primary_hw = target_order[0]
+        now_mono = time.monotonic()
+        released: list[dict[str, str]] = []
+
+        for a in assignments:
+            ep = str(getattr(a, "endpoint", "") or "").strip()
+            if not ep or ep in protected or ep in rejected:
+                continue
+            if retry_after.get(ep, 0.0) > now_mono:
+                continue
+            acc_obj = getattr(a, "accelerator", None)
+            acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
+            hw = hardware_label(acc_val).upper()
+            if hw in target_hws:
+                continue
+            rn = str(getattr(a, "runtime_name", "") or "").strip()
+            ok = False
+            try:
+                ok = bool(self._unassign_endpoint_fn(aid, ep, rn))
+            except Exception as exc:
+                logger.warning("Auto-release downgraded runtime %s (%s) raised: %s", ep, hw, exc)
+                ok = False
+
+            if ok:
+                with self._lock:
+                    self._rejected_endpoints.add(ep)
+                    self._downgrade_releases += 1
+                    self._downgrade_release_retry_after.pop(ep, None)
+                    self._backend_cache_mono = 0.0
+                if record_miss:
+                    try:
+                        record_sniper_outcome(primary_hw, hit=False, source="web")
+                    except Exception:
+                        pass
+                self._push_log(
+                    f"检测到 Colab 网页端将 {primary_hw} 静默降级为 {hw}（非目标规格，{ep[:18]}），已自动释放以防空转扣费与触发「会话太多」上限",
+                    "warn",
+                    hardware=primary_hw,
+                )
+                released.append({"endpoint": ep, "hardware": hw, "target": primary_hw})
+            else:
+                with self._lock:
+                    self._downgrade_release_retry_after[ep] = now_mono + 25.0
+
+        if released:
+            self._save_state()
+        return released
+
     def _scan_and_adopt_once(self, run_id: int, source: str) -> bool:
         """Check `list_assignments()` for a newly created runtime outside baseline. Returns True if adopted."""
         with self._lock:
@@ -1488,6 +1644,16 @@ class WebSniperManager:
         live_eps = {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
         with self._lock:
             self._baseline_endpoints &= live_eps
+
+        # Automatically release any newly-spawned silent downgrade (e.g. H100 -> A100/L4/T4)
+        # outside baseline/managed/leased endpoints so downgraded GPUs never burn CU or cause "会话太多".
+        if target_hws:
+            self.cleanup_downgraded_runtimes(
+                run_id=run_id,
+                source=source,
+                assignments=assignments,
+                record_miss=True,
+            )
 
         new_assignments = []
         for a in assignments:
@@ -1888,7 +2054,24 @@ class WebSniperManager:
 
         if logged_any:
             self._save_state()
-        return self.get_extension_state()
+
+        # When extension reports a silent downgrade or "会话太多", immediately sweep & release
+        # any newly-spawned unwanted downgraded runtimes so the session slot frees up right away.
+        recovered_downgraded = 0
+        if bool(payload.get("cleanup_downgraded")) or reply_status in (
+            "downgraded",
+            "too_many_sessions",
+        ):
+            released_items = self.cleanup_downgraded_runtimes(
+                source="extension_cleanup",
+                record_miss=False,
+            )
+            recovered_downgraded = len(released_items)
+
+        state_resp = self.get_extension_state()
+        if recovered_downgraded > 0 or bool(payload.get("too_many_sessions")):
+            state_resp["recovered_downgraded"] = recovered_downgraded
+        return state_resp
 
     def on_extension_acquired(self, payload: dict[str, Any]) -> dict[str, Any]:
         gpu_hint = str(payload.get("gpu_hint") or payload.get("gpu") or "").strip()
@@ -1966,6 +2149,7 @@ class WebSniperManager:
                 "min_vram_gb": self._min_vram_gb,
                 "auto_reject_low_vram": self._auto_reject_low_vram,
                 "vram_rejections": self._vram_rejections,
+                "downgrade_releases": self._downgrade_releases,
                 "poll_interval": self._poll_interval,
                 "extension_interval": self._extension_interval,
                 "scheduled_start_at": self._scheduled_start_at,

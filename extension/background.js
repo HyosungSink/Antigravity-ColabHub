@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.6.3";
+const EXT_VERSION = "1.6.4";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -30,6 +30,7 @@ const DEFAULT_RUNTIME = {
   state: "idle",
   attempt: 0,
   pendingAttempt: null,
+  tooManySessionsStreak: 0,
   currentTarget: "",
   tabUrl: "",
   lastMessage: "等待一键配对本地 Bridge（在 ColabHub 面板点击开始网页抢卡即可自动配对）",
@@ -159,8 +160,14 @@ async function waitForTabComplete(tabId, timeoutMs = 12000) {
 
 async function ensureNotebookColabTab() {
   const existing = await findColabTab();
-  if (existing && typeof existing.id === "number" && isNotebookColabUrl(existing.url)) {
-    return existing;
+  if (existing && typeof existing.id === "number") {
+    if (isNotebookColabUrl(existing.url)) {
+      return existing;
+    }
+    // Never spawn duplicate Untitled*.ipynb tabs while an existing Colab tab is still redirecting/loading
+    if (existing.status === "loading" || String(existing.url || "").includes("#create=true")) {
+      return (await waitForTabComplete(existing.id, 10000)) || existing;
+    }
   }
   const rt = await getRuntime();
   const now = Date.now();
@@ -526,6 +533,7 @@ async function syncAndRunTick(forceAttempt = false) {
         type: "COLABHUB_RUN_ATTEMPT",
         target: targetHw,
         highMem,
+        allowedTargets: targets,
         attempt: nextAttempt,
       });
 
@@ -587,6 +595,7 @@ async function syncAndRunTick(forceAttempt = false) {
           {
             state: "connected",
             pendingAttempt: null,
+            tooManySessionsStreak: 0,
             currentTarget: "",
             tabUrl: "",
             awaitingResume: false,
@@ -608,22 +617,30 @@ async function syncAndRunTick(forceAttempt = false) {
       }
 
       const interval = Number(remoteState?.interval_seconds || latestCfg.intervalSec || 30);
-      const nextSec = reply.backoffSec ? Math.max(interval, reply.backoffSec) : interval;
       const replyStatusLower = String(reply.status || "").toLowerCase();
       const isWaiting = replyStatusLower === "waiting";
-      const effAttempt = isWaiting ? (prevAttempt > 0 ? prevAttempt : 1) : nextAttempt;
-      const effTarget = isWaiting
-        ? (pendingPrev && pendingPrev.target) || curRt.currentTarget || targetHw
-        : targetHw;
+      const isDowngraded = replyStatusLower === "downgraded";
+      const isTooMany = replyStatusLower === "too_many_sessions";
+      // Downgrade / too-many-sessions resolving an in-flight previous attempt should reuse its attempt number
+      // instead of double-counting a miss for both round N and round N+1.
+      const resolvesPending = (isDowngraded || isTooMany) && Boolean(pendingPrev);
+      const effAttempt =
+        isWaiting || resolvesPending ? (pendingPrev ? pendingPrev.attempt : Math.max(1, prevAttempt)) : nextAttempt;
+      const effTarget =
+        isWaiting || resolvesPending
+          ? (pendingPrev && pendingPrev.target) || curRt.currentTarget || targetHw
+          : targetHw;
       const isExplicitMiss =
         reply.outcome === "miss" ||
-        ["no_gpu", "failed", "unavailable", "miss"].includes(replyStatusLower);
+        ["no_gpu", "failed", "unavailable", "miss", "downgraded", "too_many_sessions"].includes(
+          replyStatusLower
+        );
 
       // If previous round was waiting for async Colab allocation and did not connect
       // (either a stale backend error dialog appeared or Colab quietly returned to disconnected),
       // emit `previous_miss` so heatmap & full per-chip archive accurately record that miss.
       let prevMissPayload = null;
-      if (!isWaiting && (reply.previousMiss || pendingPrev)) {
+      if (!isWaiting && !resolvesPending && (reply.previousMiss || pendingPrev)) {
         const pmAttempt = pendingPrev ? pendingPrev.attempt : Math.max(1, effAttempt - 1);
         const pmTarget = (pendingPrev && pendingPrev.target) || effTarget;
         if (pmAttempt > 0 && pmTarget) {
@@ -651,18 +668,7 @@ async function syncAndRunTick(forceAttempt = false) {
         );
       }
 
-      await updateRuntime(
-        {
-          state: "sniping",
-          awaitingResume: false,
-          attempt: effAttempt,
-          pendingAttempt: nextPending,
-          currentTarget: effTarget,
-          tabUrl: tab.url || "",
-          lastMessage: reply.message || `第 ${effAttempt} 轮尝试 ${effTarget}`,
-        },
-        `第 ${effAttempt} 轮 (${effTarget}): ${reply.message || reply.status}`
-      );
+      let hbResp = null;
       try {
         const hbBody = {
           state: "sniping",
@@ -676,11 +682,101 @@ async function syncAndRunTick(forceAttempt = false) {
         if (isExplicitMiss) {
           hbBody.outcome = "miss";
         }
+        if (isDowngraded || isTooMany) {
+          hbBody.cleanup_downgraded = true;
+          if (reply.downgradedTo) hbBody.downgraded_to = String(reply.downgradedTo);
+          if (reply.released || reply.releasedCurrentTab) hbBody.released_in_browser = true;
+          if (isTooMany) hbBody.too_many_sessions = true;
+        }
         if (prevMissPayload) {
           hbBody.previous_miss = prevMissPayload;
         }
-        await callBridge("/api/heartbeat", "POST", hbBody);
+        hbResp = await callBridge("/api/heartbeat", "POST", hbBody);
       } catch {}
+
+      if (isStale()) return;
+
+      // Smart auto-recovery vs. safe pause for Colab "会话太多 / Too many sessions":
+      if (isTooMany) {
+        const backendRecovered = Number(hbResp?.recovered_downgraded || 0);
+        const recoveredAny = backendRecovered > 0 || Boolean(reply.releasedCurrentTab);
+        const prevStreak = Number(curRt.tooManySessionsStreak || 0);
+        const nextStreak = recoveredAny ? 0 : prevStreak + 1;
+
+        if (!recoveredAny && nextStreak >= 2) {
+          const pauseMsg =
+            "Colab 持续提示「会话太多」且后端未发现可自动清理的降级实例，请在 Chrome 点击「管理会话」终止不需要的旧会话后继续";
+          await setConfig({ enabled: false });
+          if (myGen === runGeneration) {
+            await chrome.alarms.clear(ALARM_TICK);
+          }
+          await updateRuntime(
+            {
+              state: "paused_human",
+              pendingAttempt: null,
+              tooManySessionsStreak: nextStreak,
+              pausedHuman: true,
+              awaitingResume: true,
+              pausedReason: "too_many_sessions",
+              attempt: effAttempt,
+              currentTarget: effTarget,
+              tabUrl: tab.url || "",
+              lastMessage: pauseMsg,
+            },
+            `安全暂停（会话上限）：${pauseMsg}`
+          );
+          try {
+            await callBridge("/api/pause_human", "POST", {
+              reason: "too_many_sessions",
+              message: pauseMsg,
+              tab_url: tab.url || "",
+            });
+          } catch {}
+          await ensureIdleHeartbeatAlarm();
+          chrome.notifications.create({
+            type: "basic",
+            iconUrl: "icons/icon128.png",
+            title: "ColabHub 暂停：Colab 会话数量达到上限",
+            message: pauseMsg,
+          });
+          return;
+        }
+
+        const waitSec = recoveredAny ? Math.max(interval, 35) : Math.max(interval, 45);
+        const recMsg = recoveredAny
+          ? `已自动释放${backendRecovered > 0 ? ` ${backendRecovered} 台` : ""}网页降级实例腾出会话槽位，${waitSec}s 后继续抢 ${effTarget}`
+          : `Colab 提示「会话太多」，已关闭弹窗并等待 ${waitSec}s 让会话释放后自动重试（第 ${nextStreak}/2 次）`;
+        await updateRuntime(
+          {
+            state: "sniping",
+            awaitingResume: false,
+            attempt: effAttempt,
+            pendingAttempt: null,
+            tooManySessionsStreak: nextStreak,
+            currentTarget: effTarget,
+            tabUrl: tab.url || "",
+            lastMessage: recMsg,
+          },
+          `第 ${effAttempt} 轮 (${effTarget}): ${recMsg}`
+        );
+        if (!isStale()) await scheduleNextAlarm(waitSec);
+        return;
+      }
+
+      const nextSec = reply.backoffSec ? Math.max(interval, reply.backoffSec) : interval;
+      await updateRuntime(
+        {
+          state: "sniping",
+          awaitingResume: false,
+          attempt: effAttempt,
+          pendingAttempt: nextPending,
+          tooManySessionsStreak: 0,
+          currentTarget: effTarget,
+          tabUrl: tab.url || "",
+          lastMessage: reply.message || `第 ${effAttempt} 轮尝试 ${effTarget}`,
+        },
+        `第 ${effAttempt} 轮 (${effTarget}): ${reply.message || reply.status}`
+      );
       if (!isStale()) await scheduleNextAlarm(nextSec);
     } catch (err) {
       if (isStale()) return;
@@ -808,6 +904,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
               remoteTargets: Array.isArray(pairRes.state?.targets) ? pairRes.state.targets : [],
               state: "sniping",
               attempt: 0,
+              pendingAttempt: null,
+              tooManySessionsStreak: 0,
               autoOpenedAt: 0,
               pausedHuman: false,
               pausedReason: "",
@@ -900,6 +998,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             userStoppedManually: false,
             attempt: 0,
             pendingAttempt: null,
+            tooManySessionsStreak: 0,
             autoOpenedAt: 0,
             currentTarget: "",
             tabUrl: "",
@@ -925,6 +1024,7 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             remoteControlled: false,
             userStoppedManually: true,
             pendingAttempt: null,
+            tooManySessionsStreak: 0,
             currentTarget: "",
             tabUrl: "",
             awaitingResume: false,

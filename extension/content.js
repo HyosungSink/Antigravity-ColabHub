@@ -144,6 +144,29 @@
     return null;
   }
 
+  function detectTooManySessionsDialog() {
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
+      if (
+        txt.includes("会话太多") ||
+        txt.includes("打开的会话太多") ||
+        txt.includes("终止一个现有的会话") ||
+        txt.includes("工作階段過多") ||
+        txt.includes("開啟的工作階段過多") ||
+        txt.includes("終止現有的工作階段") ||
+        txt.includes("too many sessions") ||
+        txt.includes("too many active sessions") ||
+        txt.includes("terminate other sessions") ||
+        txt.includes("terminate an existing session") ||
+        txt.includes("セッションが多すぎます") ||
+        txt.includes("세션이 너무 많습니다")
+      ) {
+        return { dialog: dlg, text: txt.slice(0, 200) };
+      }
+    }
+    return null;
+  }
+
   function detectBackendErrorDialog() {
     for (const dlg of getOpenDialogs()) {
       const txt = getDeepText(dlg).toLowerCase();
@@ -160,6 +183,70 @@
       }
     }
     return null;
+  }
+
+  function normalizeHwName(raw) {
+    const u = String(raw || "").trim().toUpperCase().replace(/[^A-Z0-9-]/g, "");
+    if (!u) return "";
+    if (u === "V5E" || u === "V5E-1" || u === "V5E1") return "V5E1";
+    if (u === "V6E" || u === "V6E-1" || u === "V6E1") return "V6E1";
+    return u;
+  }
+
+  function detectDowngradeToast() {
+    const candidates = queryAllDeep(
+      'colab-snackbar, mwc-snackbar, md-snackbar, paper-toast, [role="status"], [role="alert"], .snackbar, .colab-snackbar'
+    );
+    for (const el of candidates) {
+      if (!isVisible(el)) continue;
+      const rawTxt = getDeepText(el);
+      if (!rawTxt || rawTxt.length > 320) continue;
+      const lower = rawTxt.toLowerCase();
+      const isDowngrade =
+        lower.includes("所选的 gpu 类型不可用") ||
+        lower.includes("所选的加速器不可用") ||
+        lower.includes("所選的 gpu 類型無法使用") ||
+        lower.includes("selected gpu type is unavailable") ||
+        lower.includes("selected accelerator is unavailable") ||
+        ((lower.includes("您现在已连接到") ||
+          lower.includes("您目前已連線至") ||
+          lower.includes("you are now connected to")) &&
+          (lower.includes("不可用") ||
+            lower.includes("無法使用") ||
+            lower.includes("unavailable")));
+      if (!isDowngrade) continue;
+      const m =
+        rawTxt.match(
+          /(?:已连接到|已連線至|connected\s+to(?:\s+an?)?)\s*(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/i
+        ) || rawTxt.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/i);
+      return {
+        element: el,
+        hardware: m ? normalizeHwName(m[1]) : "",
+        text: rawTxt.slice(0, 180),
+      };
+    }
+    return null;
+  }
+
+  function dismissDowngradeToast(el) {
+    if (!el) return;
+    const buttons = queryAllDeep("button, md-icon-button, mwc-icon-button, colab-toolbar-button", el);
+    for (const btn of buttons) {
+      if (!isVisible(btn)) continue;
+      const meta = getControlMeta(btn);
+      const comb = `${meta.label} ${meta.text}`.trim().toLowerCase();
+      if (
+        comb === "×" ||
+        comb === "x" ||
+        comb.includes("close") ||
+        comb.includes("dismiss") ||
+        comb.includes("关闭") ||
+        comb.includes("關閉")
+      ) {
+        btn.click();
+        return;
+      }
+    }
   }
 
   function dismissInformationalDialog(dlg) {
@@ -602,45 +689,246 @@
     return false;
   }
 
+  async function clickDisconnectAndDeleteMenuItem() {
+    const menuItems = queryAllDeep('[role="menuitem"], .goog-menuitem, md-menu-item, mwc-list-item');
+    let fallbackItem = null;
+    for (const item of menuItems) {
+      if (!isVisible(item)) continue;
+      const txt = getDeepText(item).toLowerCase();
+      if (txt.includes("manage") || txt.includes("管理会话") || txt.includes("管理工作階段")) {
+        continue;
+      }
+      if (
+        txt.includes("disconnect and delete runtime") ||
+        txt.includes("断开连接并删除运行时") ||
+        txt.includes("中斷連線並刪除執行階段") ||
+        txt.includes("ランタイムを接続解除して削除") ||
+        txt.includes("런타임 연결 해제 및 삭제")
+      ) {
+        dispatchClosureClick(item);
+        await sleep(450);
+        return true;
+      }
+      if (
+        !fallbackItem &&
+        (txt.includes("disconnect runtime") ||
+          txt.includes("断开运行时") ||
+          txt.includes("中斷執行階段"))
+      ) {
+        fallbackItem = item;
+      }
+    }
+    if (fallbackItem) {
+      dispatchClosureClick(fallbackItem);
+      await sleep(450);
+      return true;
+    }
+    return false;
+  }
+
+  async function confirmDisconnectDialog() {
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
+      // Never click inside login, CAPTCHA, or Manage Sessions dialogs
+      if (
+        txt.includes("captcha") ||
+        txt.includes("sign in") ||
+        txt.includes("登录") ||
+        txt.includes("manage sessions") ||
+        txt.includes("管理会话") ||
+        txt.includes("会话太多") ||
+        txt.includes("too many sessions")
+      ) {
+        continue;
+      }
+      const isDisconnectConfirm =
+        txt.includes("disconnect and delete") ||
+        txt.includes("断开连接并删除") ||
+        txt.includes("中斷連線並刪除") ||
+        txt.includes("terminate") ||
+        txt.includes("删除运行时") ||
+        txt.includes("刪除執行階段") ||
+        txt.includes("are you sure") ||
+        txt.includes("确定要") ||
+        txt.includes("確定要");
+      if (!isDisconnectConfirm) continue;
+      const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+      for (const btn of buttons) {
+        if (!isVisible(btn)) continue;
+        const bt = getDeepText(btn).trim().toLowerCase();
+        if (
+          ["yes", "ok", "confirm", "disconnect", "disconnect and delete", "是", "确定", "確定", "确认", "刪除", "删除", "断开连接并删除"].includes(
+            bt
+          )
+        ) {
+          btn.click();
+          await sleep(450);
+          return true;
+        }
+      }
+    }
+    return false;
+  }
+
+  async function disconnectAndDeleteCurrentRuntime() {
+    let clicked = false;
+    let runtimeMenu = findRuntimeMenuButton();
+    if (!runtimeMenu) {
+      await tryExpandCollapsedHeader();
+      runtimeMenu = findRuntimeMenuButton();
+    }
+    if (runtimeMenu && isVisible(runtimeMenu)) {
+      dispatchClosureClick(runtimeMenu);
+      await sleep(380);
+      clicked = await clickDisconnectAndDeleteMenuItem();
+      if (!clicked) {
+        document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+        await sleep(180);
+      }
+    }
+    if (!clicked) {
+      const dropdownBtn = findConnectDropdownButton();
+      if (dropdownBtn && isVisible(dropdownBtn)) {
+        dispatchClosureClick(dropdownBtn);
+        await sleep(380);
+        clicked = await clickDisconnectAndDeleteMenuItem();
+        if (!clicked) {
+          document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+          await sleep(180);
+        }
+      }
+    }
+    if (!clicked) {
+      return { ok: false, disconnected: false };
+    }
+    await confirmDisconnectDialog();
+    const deadline = Date.now() + 4500;
+    while (Date.now() < deadline) {
+      await sleep(300);
+      const st = isRuntimeConnected();
+      if (!st.connected && !st.connecting) {
+        return { ok: true, disconnected: true };
+      }
+    }
+    const finalSt = isRuntimeConnected();
+    return { ok: true, disconnected: !finalSt.connected };
+  }
+
   const SPECIFIC_ACCEL_TARGETS = new Set(["H100", "G4", "A100", "L4", "T4", "V5E1", "V6E1"]);
+
+  function matchesSingleTarget(hwUpper, isCpu, targetHw) {
+    const targetUpper = normalizeHwName(targetHw || "A100") || "A100";
+    if (targetUpper === "CPU") return true;
+    if (isCpu || hwUpper === "CPU") return false;
+    if (SPECIFIC_ACCEL_TARGETS.has(targetUpper)) {
+      if (!hwUpper || hwUpper === "GPU") return false;
+      return hwUpper === targetUpper || targetUpper.startsWith(hwUpper);
+    }
+    if (hwUpper && hwUpper !== "GPU") {
+      return hwUpper === targetUpper || targetUpper.startsWith(hwUpper);
+    }
+    return Boolean(hwUpper);
+  }
 
   function matchesTarget(conn, targetHw) {
     if (!conn.connected) return false;
-    const targetUpper = String(targetHw || "A100").toUpperCase();
-    if (targetUpper === "CPU") return true;
-    // Never classify a plain CPU runtime as a successfully acquired GPU/TPU
-    if (conn.isCpu) return false;
-    const hintUpper = String(conn.gpuHint || "").toUpperCase();
-    if (SPECIFIC_ACCEL_TARGETS.has(targetUpper)) {
-      // Do not treat generic "GPU" as matching a specific card; let backend adopt verify exact hardware
-      if (!hintUpper || hintUpper === "GPU") return false;
-      return hintUpper === targetUpper || targetUpper.startsWith(hintUpper);
-    }
-    if (hintUpper && hintUpper !== "GPU") {
-      return hintUpper === targetUpper || targetUpper.startsWith(hintUpper);
-    }
-    return Boolean(hintUpper);
+    const hintUpper = normalizeHwName(conn.gpuHint || "");
+    return matchesSingleTarget(hintUpper, Boolean(conn.isCpu), targetHw);
   }
 
-  async function runAttempt(targetHw, highMem) {
+  function normalizeAllowedTargets(targetHw, allowedTargets) {
+    const list = Array.isArray(allowedTargets) && allowedTargets.length > 0 ? allowedTargets : [targetHw];
+    const out = [];
+    for (const item of list) {
+      const norm = normalizeHwName(item);
+      if (norm && !out.includes(norm)) out.push(norm);
+    }
+    const primary = normalizeHwName(targetHw);
+    if (primary && !out.includes(primary)) out.unshift(primary);
+    return out.length > 0 ? out : ["A100"];
+  }
+
+  function findMatchedAllowedTarget(conn, targetHw, allowedTargets) {
+    if (!conn.connected) return "";
+    const hintUpper = normalizeHwName(conn.gpuHint || "");
+    const allowed = normalizeAllowedTargets(targetHw, allowedTargets);
+    for (const candidate of allowed) {
+      if (matchesSingleTarget(hintUpper, Boolean(conn.isCpu), candidate)) {
+        return hintUpper && hintUpper !== "GPU" ? hintUpper : candidate;
+      }
+    }
+    return "";
+  }
+
+  function isHardwareAllowed(hwName, targetHw, allowedTargets) {
+    const hwUpper = normalizeHwName(hwName);
+    if (!hwUpper) return false;
+    const allowed = normalizeAllowedTargets(targetHw, allowedTargets);
+    return allowed.some((cand) => matchesSingleTarget(hwUpper, hwUpper === "CPU", cand));
+  }
+
+  async function handleUnwantedDowngrade(targetHw, actualHw, downgradeToast, withPrev) {
+    if (downgradeToast && downgradeToast.element) {
+      dismissDowngradeToast(downgradeToast.element);
+      await sleep(150);
+    }
+    const disc = await disconnectAndDeleteCurrentRuntime();
+    const actualLabel = actualHw || "非目标规格";
+    const releaseNote = disc.disconnected
+      ? "已自动断开并删除该降级运行时"
+      : "已通知后端接管侧自动释放该降级运行时";
+    return withPrev({
+      status: "downgraded",
+      outcome: "miss",
+      downgradedTo: actualLabel,
+      released: Boolean(disc.disconnected),
+      backoffSec: 35,
+      message: `Colab 网页端将 ${targetHw} 静默降级为 ${actualLabel}，${releaseNote}`,
+    });
+  }
+
+  async function handleTooManySessions(tooManyDlg, targetHw, allowedTargets, withPrev) {
+    const downgradeToast = detectDowngradeToast();
+    const downgradedTo = downgradeToast ? downgradeToast.hardware : "";
+    if (downgradeToast && downgradeToast.element) {
+      dismissDowngradeToast(downgradeToast.element);
+    }
+    // Dismiss "会话太多" via Cancel / 取消 so the notebook tab is never wedged behind the modal
+    dismissInformationalDialog(tooManyDlg.dialog);
+    await sleep(350);
+
+    // If THIS sniping tab itself is attached to an unwanted downgraded runtime, terminate it right now
+    let releasedCurrentTab = false;
+    const connAfter = isRuntimeConnected();
+    if (connAfter.connected && !findMatchedAllowedTarget(connAfter, targetHw, allowedTargets)) {
+      const disc = await disconnectAndDeleteCurrentRuntime();
+      releasedCurrentTab = Boolean(disc.disconnected);
+    }
+    const downNote = downgradedTo ? `（同时检测到静默降级为 ${downgradedTo}）` : "";
+    const relNote = releasedCurrentTab ? "，已自动断开当前页降级运行时并通知后端清理" : "，已关闭弹窗并通知后端检查清理降级会话";
+    return withPrev({
+      status: "too_many_sessions",
+      outcome: "miss",
+      downgradedTo,
+      releasedCurrentTab,
+      backoffSec: 35,
+      message: `Colab 弹出「会话太多」上限提示${downNote}${relNote}`,
+    });
+  }
+
+  async function runAttempt(targetHw, highMem, allowedTargets) {
     // 1. Strict Human Safety Gate first (NEVER touch login/CAPTCHA)
     const gate = detectHumanGate();
     if (gate) return { status: "paused_human", ...gate };
 
-    // 2. Check if already connected to target hardware
-    const conn = isRuntimeConnected();
-    if (matchesTarget(conn, targetHw)) {
-      return {
-        status: "connected",
-        gpuHint: conn.gpuHint || targetHw,
-        message: `检测到 Colab 网页端已连上 ${conn.gpuHint || targetHw}`,
-      };
-    }
-    if (conn.connecting) {
-      return { status: "waiting", message: "Colab 网页端正在分配/连接中，等待结果" };
+    // 2. Check blocking "Too many sessions" / "会话太多" modal BEFORE isRuntimeConnected()
+    //    (Colab keeps showing "正在连接" in the top-right behind this modal!)
+    const tooManyFirst = detectTooManySessionsDialog();
+    if (tooManyFirst) {
+      return await handleTooManySessions(tooManyFirst, targetHw, allowedTargets, (x) => x);
     }
 
-    // 3. Detect & dismiss any stale "Cannot connect to GPU backend" notice from previous round,
+    // 3. Detect & dismiss any stale "Cannot connect to GPU backend" notice BEFORE conn.connecting,
     //    preserving the failure reason so background.js reports the previous round as a miss.
     let previousMiss = null;
     const staleErr = detectBackendErrorDialog();
@@ -668,7 +956,44 @@
       return out;
     };
 
-    // 4. Open Change Runtime Type dialog & select target hardware (do NOT blind-connect if dialog fails)
+    // 4. Inspect current connection AND bottom-left silent GPU downgrade toast
+    const downgradeToast = detectDowngradeToast();
+    const conn = isRuntimeConnected();
+    const matchedHw = findMatchedAllowedTarget(conn, targetHw, allowedTargets);
+    if (matchedHw) {
+      if (downgradeToast && downgradeToast.element) {
+        dismissDowngradeToast(downgradeToast.element);
+      }
+      return {
+        status: "connected",
+        gpuHint: matchedHw,
+        message: `检测到 Colab 网页端已连上 ${matchedHw}`,
+      };
+    }
+
+    // Detect silent downgrade (e.g. requested H100, Colab connected A100/L4/T4 or CPU instead)
+    const observedDowngradeHw =
+      (downgradeToast && downgradeToast.hardware) ||
+      (conn.connected && conn.isCpu
+        ? "CPU"
+        : conn.connected && conn.gpuHint && conn.gpuHint !== "GPU"
+        ? normalizeHwName(conn.gpuHint)
+        : "");
+    const isUnwantedDowngrade = Boolean(
+      (downgradeToast && (!observedDowngradeHw || !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))) ||
+        (conn.connected &&
+          observedDowngradeHw &&
+          !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))
+    );
+    if (isUnwantedDowngrade) {
+      return await handleUnwantedDowngrade(targetHw, observedDowngradeHw, downgradeToast, withPrev);
+    }
+
+    if (conn.connecting) {
+      return withPrev({ status: "waiting", message: "Colab 网页端正在分配/连接中，等待结果" });
+    }
+
+    // 5. Open Change Runtime Type dialog & select target hardware (do NOT blind-connect if dialog fails)
     const opened = await openChangeRuntimeDialog();
     const dlg = opened ? findActiveRuntimeDialog() : null;
     if (!opened || !dlg) {
@@ -686,33 +1011,60 @@
       return withPrev({ status: "retry", message: sel.reason });
     }
 
-    // 5. Re-check Human Gate before clicking Connect
+    // 6. Re-check Human Gate and Too Many Sessions before clicking Connect
     const gate2 = detectHumanGate();
     if (gate2) return withPrev({ status: "paused_human", ...gate2 });
+    const tooManyMid = detectTooManySessionsDialog();
+    if (tooManyMid) {
+      return await handleTooManySessions(tooManyMid, targetHw, allowedTargets, withPrev);
+    }
 
     // Saving a new runtime type may already trigger auto-connect; click Connect only if not already connecting/connected
     const midConn = isRuntimeConnected();
-    if (!midConn.connecting && !matchesTarget(midConn, targetHw)) {
+    if (!midConn.connecting && !findMatchedAllowedTarget(midConn, targetHw, allowedTargets)) {
       const clicked = await triggerConnectButton();
       if (!clicked && !isRuntimeConnected().connecting) {
         return withPrev({ status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" });
       }
     }
 
-    // 6. Wait briefly to catch instant connection, backend error, or human challenge
+    // 7. Wait briefly to catch instant connection, silent downgrade, too many sessions, backend error, or human challenge
     await sleep(3500);
 
     const gate3 = detectHumanGate();
     if (gate3) return withPrev({ status: "paused_human", ...gate3 });
 
+    const tooManyAfter = detectTooManySessionsDialog();
+    if (tooManyAfter) {
+      return await handleTooManySessions(tooManyAfter, targetHw, allowedTargets, withPrev);
+    }
+
+    const afterToast = detectDowngradeToast();
     const afterConn = isRuntimeConnected();
-    if (matchesTarget(afterConn, targetHw)) {
+    const afterMatched = findMatchedAllowedTarget(afterConn, targetHw, allowedTargets);
+    if (afterMatched) {
+      if (afterToast && afterToast.element) dismissDowngradeToast(afterToast.element);
       return withPrev({
         status: "connected",
-        gpuHint: afterConn.gpuHint || targetHw,
-        message: `已成功连上 ${afterConn.gpuHint || targetHw}`,
+        gpuHint: afterMatched,
+        message: `已成功连上 ${afterMatched}`,
       });
     }
+
+    const afterDownHw =
+      (afterToast && afterToast.hardware) ||
+      (afterConn.connected && afterConn.isCpu
+        ? "CPU"
+        : afterConn.connected && afterConn.gpuHint && afterConn.gpuHint !== "GPU"
+        ? normalizeHwName(afterConn.gpuHint)
+        : "");
+    if (
+      (afterToast && (!afterDownHw || !isHardwareAllowed(afterDownHw, targetHw, allowedTargets))) ||
+      (afterConn.connected && afterDownHw && !isHardwareAllowed(afterDownHw, targetHw, allowedTargets))
+    ) {
+      return await handleUnwantedDowngrade(targetHw, afterDownHw, afterToast, withPrev);
+    }
+
     if (afterConn.connected && !afterConn.isCpu && (!afterConn.gpuHint || afterConn.gpuHint === "GPU")) {
       return withPrev({
         status: "waiting",
@@ -779,7 +1131,7 @@
       return false;
     }
     if (msg && msg.type === "COLABHUB_RUN_ATTEMPT") {
-      runAttempt(msg.target, Boolean(msg.highMem))
+      runAttempt(msg.target, Boolean(msg.highMem), msg.allowedTargets)
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ status: "error", message: err?.message || String(err) }));
       return true;

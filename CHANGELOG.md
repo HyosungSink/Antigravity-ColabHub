@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.4 (2027-01-01)
+- **Web Sniper Silent GPU Downgrade Auto-Release & "Too Many Sessions" Recovery (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
+  - Detected Colab Web's silent GPU downgrade snackbar (`"所选的 GPU 类型不可用。您现在已连接到 A100/L4/T4。"` / `"The selected GPU type is unavailable. You are now connected to ..."`) and non-target active runtimes in `extension/content.js`; automatically disconnects and deletes the unwanted downgraded runtime on the sniping tab via `"Disconnect and delete runtime"` (`断开连接并删除运行时`) while still accepting cards listed in the user's configured fallback queue.
+  - Prioritized `"Too many sessions"` (`会话太多`) and backend error dialog detection **before** `isRuntimeConnected().connecting` so Colab's lingering top-right `"正在连接"` badge can no longer mask blocking modals and deadlock the extension.
+  - Added backend defense-in-depth `WebSniperManager.cleanup_downgraded_runtimes()` inside both the 8s watch loop and extension heartbeat recovery (`recovered_downgraded`), automatically releasing newly-spawned unprotected non-target downgraded GPUs while strictly safeguarding pre-existing `baseline_endpoints`, ColabHub-managed `StateStore` sessions, and active `GpuLeaseManager` leases.
+  - Added smart auto-recovery vs. safe pause in `extension/background.js` (`tooManySessionsStreak`): automatically recovers and retries when a downgraded session is freed, or safely pauses with a desktop notification if user-owned external sessions genuinely hold all Colab session slots; also prevents spawning duplicate `Untitled*.ipynb` tabs while a Colab tab is still loading.
+
 ## v1.6.3 (2027-01-01)
 - **Web Sniper Delayed Failure (`previous_miss`) Tracking & Per-Round Logging (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
   - Preserved delayed `"Cannot connect to GPU backend"` / quota dialog details when dismissing `staleErr` at the start of the next round in `extension/content.js` instead of silently dropping the previous round's failure, and applied 180s backoff when delayed quota warnings appear.
