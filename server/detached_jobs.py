@@ -18,12 +18,14 @@ import inspect
 import json
 import logging
 import re
+import subprocess
+import sys
 import threading
 import time
 import uuid
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
 
 from engine_utils import build_env_prelude, hardware_label, strip_ansi
 from keepalive import append_hub_log
@@ -38,6 +40,26 @@ from settings import (
 )
 
 logger = logging.getLogger("colabhub.detached-jobs")
+
+
+def _send_job_notification(title: str, body: str) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
+        proc = subprocess.Popen(
+            [
+                "osascript",
+                "-e",
+                f'display notification "{safe_body}" with title "{safe_title}" sound name "Glass"',
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+        threading.Thread(target=proc.wait, name="colabhub-job-notify-reap", daemon=True).start()
+    except Exception:
+        pass
 
 MAX_PERSISTED_JOBS = 50
 MAX_LOSS_POINTS = 80
@@ -1073,3 +1095,82 @@ class DetachedJobManager:
             if len(out) >= limit:
                 break
         return out
+
+    def check_running_jobs(
+        self,
+        *,
+        active_endpoints: Optional[set[str]] = None,
+        account: str = "",
+        notify_fn: Callable[[str, str], None] = _send_job_notification,
+    ) -> dict[str, Any]:
+        """Background sweep for running detached jobs: updates status/ETA and alerts on finish or failure."""
+        acct_f = normalize_account_id(
+            resolve_account_id(load_settings(), account, strict=False) or account
+        )
+        running = [
+            it
+            for it in self._load_registry()
+            if it.get("status") == "running"
+            and (not acct_f or normalize_account_id(it.get("account_id")) == acct_f)
+        ]
+        checked = 0
+        transitioned: list[dict[str, Any]] = []
+        errors: list[str] = []
+
+        for job in running:
+            ep = str(job.get("endpoint") or "")
+            jid = str(job.get("job_id") or "")
+            if not jid:
+                continue
+            # If caller passed confirmed active endpoints and VM is gone, mark vm_gone & notify once
+            if active_endpoints is not None and ep and ep not in active_endpoints:
+                rec = self._find_job(jid)
+                if rec and rec.get("status") == "running":
+                    rec["status"] = "vm_gone"
+                    rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+                    if not rec.get("notified_terminal"):
+                        rec["notified_terminal"] = True
+                        self._upsert_job(rec)
+                        if not rec.get("auto_stop_on_complete"):
+                            notify_fn(
+                                "ColabHub 后台任务实例已离线",
+                                f"任务 {rec.get('label') or jid} 所在的 {rec.get('hardware') or 'VM'} ({rec.get('session')}) 已停止或释放",
+                            )
+                        transitioned.append({"job_id": jid, "status": "vm_gone"})
+                    else:
+                        self._upsert_job(rec)
+                continue
+
+            try:
+                checked += 1
+                res = self.get_job_logs(jid, tail_lines=80, account=str(job.get("account_id") or acct_f))
+                new_status = str(res.get("status") or "running")
+                if new_status in ("succeeded", "failed", "stopped"):
+                    rec = self._find_job(jid)
+                    if rec and not rec.get("notified_terminal"):
+                        rec["notified_terminal"] = True
+                        self._upsert_job(rec)
+                        lbl = str(rec.get("label") or jid)
+                        hw = str(rec.get("hardware") or "VM")
+                        sess = str(rec.get("session") or ep)
+                        rc = res.get("exit_code")
+                        if new_status == "succeeded":
+                            stop_note = "（已触发完结自动停机）" if rec.get("auto_stop_on_complete") else ""
+                            notify_fn(
+                                "ColabHub 后台任务已完成",
+                                f"{lbl} 在 {hw} ({sess}) 执行成功 (exit=0){stop_note}",
+                            )
+                            append_hub_log("info", "detached-job", f"Job {jid} ({lbl}) succeeded on {sess}")
+                        elif new_status == "failed":
+                            err_lines = (res.get("telemetry") or {}).get("error_lines") or []
+                            hint = f"：{err_lines[-1]['text'][:90]}" if err_lines else ""
+                            notify_fn(
+                                "ColabHub 后台任务执行失败",
+                                f"{lbl} 在 {hw} ({sess}) 异常退出 (exit={rc}){hint}",
+                            )
+                            append_hub_log("warn", "detached-job", f"Job {jid} ({lbl}) failed (rc={rc}) on {sess}")
+                        transitioned.append({"job_id": jid, "status": new_status, "exit_code": rc})
+            except Exception as exc:
+                errors.append(f"{jid}: {exc}")
+
+        return {"checked": checked, "transitioned": transitioned, "errors": errors}

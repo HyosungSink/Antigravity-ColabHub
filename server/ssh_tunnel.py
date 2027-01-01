@@ -15,6 +15,7 @@ Key engineering features:
 from __future__ import annotations
 
 import hashlib
+import json
 import logging
 import os
 import re
@@ -35,6 +36,7 @@ from engine_utils import hardware_label
 from keepalive import append_hub_log
 from settings import (
     SERVER_DIR,
+    atomic_write_json,
     get_data_dir,
     load_settings,
     normalize_account_id,
@@ -45,6 +47,11 @@ from ssh_bridge import ensure_ssh_keypair
 logger = logging.getLogger("colabhub.ssh")
 
 SSH_TARGET_HOST = "root@colab-runtime"
+MAX_SSH_FORWARDS_STATE_AGE_SEC = 24 * 3600
+
+
+def _ssh_forwards_state_path() -> Path:
+    return get_data_dir() / "ssh_forwards.json"
 PORT_PRESETS: tuple[dict[str, Any], ...] = (
     {"label": "TensorBoard", "port": 6006, "desc": "训练可视化曲线"},
     {"label": "Gradio", "port": 7860, "desc": "Web Demo 界面"},
@@ -717,8 +724,190 @@ class SshTunnelManager:
         }
         with self._lock:
             self._forwards.setdefault(s.endpoint, {})[lport] = entry
+        self._save_forwards_state()
         append_hub_log("info", "ssh-fwd", f"Started forward 127.0.0.1:{lport} -> {s.name}:{rport}")
         return {"ok": True, "forward": dict(entry), "forwards": self.list_forwards()}
+
+    def _save_forwards_state(self) -> None:
+        """Atomically persist active local port forwards (0o600) so reloads/restarts can auto-heal them."""
+        with self._lock:
+            serial: dict[str, list[dict[str, Any]]] = {}
+            for ep, port_map in self._forwards.items():
+                if not ep or not port_map:
+                    continue
+                serial[ep] = [
+                    {**dict(item), "saved_at": time.time()}
+                    for _lp, item in sorted(port_map.items())
+                ]
+        try:
+            atomic_write_json(
+                _ssh_forwards_state_path(),
+                {"version": 1, "updated_at": time.time(), "forwards": serial},
+                mode=0o600,
+            )
+        except Exception as exc:
+            logger.debug("Skipping ssh_forwards.json write: %s", exc)
+
+    def _load_disk_forwards(
+        self, *, max_age_sec: float = MAX_SSH_FORWARDS_STATE_AGE_SEC
+    ) -> dict[str, list[dict[str, Any]]]:
+        path = _ssh_forwards_state_path()
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        fwds = raw.get("forwards") if isinstance(raw, dict) else None
+        if not isinstance(fwds, dict):
+            return {}
+        now = time.time()
+        out: dict[str, list[dict[str, Any]]] = {}
+        for ep, items in fwds.items():
+            if not isinstance(ep, str) or not ep.strip() or not isinstance(items, list):
+                continue
+            kept: list[dict[str, Any]] = []
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                saved_at = float(item.get("saved_at") or raw.get("updated_at") or 0.0)
+                if saved_at > 0 and (now - saved_at) > float(max_age_sec):
+                    continue
+                if item.get("local_port") and item.get("remote_port"):
+                    kept.append(dict(item))
+            if kept:
+                out[ep.strip()] = kept
+        return out
+
+    def is_reverse_forward_alive(self, endpoint: str, remote_port: int) -> bool:
+        """Return True if a tracked -R reverse forward has a live ControlMaster."""
+        ep = (endpoint or "").strip()
+        with self._lock:
+            entry = (self._reverse_forwards.get(ep) or {}).get(int(remote_port))
+            cp = (
+                Path(entry["control_path"])
+                if (entry and entry.get("control_path"))
+                else (self._masters.get(ep) or build_control_socket_path(ep))
+            )
+        return bool(entry and self._is_master_alive(cp))
+
+    def restore_from_disk(
+        self,
+        *,
+        reestablish: bool = True,
+        sync: bool = False,
+        live_endpoints: Optional[set[str]] = None,
+    ) -> dict[str, Any]:
+        """Restore persisted SSH local port forwards after reload/restart (zero-downtime if ControlMaster survived)."""
+        disk = self._load_disk_forwards()
+        if not disk:
+            return {"adopted": 0, "reestablished": 0, "pending": 0}
+
+        adopted = 0
+        to_reestablish: list[dict[str, Any]] = []
+
+        for ep, items in disk.items():
+            if live_endpoints is not None and ep not in live_endpoints:
+                continue
+            cp = build_control_socket_path(ep)
+            master_alive = self._is_master_alive(cp)
+            for item in items:
+                lport = int(item["local_port"])
+                rport = int(item["remote_port"])
+                with self._lock:
+                    if (self._forwards.get(ep) or {}).get(lport):
+                        continue
+                if master_alive and _is_local_port_in_use(lport):
+                    # Existing ControlMaster survived reload — adopt seamlessly with zero downtime!
+                    entry = dict(item)
+                    entry["control_path"] = str(cp)
+                    with self._lock:
+                        self._masters[ep] = cp
+                        self._forwards.setdefault(ep, {})[lport] = entry
+                    adopted += 1
+                elif reestablish:
+                    to_reestablish.append(dict(item))
+
+        reestablished: list[int] = []
+        if reestablish and to_reestablish:
+            def _do_reestablish() -> None:
+                for item in to_reestablish:
+                    try:
+                        self.start_forward(
+                            remote_port=int(item["remote_port"]),
+                            local_port=int(item["local_port"]),
+                            session=str(item.get("endpoint") or item.get("session") or ""),
+                            account=str(item.get("account_id") or ""),
+                            label=str(item.get("label") or ""),
+                        )
+                        reestablished.append(int(item["local_port"]))
+                    except Exception as exc:
+                        logger.debug(
+                            "Skipped restoring SSH forward %s:%s -> %s: %s",
+                            item.get("endpoint"),
+                            item.get("local_port"),
+                            item.get("remote_port"),
+                            exc,
+                        )
+
+            if sync:
+                _do_reestablish()
+            else:
+                threading.Thread(
+                    target=_do_reestablish,
+                    name="colabhub-ssh-restore",
+                    daemon=True,
+                ).start()
+
+        return {
+            "adopted": adopted,
+            "reestablished": len(reestablished),
+            "pending": len(to_reestablish) if not sync else 0,
+        }
+
+    def heal_forwards(
+        self,
+        *,
+        active_endpoints: Optional[set[str]] = None,
+        account_id: Optional[str] = None,
+    ) -> dict[str, Any]:
+        """Prune dead endpoints (when confirmed) and re-establish dropped local forwards for live VMs."""
+        if active_endpoints is not None:
+            self.prune_endpoints(active_endpoints, account_id=account_id)
+        return self.restore_from_disk(reestablish=True, sync=True, live_endpoints=active_endpoints)
+
+    def prune_endpoints(
+        self, active_endpoints: set[str], account_id: Optional[str] = None
+    ) -> int:
+        """Remove persisted/in-memory forwards for endpoints confirmed no longer running."""
+        scope = normalize_account_id(account_id) if account_id else ""
+        disk = self._load_disk_forwards()
+        removed_eps: list[str] = []
+        with self._lock:
+            all_eps = set(self._forwards.keys()) | set(disk.keys())
+            for ep in all_eps:
+                if ep in active_endpoints:
+                    continue
+                entries = list((self._forwards.get(ep) or {}).values()) or disk.get(ep) or []
+                if scope:
+                    accts = {normalize_account_id(it.get("account_id")) for it in entries}
+                    if scope not in accts:
+                        continue
+                self._forwards.pop(ep, None)
+                self._reverse_forwards.pop(ep, None)
+                self._masters.pop(ep, None)
+                removed_eps.append(ep)
+        if removed_eps:
+            self._save_forwards_state()
+        return len(removed_eps)
+
+    def shutdown(self, *, preserve_masters: bool = True) -> None:
+        """Graceful MCP exit / hot-reload: preserve OpenSSH ControlMasters & ssh_forwards.json by default."""
+        if not preserve_masters:
+            self.stop_all()
+            return
+        # Persist current forwards before clearing only in-memory references; ControlPersist keeps sockets alive.
+        self._save_forwards_state()
 
     def stop_forward(
         self,
@@ -762,6 +951,8 @@ class SshTunnelManager:
                 removed.append(item)
                 append_hub_log("info", "ssh-fwd", f"Stopped forward 127.0.0.1:{lp} -> {item['session']}:{item['remote_port']}")
 
+        if removed:
+            self._save_forwards_state()
         return {"ok": True, "removed": removed, "forwards": self.list_forwards()}
 
     def start_reverse_forward(
@@ -860,9 +1051,12 @@ class SshTunnelManager:
         ep = (endpoint or "").strip()
         ssh_bin = shutil.which("ssh")
         with self._lock:
+            had_fwd = ep in self._forwards
             self._forwards.pop(ep, None)
             self._reverse_forwards.pop(ep, None)
             cp = self._masters.pop(ep, None) or (build_control_socket_path(ep) if ep else None)
+        if had_fwd:
+            self._save_forwards_state()
         if ssh_bin and cp and cp.exists():
             try:
                 self._run_cmd(

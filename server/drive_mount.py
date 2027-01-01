@@ -34,6 +34,7 @@ import time
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
 from colab_cli.client import Prod
@@ -48,6 +49,7 @@ from drive_creds import (
 )
 from engine_utils import get_endpoint_lock
 from proxy_tunnel import sync_process_proxy_env
+from settings import atomic_write_json, get_data_dir
 
 logger = logging.getLogger("colabhub.drive-mount")
 
@@ -59,6 +61,11 @@ START_WAIT_SEC = 25.0
 CONFIRM_WAIT_SEC = 40.0
 _SAFE_MOUNT_PATH_RE = re.compile(r"^/[A-Za-z0-9_./-]+$")
 _DFS_PUSH_REFRESH_MARGIN_SEC = 900.0  # Refresh in-memory push shim when < 15 min remain
+MAX_DRIVE_MOUNT_STATE_AGE_SEC = 24 * 3600
+
+
+def _drive_mounts_state_path() -> Path:
+    return get_data_dir() / "drive_mounts.json"
 
 
 def normalize_mount_path(raw: str = DEFAULT_MOUNT_PATH) -> str:
@@ -634,6 +641,193 @@ class DriveMountManager:
     def set_ssh_tunnel_manager(self, ssh_tunnel_manager: Any) -> None:
         self._ssh_tunnel_manager = ssh_tunnel_manager
 
+    def _save_mounts_state(self) -> None:
+        """Atomically persist active Drive mount metadata (0o600; never writes OAuth tokens)."""
+        with self._lock:
+            records: dict[str, dict[str, Any]] = {}
+            for ep, info in self._mount_info_by_endpoint.items():
+                if not ep or not isinstance(info, dict):
+                    continue
+                rec = {
+                    "endpoint": ep,
+                    "mount_path": str(info.get("mount_path") or DEFAULT_MOUNT_PATH),
+                    "account_id": str(info.get("account_id") or ""),
+                    "session": str(info.get("session") or ""),
+                    "drive_account": str(info.get("drive_account") or ""),
+                    "mode": str(info.get("mode") or "official"),
+                    "transport": str(info.get("transport") or "official"),
+                    "read_only": bool(info.get("read_only", False)),
+                    "vm_port": info.get("vm_port"),
+                    "shim_secret": info.get("shim_secret") if info.get("transport") == "dfs_push" else None,
+                    "token_expires_at": info.get("token_expires_at"),
+                    "mounted_at": str(info.get("mounted_at") or datetime.now(timezone.utc).isoformat()),
+                    "saved_at": time.time(),
+                }
+                records[ep] = rec
+        try:
+            atomic_write_json(
+                _drive_mounts_state_path(),
+                {"version": 1, "updated_at": time.time(), "mounts": records},
+                mode=0o600,
+            )
+        except Exception as exc:
+            logger.debug("Skipping drive_mounts.json write: %s", exc)
+
+    def _load_disk_mounts(self, *, max_age_sec: float = MAX_DRIVE_MOUNT_STATE_AGE_SEC) -> dict[str, dict[str, Any]]:
+        path = _drive_mounts_state_path()
+        if not path.is_file():
+            return {}
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+        except Exception:
+            return {}
+        mounts = raw.get("mounts") if isinstance(raw, dict) else None
+        if not isinstance(mounts, dict):
+            return {}
+        now = time.time()
+        valid: dict[str, dict[str, Any]] = {}
+        for ep, rec in mounts.items():
+            if not isinstance(ep, str) or not ep.strip() or not isinstance(rec, dict):
+                continue
+            saved_at = float(rec.get("saved_at") or raw.get("updated_at") or 0.0)
+            if saved_at > 0 and (now - saved_at) > float(max_age_sec):
+                continue
+            valid[ep.strip()] = dict(rec)
+        return valid
+
+    def reattach_dfs_ssh_tunnel(self, endpoint: str) -> dict[str, Any]:
+        """Ensure Mac-side _LocalDriveMetadataServer + SSH -R reverse forward are alive for a dfs_ssh mount."""
+        ep = (endpoint or "").strip()
+        if not ep or self._ssh_tunnel_manager is None:
+            return {"ok": False, "endpoint": ep, "reason": "missing_ssh_manager"}
+        with self._lock:
+            info = dict(self._mount_info_by_endpoint.get(ep) or {})
+            existing_srv = self._local_meta_servers.get(ep)
+        if not info or info.get("transport") != "dfs_ssh":
+            return {"ok": False, "endpoint": ep, "reason": "not_dfs_ssh"}
+
+        vm_port = int(info.get("vm_port") or _pick_vm_reverse_port(ep))
+        drive_aid = str(info.get("drive_account") or info.get("account_id") or "")
+        compute_aid = str(info.get("account_id") or "")
+        if not drive_aid:
+            return {"ok": False, "endpoint": ep, "reason": "missing_drive_account"}
+
+        # Check if both local metadata server and reverse SSH tunnel are already healthy
+        if existing_srv is not None and hasattr(self._ssh_tunnel_manager, "is_reverse_forward_alive"):
+            try:
+                if self._ssh_tunnel_manager.is_reverse_forward_alive(ep, vm_port):
+                    return {"ok": True, "endpoint": ep, "already_alive": True, "vm_port": vm_port}
+            except Exception:
+                pass
+
+        try:
+            s, _ = self._engine.resolve_or_create_session(
+                session=ep, auto_create=False, account=compute_aid
+            )
+        except Exception as exc:
+            return {"ok": False, "endpoint": ep, "reason": f"session_unavailable: {exc}"}
+
+        # Start fresh local metadata server if needed and bind -R <vm_port> -> <local_port>
+        srv = existing_srv
+        created_srv = False
+        if srv is None:
+            srv = _LocalDriveMetadataServer(drive_aid, self._mint_token_fn)
+            created_srv = True
+        try:
+            self._ssh_tunnel_manager.start_reverse_forward(
+                remote_port=vm_port,
+                local_port=srv.port,
+                session_state=s,
+                account=compute_aid,
+            )
+            with self._lock:
+                self._local_meta_servers[ep] = srv
+            logger.info("Re-attached DriveFS Reverse SSH metadata server on %s (vm_port=%d)", ep, vm_port)
+            return {"ok": True, "endpoint": ep, "reattached": True, "vm_port": vm_port, "local_port": srv.port}
+        except Exception as exc:
+            if created_srv:
+                srv.close()
+            logger.debug("Failed re-attaching DriveFS Reverse SSH on %s: %s", ep, exc)
+            return {"ok": False, "endpoint": ep, "reason": str(exc)[:200]}
+
+    def restore_from_disk(
+        self,
+        *,
+        reattach_tunnels: bool = True,
+        sync: bool = False,
+        live_endpoints: Optional[set[str]] = None,
+    ) -> dict[str, Any]:
+        """Restore active Drive mount metadata across reloads/restarts and re-attach dfs_ssh tunnels."""
+        disk_mounts = self._load_disk_mounts()
+        if not disk_mounts:
+            return {"restored": 0, "dfs_ssh_targets": []}
+
+        restored = 0
+        dfs_ssh_targets: list[str] = []
+        with self._lock:
+            for ep, rec in disk_mounts.items():
+                if live_endpoints is not None and ep not in live_endpoints:
+                    continue
+                mp = str(rec.get("mount_path") or DEFAULT_MOUNT_PATH)
+                aid = str(rec.get("account_id") or "").strip().lower()
+                if ep not in self._mount_info_by_endpoint:
+                    self._mounted_by_endpoint[ep] = (mp, aid)
+                    self._mount_info_by_endpoint[ep] = {
+                        "mount_path": mp,
+                        "account_id": aid,
+                        "session": str(rec.get("session") or ep),
+                        "drive_account": str(rec.get("drive_account") or aid),
+                        "mode": str(rec.get("mode") or "official"),
+                        "transport": str(rec.get("transport") or "official"),
+                        "read_only": bool(rec.get("read_only", False)),
+                        "vm_port": rec.get("vm_port"),
+                        "shim_secret": rec.get("shim_secret"),
+                        "token_expires_at": rec.get("token_expires_at"),
+                        "mounted_at": str(rec.get("mounted_at") or ""),
+                    }
+                    restored += 1
+                if self._mount_info_by_endpoint[ep].get("transport") == "dfs_ssh":
+                    dfs_ssh_targets.append(ep)
+
+        reattached: list[str] = []
+        if reattach_tunnels and dfs_ssh_targets and self._ssh_tunnel_manager is not None:
+            def _do_reattach() -> None:
+                for ep in dfs_ssh_targets:
+                    res = self.reattach_dfs_ssh_tunnel(ep)
+                    if res.get("ok"):
+                        reattached.append(ep)
+
+            if sync:
+                _do_reattach()
+            else:
+                threading.Thread(
+                    target=_do_reattach,
+                    name="colabhub-drive-restore",
+                    daemon=True,
+                ).start()
+
+        return {"restored": restored, "dfs_ssh_targets": dfs_ssh_targets, "reattached": reattached}
+
+    def teardown_local_tunnels_only(self) -> int:
+        """Close local _LocalDriveMetadataServer sockets & -R forwards WITHOUT wiping persisted mount metadata."""
+        with self._lock:
+            eps = list(self._local_meta_servers.keys())
+        for ep in eps:
+            self._teardown_local_meta(ep)
+        return len(eps)
+
+    def shutdown(self) -> None:
+        """Graceful process exit / hot-reload: close local sockets while preserving drive_mounts.json on disk."""
+        self.teardown_local_tunnels_only()
+        with self._lock:
+            for job in list(self._active_by_endpoint.values()):
+                if not job.done_event.is_set():
+                    job.cancel_event.set()
+                    job.confirm_event.set()
+                    job.ready_event.set()
+                    job.done_event.set()
+            self._active_by_endpoint.clear()
+
     def get_mounted_path(self, endpoint: str) -> Optional[str]:
         with self._lock:
             entry = self._mounted_by_endpoint.get(endpoint)
@@ -703,18 +897,25 @@ class DriveMountManager:
         if not ep:
             return
         self._teardown_local_meta(ep)
+        changed = False
         with self._lock:
-            self._mounted_by_endpoint.pop(ep, None)
-            self._mount_info_by_endpoint.pop(ep, None)
+            if ep in self._mounted_by_endpoint:
+                self._mounted_by_endpoint.pop(ep, None)
+                changed = True
+            if ep in self._mount_info_by_endpoint:
+                self._mount_info_by_endpoint.pop(ep, None)
+                changed = True
             job = self._active_by_endpoint.pop(ep, None)
             if job is not None and not job.done_event.is_set():
                 job.cancel_event.set()
                 job.confirm_event.set()
                 job.status = "cancelled"
-                job.message = "实例已停止，取消挂载"
+                job.message = "已取消挂载（实例已停止）"
                 job.finished_at = time.time()
                 job.ready_event.set()
                 job.done_event.set()
+        if changed:
+            self._save_mounts_state()
 
     def prune_endpoints(self, active_endpoints: set[str], account_id: Optional[str] = None) -> None:
         scope = (account_id or "").strip().lower()
@@ -919,6 +1120,7 @@ class DriveMountManager:
                 "token_expires_at": float(tok_info["expires_at"]) if transport == "dfs_push" else None,
                 "mounted_at": now_iso,
             }
+        self._save_mounts_state()
 
         if self._on_mounted is not None:
             try:
@@ -975,19 +1177,31 @@ class DriveMountManager:
             )
         raise RuntimeError("当前引擎不支持远端执行")
 
-    def refresh_expiring_shims(self) -> dict[str, Any]:
-        """Push fresh 60m access_tokens to active `dfs_push` VM shims before expiry (called by 4-min keepalive)."""
+    def refresh_expiring_shims(
+        self,
+        *,
+        include_dfs_ssh: bool = True,
+        reload_from_disk: bool = True,
+    ) -> dict[str, Any]:
+        """Push fresh 60m access_tokens to active `dfs_push` VM shims and self-heal `dfs_ssh` reverse tunnels."""
+        if reload_from_disk:
+            self.restore_from_disk(reattach_tunnels=False)
+
         now = time.time()
         candidates: list[tuple[str, dict[str, Any]]] = []
+        dfs_ssh_eps: list[str] = []
         with self._lock:
             for ep, info in self._mount_info_by_endpoint.items():
-                if info.get("transport") != "dfs_push":
-                    continue
-                exp = float(info.get("token_expires_at") or 0.0)
-                if exp > 0 and (exp - now) <= _DFS_PUSH_REFRESH_MARGIN_SEC:
-                    candidates.append((ep, dict(info)))
+                tr = info.get("transport")
+                if tr == "dfs_push":
+                    exp = float(info.get("token_expires_at") or 0.0)
+                    if exp > 0 and (exp - now) <= _DFS_PUSH_REFRESH_MARGIN_SEC:
+                        candidates.append((ep, dict(info)))
+                elif tr == "dfs_ssh" and include_dfs_ssh:
+                    dfs_ssh_eps.append(ep)
 
         refreshed = 0
+        reattached = 0
         errors: list[str] = []
         for ep, info in candidates:
             drive_aid = str(info.get("drive_account") or "")
@@ -1025,7 +1239,19 @@ class DriveMountManager:
                 refreshed += 1
             except Exception as exc:
                 errors.append(f"{ep}: {exc}")
-        return {"refreshed": refreshed, "errors": errors}
+
+        if refreshed > 0:
+            self._save_mounts_state()
+
+        if include_dfs_ssh and self._ssh_tunnel_manager is not None:
+            for ep in dfs_ssh_eps:
+                res = self.reattach_dfs_ssh_tunnel(ep)
+                if res.get("reattached"):
+                    reattached += 1
+                elif not res.get("ok") and res.get("reason") not in ("not_dfs_ssh", "missing_ssh_manager"):
+                    errors.append(f"{ep}(dfs_ssh): {res.get('reason')}")
+
+        return {"refreshed": refreshed, "reattached": reattached, "errors": errors}
 
     def start_mount(
         self,
@@ -1174,6 +1400,7 @@ class DriveMountManager:
             with self._lock:
                 self._mounted_by_endpoint.pop(s.endpoint, None)
                 self._mount_info_by_endpoint.pop(s.endpoint, None)
+            self._save_mounts_state()
         return {
             "ok": ok,
             "endpoint": s.endpoint,
@@ -1287,6 +1514,7 @@ class DriveMountManager:
         with self._lock:
             self._mounted_by_endpoint.pop(s.endpoint, None)
             self._mount_info_by_endpoint.pop(s.endpoint, None)
+        self._save_mounts_state()
 
         remount = self.start_mount(
             session=s.name or s.endpoint,
@@ -1621,6 +1849,7 @@ class DriveMountManager:
             }
             if self._active_by_endpoint.get(job.endpoint) is job:
                 self._active_by_endpoint.pop(job.endpoint, None)
+        self._save_mounts_state()
         if self._on_mounted is not None:
             try:
                 self._on_mounted(job.endpoint, job.mount_path)

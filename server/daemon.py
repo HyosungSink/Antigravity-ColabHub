@@ -51,9 +51,16 @@ def reload_trigger_path() -> Path:
     return get_data_dir() / "reload.trigger"
 
 
-def _is_daemon_lock_held() -> bool:
-    """Return True if another live process currently holds the exclusive flock on daemon.lock."""
-    lp = daemon_lock_path()
+def mcp_server_lock_path() -> Path:
+    return get_data_dir() / "mcp_server.lock"
+
+
+def sniper_worker_lock_path() -> Path:
+    return get_data_dir() / "sniper_worker.lock"
+
+
+def _is_flock_held(lp: Path) -> bool:
+    """Return True if another live process currently holds an exclusive flock on `lp`."""
     if not lp.is_file():
         return False
     fh = None
@@ -73,6 +80,110 @@ def _is_daemon_lock_held() -> bool:
                 fh.close()
             except OSError:
                 pass
+
+
+def _is_daemon_lock_held() -> bool:
+    """Return True if another live process currently holds the exclusive flock on daemon.lock."""
+    return _is_flock_held(daemon_lock_path())
+
+
+def acquire_mcp_server_lock() -> Optional[Any]:
+    """Acquire exclusive OS flock while the MCP Server process is alive (auto-released on exit/crash)."""
+    return _acquire_single_instance_lock(mcp_server_lock_path())
+
+
+def release_mcp_server_lock(lock_fh: Any) -> None:
+    if lock_fh is not None:
+        _release_single_instance_lock(lock_fh)
+
+
+def is_mcp_server_alive() -> bool:
+    """Return True if an Antigravity MCP Server process currently holds mcp_server.lock."""
+    return _is_flock_held(mcp_server_lock_path())
+
+
+def try_acquire_sniper_lock() -> Optional[Any]:
+    """Acquire single-owner flock ensuring only MCP Server OR Standalone Daemon snipes at once."""
+    return _acquire_single_instance_lock(sniper_worker_lock_path())
+
+
+def release_sniper_lock(lock_fh: Any) -> None:
+    if lock_fh is not None:
+        _release_single_instance_lock(lock_fh)
+
+
+def _inspect_offline_work_state() -> dict[str, Any]:
+    """Read persisted disk state to detect active sniper, DriveFS mounts, SSH forwards, and running jobs."""
+    data_dir = get_data_dir()
+    now = time.time()
+    sniper_running = False
+    drive_mounts_count = 0
+    drive_dfs_ssh_count = 0
+    ssh_forwards_count = 0
+    running_jobs_count = 0
+
+    try:
+        sp = data_dir / "sniper_state.json"
+        if sp.is_file():
+            raw = json.loads(sp.read_text(encoding="utf-8"))
+            if isinstance(raw, dict) and raw.get("running"):
+                upd = float(raw.get("updated_at") or 0.0)
+                if upd <= 0 or (now - upd) <= 12 * 3600:
+                    sniper_running = True
+    except Exception:
+        pass
+
+    try:
+        dp = data_dir / "drive_mounts.json"
+        if dp.is_file():
+            raw = json.loads(dp.read_text(encoding="utf-8"))
+            mounts = raw.get("mounts") if isinstance(raw, dict) else None
+            if isinstance(mounts, dict):
+                for rec in mounts.values():
+                    if not isinstance(rec, dict):
+                        continue
+                    saved = float(rec.get("saved_at") or raw.get("updated_at") or 0.0)
+                    if saved > 0 and (now - saved) > 24 * 3600:
+                        continue
+                    drive_mounts_count += 1
+                    if rec.get("transport") == "dfs_ssh":
+                        drive_dfs_ssh_count += 1
+    except Exception:
+        pass
+
+    try:
+        fp = data_dir / "ssh_forwards.json"
+        if fp.is_file():
+            raw = json.loads(fp.read_text(encoding="utf-8"))
+            fwds = raw.get("forwards") if isinstance(raw, dict) else None
+            if isinstance(fwds, dict):
+                for items in fwds.values():
+                    if isinstance(items, list):
+                        ssh_forwards_count += len(items)
+    except Exception:
+        pass
+
+    try:
+        jp = data_dir / "detached_jobs.json"
+        if jp.is_file():
+            raw = json.loads(jp.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                running_jobs_count = sum(
+                    1 for it in raw if isinstance(it, dict) and it.get("status") == "running"
+                )
+    except Exception:
+        pass
+
+    return {
+        "sniper_running": sniper_running,
+        "drive_mounts_count": drive_mounts_count,
+        "drive_dfs_ssh_count": drive_dfs_ssh_count,
+        "ssh_forwards_count": ssh_forwards_count,
+        "running_jobs_count": running_jobs_count,
+        "has_offline_work": bool(
+            sniper_running or drive_mounts_count > 0 or running_jobs_count > 0
+        ),
+    }
 
 
 def _is_pid_alive(pid: int) -> bool:
@@ -137,15 +248,22 @@ def get_daemon_status() -> dict[str, Any]:
     lock_file = daemon_lock_path()
     lock_ok = _is_daemon_lock_held() if lock_file.is_file() else True
     alive = (_is_pid_alive(pid) and lock_ok) if pid > 0 else False
+    offline = _inspect_offline_work_state()
     return {
         "running": alive,
         "pid": pid if alive else None,
         "supervised_mcp": os.environ.get("COLABHUB_SUPERVISED") == "1",
+        "mcp_alive": is_mcp_server_alive(),
         "started_at": str(raw_status.get("started_at") or "") if alive else "",
         "last_sweep_at": str(raw_status.get("last_sweep_at") or ""),
         "last_heartbeat_epoch": float(raw_status.get("last_heartbeat_epoch") or 0.0),
         "sweeps": int(raw_status.get("sweeps") or 0),
         "active_runtimes": int(raw_status.get("active_runtimes") or 0),
+        "sniper_active": bool(raw_status.get("sniper_active", False)) if alive else False,
+        "sniper_queued_on_disk": bool(offline["sniper_running"]),
+        "drive_mounts_count": int(raw_status.get("drive_mounts_count", offline["drive_mounts_count"])),
+        "ssh_forwards_count": int(raw_status.get("ssh_forwards_count", offline["ssh_forwards_count"])),
+        "running_jobs_count": int(raw_status.get("running_jobs_count", offline["running_jobs_count"])),
         "empty_streak": int(raw_status.get("empty_streak") or 0),
         "interval_seconds": int(raw_status.get("interval_seconds") or DEFAULT_DAEMON_INTERVAL_SEC),
         "last_error": str(raw_status.get("last_error") or ""),
@@ -360,6 +478,12 @@ def _compute_daemon_sleep_seconds(wd_mgr: Any, interval_sec: int) -> float:
                     return urgent_cap
     except Exception:
         pass
+    try:
+        offline = _inspect_offline_work_state()
+        if offline["sniper_running"] or offline["drive_dfs_ssh_count"] > 0:
+            return min(base, urgent_cap)
+    except Exception:
+        pass
     return base
 
 
@@ -388,18 +512,32 @@ def _run_daemon_loop(
     last_error = ""
     exit_reason = "signal"
 
-    def _write_status(active_count: int = 0, running: bool = True, reason: str = "") -> None:
+    def _write_status(
+        active_count: int = 0,
+        running: bool = True,
+        reason: str = "",
+        *,
+        sniper_active: bool = False,
+        mcp_alive: bool = False,
+        offline_state: Optional[dict[str, Any]] = None,
+    ) -> None:
+        off = offline_state if offline_state is not None else _inspect_offline_work_state()
         try:
             atomic_write_json(
                 daemon_status_path(),
                 {
                     "pid": pid,
                     "running": running,
+                    "mcp_alive": mcp_alive,
                     "started_at": started_at,
                     "last_sweep_at": datetime.now(timezone.utc).isoformat() if sweeps > 0 else "",
                     "last_heartbeat_epoch": time.time(),
                     "sweeps": sweeps,
                     "active_runtimes": active_count,
+                    "sniper_active": sniper_active,
+                    "drive_mounts_count": int(off.get("drive_mounts_count") or 0),
+                    "ssh_forwards_count": int(off.get("ssh_forwards_count") or 0),
+                    "running_jobs_count": int(off.get("running_jobs_count") or 0),
                     "empty_streak": empty_streak,
                     "interval_seconds": interval_sec,
                     "last_error": last_error,
@@ -409,16 +547,22 @@ def _run_daemon_loop(
         except OSError:
             pass
 
+    keepalive_mgr = None
+    wd_mgr = None
+    sniper_mgr = None
+    drive_mgr = None
+    ssh_mgr = None
+    jobs_mgr = None
     try:
         daemon_pid_path().write_text(str(pid), encoding="utf-8")
-        _write_status(0, running=True)
+        _write_status(0, running=True, mcp_alive=is_mcp_server_alive())
 
-        keepalive_mgr = None
-        wd_mgr = None
+        observed_live_eps_by_acct: dict[str, set[str]] = {}
         if not dry_run:
             from auth_adapter import (
                 create_colab_client,
                 fetch_raw_ccu_info,
+                get_user_email,
                 load_credentials_for_account,
                 load_credentials_silent,
                 shape_display_label,
@@ -426,12 +570,15 @@ def _run_daemon_loop(
             from colab_engine import ColabEngine
             from cu_ledger import CuLedgerManager
             from detached_jobs import DetachedJobManager
+            from drive_mount import DriveMountManager
             from engine_utils import hardware_label
             from gpu_leases import GpuLeaseManager
             from keepalive import KeepAliveManager
             from pricing import load_pricing_catalog
             from proxy_tunnel import sync_process_proxy_env
             from runtime_manager import fetch_jupyter_telemetry, parse_colab_resources_to_specs
+            from sniper import SniperQueueManager
+            from ssh_tunnel import SshTunnelManager
             from watchdog import WatchdogManager
 
             sync_process_proxy_env()
@@ -442,14 +589,42 @@ def _run_daemon_loop(
                 save_settings=save_settings,
                 get_credentials_for_account=load_credentials_for_account,
             )
-            wd_mgr = WatchdogManager(engine=eng)
+            ssh_mgr = SshTunnelManager(engine=eng)
+            eng.set_ssh_tunnel_manager(ssh_mgr)
+            drive_mgr = DriveMountManager(
+                engine=eng,
+                get_credentials_for_account_fn=load_credentials_for_account,
+                get_user_email_fn=get_user_email,
+                ssh_tunnel_manager=ssh_mgr,
+            )
+            gpu_lease_manager = GpuLeaseManager()
+            eng._gpu_lease_manager = gpu_lease_manager  # type: ignore[attr-defined]
+            wd_mgr = WatchdogManager(engine=eng, lease_manager=gpu_lease_manager)
             ledger_mgr = CuLedgerManager()
             jobs_mgr = DetachedJobManager(engine=eng)
-            gpu_lease_manager = GpuLeaseManager()
+            sniper_mgr = SniperQueueManager(
+                engine=eng,
+                detached_jobs=jobs_mgr,
+                watchdog_manager=wd_mgr,
+                drive_mount_manager=drive_mgr,
+                yield_when_fn=is_mcp_server_alive,
+                use_process_lock=True,
+            )
             keepalive_mgr = KeepAliveManager(interval_seconds=interval_sec)
 
             def _hook(account_id: str, creds: Any, assignments: list[Any]) -> None:
                 try:
+                    acct_live_eps = {
+                        str(getattr(a, "endpoint", "") or "")
+                        for a in (assignments or [])
+                        if getattr(a, "endpoint", None)
+                    }
+                    observed_live_eps_by_acct[account_id] = acct_live_eps
+                    if drive_mgr is not None:
+                        drive_mgr.prune_endpoints(acct_live_eps, account_id=account_id)
+                    if ssh_mgr is not None:
+                        ssh_mgr.prune_endpoints(acct_live_eps, account_id=account_id)
+
                     raw_ccu: Optional[dict[str, Any]] = None
                     try:
                         sess, _cl = create_colab_client(creds, account_id=account_id)
@@ -553,6 +728,15 @@ def _run_daemon_loop(
                             }
                         )
 
+                    # Monitor detached jobs for completion/failure alerts
+                    try:
+                        jobs_mgr.check_running_jobs(
+                            active_endpoints=acct_live_eps,
+                            account=account_id,
+                        )
+                    except Exception as j_exc:
+                        logger.debug("Daemon detached job check skipped for %s: %s", account_id, j_exc)
+
                     active_job_eps = {
                         str(j.get("endpoint") or "")
                         for j in jobs_mgr.list_jobs(account=account_id, limit=20)
@@ -569,6 +753,10 @@ def _run_daemon_loop(
                     for trig in res.get("triggered") or []:
                         if trig.get("stopped"):
                             stopped_ep = str(trig.get("endpoint") or "")
+                            if ssh_mgr is not None:
+                                ssh_mgr.stop_endpoint(stopped_ep)
+                            if drive_mgr is not None:
+                                drive_mgr.clear_endpoint(stopped_ep)
                             gpu_lease_manager.clear_endpoint(stopped_ep)
                             ledger_mgr.close_runtime(
                                 stopped_ep,
@@ -580,38 +768,98 @@ def _run_daemon_loop(
 
             keepalive_mgr.set_cost_breaker_hook(_hook)
 
+        last_keepalive_mono = 0.0
         while not stop_requested["flag"]:
             active_cnt = 0
             had_sweep_error = False
-            try:
-                if dry_run:
-                    sweeps += 1
-                    active_cnt = 0
-                    last_error = ""
-                else:
-                    assert keepalive_mgr is not None
-                    keep_on = bool(keepalive_mgr.is_enabled())
-                    res = keepalive_mgr.run_sweep(
-                        reason="daemon",
-                        skip_keepalive=not keep_on,
-                    )
-                    sweeps += 1
-                    active_cnt = int(res.get("active_runtimes") or 0)
-                    errs = res.get("errors") or []
-                    had_sweep_error = bool(errs)
-                    last_error = "; ".join(str(e) for e in errs[:2]) if errs else ""
-            except Exception as exc:
-                sweeps += 1
-                had_sweep_error = True
-                last_error = str(exc)[:200]
+            mcp_alive = is_mcp_server_alive()
+            offline_state = _inspect_offline_work_state()
 
-            # Do NOT count transient network/proxy errors toward idle auto-exit streak.
-            if active_cnt == 0 and not had_sweep_error:
-                empty_streak += 1
-            elif active_cnt > 0:
+            # 1. Single-owner handoff for Sniper, DriveFS Reverse SSH, and SSH Port Forwards
+            if not dry_run:
+                try:
+                    if not mcp_alive:
+                        # Antigravity is closed: daemon seamlessly takes over active offline workflows
+                        if sniper_mgr is not None:
+                            sniper_st = sniper_mgr.get_status()
+                            if offline_state["sniper_running"] and not sniper_st.get("running"):
+                                sniper_mgr.restore_from_disk()
+                        if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
+                            drive_mgr.refresh_expiring_shims(include_dfs_ssh=True, reload_from_disk=True)
+                        if ssh_mgr is not None and offline_state["ssh_forwards_count"] > 0:
+                            all_live_eps: Optional[set[str]] = (
+                                set().union(*observed_live_eps_by_acct.values())
+                                if observed_live_eps_by_acct
+                                else None
+                            )
+                            ssh_mgr.heal_forwards(active_endpoints=all_live_eps)
+                    else:
+                        # Antigravity MCP Server is online: yield sniper & dfs_ssh ownership back cleanly
+                        if sniper_mgr is not None and sniper_mgr.get_status().get("running"):
+                            sniper_mgr.yield_to_primary()
+                        if drive_mgr is not None:
+                            drive_mgr.teardown_local_tunnels_only()
+                except Exception as handoff_exc:
+                    logger.debug("Daemon offline handoff step warning: %s", handoff_exc)
+
+            # 2. Periodic keep-alive / cost-breaker / ledger / detached-job sweep
+            now_mono = time.monotonic()
+            should_run_keepalive = (
+                dry_run
+                or last_keepalive_mono <= 0.0
+                or (now_mono - last_keepalive_mono) >= float(interval_sec)
+                or (wd_mgr is not None and wd_mgr.has_urgent_pending())
+            )
+            if should_run_keepalive:
+                last_keepalive_mono = now_mono
+                try:
+                    if dry_run:
+                        sweeps += 1
+                        active_cnt = 0
+                        last_error = ""
+                    else:
+                        assert keepalive_mgr is not None
+                        keep_on = bool(keepalive_mgr.is_enabled())
+                        res = keepalive_mgr.run_sweep(
+                            reason="daemon",
+                            skip_keepalive=not keep_on,
+                        )
+                        sweeps += 1
+                        active_cnt = int(res.get("active_runtimes") or 0)
+                        errs = res.get("errors") or []
+                        had_sweep_error = bool(errs)
+                        last_error = "; ".join(str(e) for e in errs[:2]) if errs else ""
+                except Exception as exc:
+                    sweeps += 1
+                    had_sweep_error = True
+                    last_error = str(exc)[:200]
+            else:
+                active_cnt = sum(len(s) for s in observed_live_eps_by_acct.values())
+
+            offline_state = _inspect_offline_work_state()
+            sniper_taking_over = bool(
+                (not dry_run) and sniper_mgr is not None and sniper_mgr.get_status().get("running")
+            )
+            has_any_work = (
+                active_cnt > 0
+                or sniper_taking_over
+                or bool(offline_state["has_offline_work"])
+            )
+
+            # Do NOT count transient network/proxy errors OR active offline sniper/jobs/mounts toward idle auto-exit.
+            if not has_any_work and not had_sweep_error:
+                if should_run_keepalive:
+                    empty_streak += 1
+            elif has_any_work:
                 empty_streak = 0
 
-            _write_status(active_cnt, running=True)
+            _write_status(
+                active_cnt,
+                running=True,
+                sniper_active=sniper_taking_over,
+                mcp_alive=mcp_alive,
+                offline_state=offline_state,
+            )
 
             if empty_streak >= max_empty_sweeps:
                 exit_reason = f"auto_exit_idle_{empty_streak}_sweeps"
@@ -624,6 +872,11 @@ def _run_daemon_loop(
             )
             sleep_until = time.monotonic() + next_sleep
             while not stop_requested["flag"] and time.monotonic() < sleep_until:
+                # Wake promptly if MCP Server state flips while offline work is queued
+                if not dry_run and offline_state["has_offline_work"]:
+                    cur_mcp = is_mcp_server_alive()
+                    if cur_mcp != mcp_alive:
+                        break
                 time.sleep(min(0.5, max(0.05, sleep_until - time.monotonic())))
     except Exception as exc:
         last_error = str(exc)[:200]
@@ -631,7 +884,22 @@ def _run_daemon_loop(
         logger.exception("Standalone daemon crashed: %s", exc)
         return 1
     finally:
-        _write_status(0, running=False, reason=exit_reason)
+        if sniper_mgr is not None:
+            try:
+                sniper_mgr.shutdown()
+            except Exception:
+                pass
+        if drive_mgr is not None:
+            try:
+                drive_mgr.shutdown()
+            except Exception:
+                pass
+        if ssh_mgr is not None:
+            try:
+                ssh_mgr.shutdown(preserve_masters=True)
+            except Exception:
+                pass
+        _write_status(0, running=False, reason=exit_reason, mcp_alive=is_mcp_server_alive())
         try:
             if daemon_pid_path().exists():
                 daemon_pid_path().unlink()
