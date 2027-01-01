@@ -273,6 +273,11 @@ def test_proxy_failover_pool_circuit_breaker() -> None:
             except OSError:
                 break
             with c:
+                c.settimeout(3.0)
+                try:
+                    c.recv(16)
+                except OSError:
+                    pass
                 c.sendall(b"failover-ok")
 
     def _proxy_loop() -> None:
@@ -311,6 +316,7 @@ def test_proxy_failover_pool_circuit_breaker() -> None:
             timeout=3.0,
             fallback_direct_on_error=False,
         )
+        sock.sendall(b"ping")
         assert sock.recv(32) == b"failover-ok"
         sock.close()
 
