@@ -15,10 +15,11 @@ description: All-in-one macOS Google Colab workbench, zero-browser DriveFS (read
 
 ### Dashboard, Status, Accounts & Billing
 - `open_colabhub()`: Opens the interactive native **ColabHub** MCP App dashboard (side pane & sidebar).
-- `colab_status(action="overview"|"switch_account"|"ledger"|"set_billing", account="", all_accounts=False, refresh_pricing=False, check_update=False, days=14, day_of_month=0, monthly_grant_units=0, verbose=False)`:
+- `colab_status(action="overview"|"switch_account"|"ledger"|"ledger_history"|"ledger_export"|"set_billing", account="", all_accounts=False, refresh_pricing=False, check_update=False, days=14, day_of_month=0, monthly_grant_units=0, hardware="", stop_reason="", date_from="", date_to="", search="", limit=50, offset=0, export_format="csv"|"json", verbose=False)`:
   - `overview` (default): Compact CU balance, live burn rate, active runtimes, keep-alive/API/DriveFS/proxy status (pass `verbose=True` for 90-day expiry, eligible lists, and full multi-account breakdown).
   - `switch_account`: List all connected Keychain accounts or switch active account by email/label.
-  - `ledger`: Persistent CU billing ledger (today / 7d / 30d totals, active vs. idle breakdown, daily trend).
+  - `ledger`: Persistent CU billing summary (today / 7d / 30d totals, active vs. idle breakdown, 14d daily trend, archive count).
+  - `ledger_history` / `ledger_export`: Query or export (UTF-8-BOM CSV / JSON) the unlimited append-only machine usage archive (`${PLUGIN_DATA}/logs/usage/sessions.jsonl`), including hardware profile (`gpu_name`, `gpu_vram_total_gb`, `region`/`zone`), peak VRAM / peak & avg GPU utilization / peak temp / peak RAM, exact start/end timestamps, and filters by hardware/account/stop_reason/date/keyword.
   - `set_billing`: Set monthly CU grant day (`1–31`, or `0` for auto-detect) and monthly quota.
 
 ### Runtime Lifecycle, Public API & Kernel / Keep-Alive

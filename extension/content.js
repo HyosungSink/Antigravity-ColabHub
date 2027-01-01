@@ -1684,6 +1684,95 @@
     };
   }
 
+  // Passive Colab Web machine usage monitor (read-only DOM observer, zero clicks).
+  // Reports connect/disconnect transitions to background.js -> /api/usage-event so even
+  // short (<45s) web-only sessions are captured with exact start/end timestamps.
+  let _lastPassiveConnected = false;
+  let _lastPassiveHw = "";
+
+  function _readNotebookTitle() {
+    try {
+      const t = String(document.title || "")
+        .replace(/\s*[-–—]\s*Colab\s*$/i, "")
+        .replace(/\s*[-–—]\s*Google\s+Colab\s*$/i, "")
+        .trim();
+      return t.slice(0, 80);
+    } catch {
+      return "";
+    }
+  }
+
+  function _emitPassiveUsageEvent(event, hardware, isCpu) {
+    try {
+      chrome.runtime.sendMessage(
+        {
+          type: "COLABHUB_USAGE_EVENT",
+          event,
+          hardware: hardware || (isCpu ? "CPU" : "GPU"),
+          is_cpu: Boolean(isCpu),
+          title: _readNotebookTitle(),
+          tab_url: String(location.href || ""),
+          ts: Date.now(),
+        },
+        () => {
+          void chrome.runtime.lastError;
+        }
+      );
+    } catch {}
+  }
+
+  function _pollPassiveUsageState() {
+    try {
+      const conn = isRuntimeConnected();
+      const connected = Boolean(conn.connected);
+      const hw = connected
+        ? conn.isCpu
+          ? "CPU"
+          : String(conn.gpuHint || "").trim().toUpperCase() || "GPU"
+        : "";
+      if (connected && !_lastPassiveConnected) {
+        _lastPassiveConnected = true;
+        _lastPassiveHw = hw;
+        _emitPassiveUsageEvent("connected", hw, conn.isCpu);
+      } else if (!connected && _lastPassiveConnected) {
+        const prevHw = _lastPassiveHw;
+        _lastPassiveConnected = false;
+        _lastPassiveHw = "";
+        _emitPassiveUsageEvent("disconnected", prevHw, prevHw === "CPU");
+      } else if (connected && _lastPassiveConnected && hw && _lastPassiveHw && hw !== _lastPassiveHw) {
+        // Hardware changed in-place (e.g. generic GPU label resolved to L4/G4, or runtime switched)
+        if (_lastPassiveHw === "GPU" || _lastPassiveHw === "TPU") {
+          _lastPassiveHw = hw;
+        } else {
+          const prevHw = _lastPassiveHw;
+          _lastPassiveHw = hw;
+          _emitPassiveUsageEvent("disconnected", prevHw, prevHw === "CPU");
+          _emitPassiveUsageEvent("connected", hw, conn.isCpu);
+        }
+      }
+    } catch {}
+  }
+
+  if (
+    typeof window !== "undefined" &&
+    typeof window.setInterval === "function" &&
+    typeof window.setTimeout === "function" &&
+    !window.__colabhubPassiveUsageTimer
+  ) {
+    window.__colabhubPassiveUsageTimer = window.setInterval(_pollPassiveUsageState, 5000);
+    window.setTimeout(_pollPassiveUsageState, 2000);
+    if (typeof window.addEventListener === "function") {
+      window.addEventListener("pagehide", () => {
+        if (_lastPassiveConnected) {
+          const prevHw = _lastPassiveHw;
+          _lastPassiveConnected = false;
+          _lastPassiveHw = "";
+          _emitPassiveUsageEvent("tab_closed", prevHw, prevHw === "CPU");
+        }
+      });
+    }
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "COLABHUB_PROBE_STATE") {
       try {

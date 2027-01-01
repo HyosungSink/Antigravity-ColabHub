@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.7.0
+
+- **全量机器使用记录归档、硬件与负载峰值画像、极短会话捕获与 CSV/JSON 导出（`server/cu_ledger.py`、`server/server.py`、`server/agent_tools.py`、`server/daemon.py`、`server/web_sniper_bridge.py`、`extension/content.js`、`extension/background.js`、`ui/src/views/overview.ts`、`ui/src/app.ts`）**：
+  - **全量持久化归档（永不截断）**：每台实例释放后永久追加写入 `<PLUGIN_DATA>/logs/usage/sessions.jsonl`（`0o600`、跨进程 `file_lock` 并发安全，配 O(1) `index.json` 索引），并自动幂等迁移既有 `cu_ledger.json` 历史流水，彻底解除 500 条截断限制。
+  - **硬件画像与负载峰值记录**：持久保存真实 GPU 型号（`gpu_name`）、显存容量、系统内存、机房地区（`region`/`zone`/`location_label`）以及运行期间的峰值显存（`peak_vram_used_gb`）、峰值/平均 GPU 利用率（`peak_gpu_util_pct` / `avg_gpu_util_pct`）、峰值温度（`peak_gpu_temp_c`）与峰值 RAM；细化看门狗停机原因（`watchdog_deadline` / `watchdog_idle` / `spending_cap` / `balance_floor` / `quiet_hours`）。
+  - **补齐极短会话与起止时间精度**：在创建/抢卡时立即记录精确开始时间，外部开机实例自动回锚 Jupyter `/api/status` 真实启动时间（`exact_jupyter`）；Chrome 伴生扩展新增只读被动生命周期监听（`POST /api/usage-event`），即使是心跳间隙内仅存活十几秒的纯 Colab 网页端会话也能精确记录起止与断开原因（`web_disconnect`）；服务端新增轻量自适应巡检（活跃 30s / 闲置 45s）密采负载峰值并捕获非扩展浏览器会话。
+  - **面板全量检索、分页与一键导出**：新增 `colab_status(action="ledger_history"|"ledger_export")`，升级「监控与实例」页的账单卡片，支持按机型/账号/停机原因/日期区间/关键词筛选、实时统计汇总、`+50 / +200` 分页翻阅，以及一键导出 UTF-8-BOM CSV 与 JSON 文件。
+
 ## v1.6.9
 
 - **打开面板秒开架构与全链路启动/刷新性能深度优化（`5.3–13.5s -> ~12 ms` 首屏秒开）**：

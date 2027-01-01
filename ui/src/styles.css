@@ -3242,3 +3242,89 @@ html, body {
     grid-template-columns: 1fr;
   }
 }
+
+.usage-history-panel {
+  margin-top: 12px;
+  padding-top: 12px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.usage-filter-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.usage-date-presets {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.usage-date-input {
+  width: 118px;
+  font-family: var(--mono);
+  font-size: 11px;
+}
+
+.usage-search-input {
+  min-width: 165px;
+  flex: 1 1 165px;
+}
+
+.usage-totals-strip {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 6px 10px;
+  border-radius: 7px;
+  background: var(--bg-subtle);
+  border: 1px solid var(--border);
+}
+
+.usage-row {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.usage-row-head {
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.usage-region-tag {
+  color: var(--text-secondary);
+  background: var(--bg-subtle);
+}
+
+.usage-source-tag {
+  opacity: 0.85;
+}
+
+.usage-telemetry-strip {
+  font-size: 11px;
+  font-family: var(--mono);
+  color: var(--text-secondary);
+  line-height: 1.4;
+}
+
+.usage-row-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  font-variant-numeric: tabular-nums;
+}
+
+.usage-pager-row {
+  display: flex;
+  justify-content: center;
+  gap: 8px;
+  padding-top: 4px;
+}

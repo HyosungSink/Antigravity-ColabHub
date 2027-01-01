@@ -60,7 +60,7 @@ export default defineConfig({
       { text: 'MCP 工具', link: '/reference/mcp-tools', activeMatch: '^/reference/' },
       { text: '常见问题', link: '/architecture/troubleshooting', activeMatch: '^/architecture/' },
       {
-        text: 'v1.6.9',
+        text: 'v1.7.0',
         items: [
           { text: '更新日志', link: '/changelog' },
           { text: 'GitHub', link: 'https://github.com/HyosungSink/Antigravity-ColabHub' },

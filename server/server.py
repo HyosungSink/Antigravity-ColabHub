@@ -52,7 +52,7 @@ from colab_engine import (  # noqa: E402
     hardware_label,
 )
 from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
-from cu_ledger import CuLedgerManager  # noqa: E402
+from cu_ledger import CuLedgerManager, map_watchdog_stop_reason  # noqa: E402
 from daemon import (  # noqa: E402
     acquire_mcp_server_lock,
     get_daemon_status,
@@ -434,6 +434,7 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
         items = []
         for idx, a in enumerate(assignments):
             telem = keepalive_manager.get_cached_telemetry(a.endpoint) or {}
+            jstatus = telem.get("jupyter_status") or {}
             specs = _merge_live_telemetry_into_specs(
                 engine.get_cached_specs(a.endpoint, account_id=account_id), telem
             )
@@ -446,6 +447,7 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                     "shape": shapes[idx],
                     "rate_hourly": rate_hr,
                     "kernel_status": telem.get("kernel_status"),
+                    "jupyter_started": jstatus.get("started"),
                     "specs": specs,
                 }
             )
@@ -467,6 +469,7 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
             for j in detached_job_manager.list_jobs(account=account_id, limit=20)
             if j.get("status") == "running"
         }
+        _mark_live_usage_poll()
         ledger_manager.record_heartbeat(
             items, usage_dict or None, account_id=account_id, active_job_endpoints=active_job_eps
         )
@@ -482,7 +485,9 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                 web_sniper_manager.clear_endpoint(ep)
                 gpu_lease_manager.clear_endpoint(ep)
                 ledger_manager.close_runtime(
-                    ep, stop_reason="cost_breaker", balance_val=usage_dict.get("balance")
+                    ep,
+                    stop_reason=map_watchdog_stop_reason(str(trig.get("reason") or "")),
+                    balance_val=usage_dict.get("balance"),
                 )
                 _invalidate_accounts_cache(account_id)
         urgent = bool(watchdog_manager.has_urgent_pending())
@@ -515,12 +520,202 @@ def _ensure_background_daemon_for_sniper() -> None:
         logger.debug("Auto-starting standalone daemon for sniper skipped: %s", exc)
 
 
+_usage_watcher_stop = threading.Event()
+_usage_watcher_wake = threading.Event()
+_usage_watcher_thread: Optional[threading.Thread] = None
+_usage_poll_lock = threading.Lock()
+_last_live_usage_poll_mono: float = 0.0
+
+
+def _mark_live_usage_poll() -> None:
+    global _last_live_usage_poll_mono
+    with _usage_poll_lock:
+        _last_live_usage_poll_mono = time.monotonic()
+
+
+def _lookup_catalog_rate_for_hardware(hw: str) -> float:
+    try:
+        base_cat, _ = load_pricing_catalog(force_remote=False)
+        m = (base_cat.get("models") or {}).get(str(hw or "").upper()) or {}
+        r = m.get("rate_standard")
+        return float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
+    except Exception:
+        return 0.0
+
+
+def _on_sniper_acquired(acq: dict[str, Any], *, source: str) -> None:
+    try:
+        ep = str(acq.get("endpoint") or "").strip()
+        if ep:
+            aid = str(acq.get("account_id") or acq.get("account") or "").strip()
+            hw = str(acq.get("hardware") or "GPU").strip().upper()
+            sh = "High-RAM" if acq.get("high_mem") else "Standard"
+            ledger_manager.record_session_start(
+                ep,
+                session=str(acq.get("session") or ep),
+                account_id=aid,
+                hardware=hw,
+                shape=sh,
+                rate_hourly=_lookup_catalog_rate_for_hardware(hw),
+                source=source,
+                specs=acq.get("specs") if isinstance(acq.get("specs"), dict) else None,
+            )
+    except Exception as exc:
+        logger.debug("Recording sniper session start skipped: %s", exc)
+    _invalidate_accounts_cache()
+    _usage_watcher_wake.set()
+
+
+def _handle_web_usage_event(payload: dict[str, Any]) -> dict[str, Any]:
+    active_aid = get_active_account_id(load_settings()) or ""
+    res = ledger_manager.handle_web_usage_event(
+        payload,
+        account_id=active_aid,
+        rate_lookup_fn=_lookup_catalog_rate_for_hardware,
+    )
+    if res.get("trigger_sync"):
+        _usage_watcher_wake.set()
+    return res
+
+
+def _run_lightweight_usage_poll_once(force: bool = False) -> None:
+    """Fast low-overhead poll catching short non-extension web sessions & sampling GPU load peaks."""
+    with _usage_poll_lock:
+        since_last = time.monotonic() - _last_live_usage_poll_mono
+    if not force and since_last < 25.0:
+        return
+    settings_cur = load_settings()
+    aid = get_active_account_id(settings_cur)
+    if not aid or not has_account_token(aid):
+        return
+    creds, _err, resolved_aid = load_credentials_for_account(aid)
+    if creds is None:
+        return
+    _, client_assign = create_colab_client(creds, account_id=resolved_aid, pool_slot="usage")
+    assignments = list_assignments_with_retry(
+        client_assign, creds=creds, account_id=resolved_aid, max_retries=1, total_budget=8.0
+    )
+    _mark_live_usage_poll()
+
+    # Check whether ledger currently tracks any active VM for this account
+    cur_summary = ledger_manager.get_summary(days=7, account_id=resolved_aid or "")
+    had_active = int(cur_summary.get("active_sessions") or 0) > 0
+    if not assignments and not had_active:
+        return
+
+    usage_dict: Optional[dict[str, Any]] = None
+    try:
+        sess_ccu, _ = create_colab_client(creds, account_id=resolved_aid, pool_slot="ccu")
+        raw_ccu = fetch_raw_ccu_info(
+            sess_ccu, timeout=6.0, creds=creds, account_id=resolved_aid, max_retries=1, total_budget=8.0
+        )
+        usage_dict = {
+            "balance": raw_ccu.get("currentBalance"),
+            "rate_hourly": raw_ccu.get("consumptionRateHourly"),
+        }
+    except Exception:
+        pass
+
+    base_cat, _ = load_pricing_catalog(force_remote=False)
+    models = base_cat.get("models") or {}
+    local_by_ep = {}
+    try:
+        local_by_ep = {s.endpoint: s for s in open_state_store(resolved_aid).list().values()}
+    except Exception:
+        pass
+
+    items: list[dict[str, Any]] = []
+    for a in assignments:
+        hw = hardware_label(a.accelerator.value)
+        sh = shape_display_label(a.machine_shape)
+        m = models.get(hw) or {}
+        r = m.get("rate_high_mem") if (sh == "High-RAM" and m.get("rate_high_mem") is not None) else m.get("rate_standard")
+        rate_hr = float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
+        telem = fetch_jupyter_telemetry(
+            a.runtime_proxy_info.url,
+            a.runtime_proxy_info.token,
+            timeout=2.5,
+            include_kernels=False,
+            use_cache=False,
+        )
+        jstatus = telem.get("jupyter_status") or {}
+        specs = _merge_live_telemetry_into_specs(
+            engine.get_cached_specs(a.endpoint, account_id=resolved_aid), telem
+        )
+        local = local_by_ep.get(a.endpoint)
+        items.append(
+            {
+                "endpoint": a.endpoint,
+                "name": local.name if local else a.endpoint,
+                "hardware": hw,
+                "shape": sh,
+                "rate_hourly": rate_hr,
+                "kernel_status": "busy" if (local and local.running) else telem.get("kernel_status"),
+                "jupyter_started": jstatus.get("started"),
+                "specs": specs,
+            }
+        )
+
+    active_job_eps = {
+        str(j.get("endpoint") or "")
+        for j in detached_job_manager.list_jobs(account=resolved_aid or "", limit=20)
+        if j.get("status") == "running"
+    }
+    ledger_manager.record_heartbeat(
+        items, usage_dict, account_id=resolved_aid or "", active_job_endpoints=active_job_eps
+    )
+
+
+def _start_usage_watcher() -> None:
+    global _usage_watcher_thread
+    if os.environ.get("COLABHUB_DISABLE_USAGE_WATCHER") == "1":
+        return
+    if _usage_watcher_thread is not None and _usage_watcher_thread.is_alive():
+        return
+    _usage_watcher_stop.clear()
+    _usage_watcher_wake.clear()
+
+    def _loop() -> None:
+        err_streak = 0
+        # Initial grace delay so MCP startup & first open_colabhub are untouched
+        _usage_watcher_wake.wait(timeout=20.0)
+        while not _usage_watcher_stop.is_set():
+            forced = _usage_watcher_wake.is_set()
+            _usage_watcher_wake.clear()
+            try:
+                _run_lightweight_usage_poll_once(force=forced)
+                err_streak = 0
+            except Exception as exc:
+                err_streak = min(4, err_streak + 1)
+                logger.debug("Usage watcher poll skipped (streak=%d): %s", err_streak, exc)
+
+            # Adaptive cadence: 30s when a VM is active (dense VRAM/util peaks), 45s when idle
+            try:
+                cur_aid = get_active_account_id(load_settings()) or ""
+                has_active = int(ledger_manager.get_summary(days=7, account_id=cur_aid).get("active_sessions") or 0) > 0
+            except Exception:
+                has_active = False
+            base_wait = 30.0 if has_active else 45.0
+            wait_sec = base_wait if err_streak == 0 else min(240.0, 60.0 * (2 ** (err_streak - 1)))
+            _usage_watcher_wake.wait(timeout=wait_sec)
+
+    _usage_watcher_thread = threading.Thread(
+        target=_loop, daemon=True, name="colabhub-usage-watcher"
+    )
+    _usage_watcher_thread.start()
+
+
+def _stop_usage_watcher() -> None:
+    _usage_watcher_stop.set()
+    _usage_watcher_wake.set()
+
+
 keepalive_manager.set_cost_breaker_hook(_background_cost_breaker_hook)
 keepalive_manager.set_post_sweep_hook(_post_keepalive_maintenance)
 
 sniper_manager = SniperQueueManager(
     engine=engine,
-    on_acquired=lambda _acq: _invalidate_accounts_cache(),
+    on_acquired=lambda acq: _on_sniper_acquired(acq, source="api_sniper"),
     detached_jobs=detached_job_manager,
     watchdog_manager=watchdog_manager,
     drive_mount_manager=drive_mount_manager,
@@ -533,10 +728,11 @@ web_sniper_manager = WebSniperManager(
     watchdog_manager=watchdog_manager,
     detached_jobs=detached_job_manager,
     drive_mount_manager=drive_mount_manager,
-    on_acquired=lambda _acq: _invalidate_accounts_cache(),
+    on_acquired=lambda acq: _on_sniper_acquired(acq, source="web_sniper"),
     open_url_fn=None,
     auto_start_bridge=False,
 )
+web_sniper_manager.set_usage_event_hook(_handle_web_usage_event)
 
 
 def _handle_auto_stopped_endpoint(endpoint: str, account: str = "") -> None:
@@ -1316,6 +1512,7 @@ def _collect_snapshot_live(
             prefs,
             account_id=viewed_aid,
         )
+        _mark_live_usage_poll()
         ledger_manager.record_heartbeat(
             cloud.get("assignments") or [],
             cloud.get("usage"),
@@ -1328,15 +1525,21 @@ def _collect_snapshot_live(
             account_id=viewed_aid or "",
         )
         if wd_eval.get("triggered"):
-            stopped_eps = [t["endpoint"] for t in wd_eval["triggered"] if t.get("stopped")]
+            stopped_trigs = [t for t in wd_eval["triggered"] if t.get("stopped")]
+            stopped_eps = [str(t.get("endpoint") or "") for t in stopped_trigs]
             cur_bal = (cloud.get("usage") or {}).get("balance") if isinstance(cloud.get("usage"), dict) else None
-            for ep in stopped_eps:
+            for trig in stopped_trigs:
+                ep = str(trig.get("endpoint") or "")
                 terminal_pty_manager.close_for_endpoint(ep)
                 ssh_tunnel_manager.stop_endpoint(ep)
                 drive_mount_manager.clear_endpoint(ep)
                 web_sniper_manager.clear_endpoint(ep)
                 gpu_lease_manager.clear_endpoint(ep)
-                ledger_manager.close_runtime(ep, stop_reason="cost_breaker", balance_val=cur_bal)
+                ledger_manager.close_runtime(
+                    ep,
+                    stop_reason=map_watchdog_stop_reason(str(trig.get("reason") or "")),
+                    balance_val=cur_bal,
+                )
             if stopped_eps:
                 cloud["assignments"] = [
                     a for a in (cloud.get("assignments") or []) if a.get("endpoint") not in stopped_eps
@@ -2398,6 +2601,10 @@ def main() -> None:
         except Exception:
             pass
         try:
+            _stop_usage_watcher()
+        except Exception:
+            pass
+        try:
             web_sniper_manager.shutdown()
         except Exception:
             pass
@@ -2432,6 +2639,7 @@ def main() -> None:
     except Exception as exc:
         logger.warning("Web Sniper state restore warning: %s", exc)
     keepalive_manager.start()
+    _start_usage_watcher()
 
     # Defer non-critical Keychain/log/SSH/Drive background restores so MCP stdio binds immediately
     def _deferred_startup() -> None:
@@ -2439,6 +2647,10 @@ def main() -> None:
             warm_secrets_cache()
         except Exception:
             pass
+        try:
+            ledger_manager.ensure_archive_ready()
+        except Exception as exc:
+            logger.warning("Usage ledger archive migration warning: %s", exc)
         try:
             ssh_tunnel_manager.restore_from_disk(reestablish=True, sync=False)
         except Exception as exc:

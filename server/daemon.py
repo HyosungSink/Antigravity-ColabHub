@@ -705,7 +705,14 @@ def _run_daemon_loop(
                             if rpi and getattr(rpi, "url", None) and getattr(rpi, "token", None):
                                 fetched = fetch_jupyter_telemetry(rpi.url, rpi.token, timeout=3.0)
                                 telem.update(fetched)
-                        specs = parse_colab_resources_to_specs(telem.get("resources") or {}) or None
+                        live_specs = parse_colab_resources_to_specs(telem.get("resources") or {})
+                        cached_sp = engine.get_cached_specs(a.endpoint, account_id=account_id)
+                        if cached_sp or live_specs:
+                            specs = dict(cached_sp or {})
+                            for sk, sv in live_specs.items():
+                                if sv is not None:
+                                    specs[sk] = sv
+                        jstatus = telem.get("jupyter_status") or {}
                         if isinstance(telem.get("kernel_status"), str) and telem["kernel_status"]:
                             kernel_status = telem["kernel_status"]
                         elif isinstance(telem.get("kernels"), list):
@@ -730,6 +737,7 @@ def _run_daemon_loop(
                                 "rate_hourly": est_rate,
                                 "specs": specs,
                                 "kernel_status": kernel_status,
+                                "jupyter_started": jstatus.get("started"),
                             }
                         )
 
@@ -763,9 +771,10 @@ def _run_daemon_loop(
                             if drive_mgr is not None:
                                 drive_mgr.clear_endpoint(stopped_ep)
                             gpu_lease_manager.clear_endpoint(stopped_ep)
+                            from cu_ledger import map_watchdog_stop_reason
                             ledger_mgr.close_runtime(
                                 stopped_ep,
-                                stop_reason="cost_breaker",
+                                stop_reason=map_watchdog_stop_reason(str(trig.get("reason") or "")),
                                 balance_val=bal_val,
                             )
                 except Exception as exc:

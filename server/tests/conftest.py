@@ -25,6 +25,7 @@ atexit.register(shutil.rmtree, _SESSION_DATA_DIR, True)
 os.environ["COLABHUB_DATA_DIR"] = str(_SESSION_DATA_DIR)
 os.environ["COLABHUB_DISABLE_AUTO_DAEMON"] = "1"
 os.environ["COLABHUB_DISABLE_NOTIFICATIONS"] = "1"
+os.environ["COLABHUB_DISABLE_USAGE_WATCHER"] = "1"
 
 import settings  # noqa: E402
 import web_sniper_bridge  # noqa: E402
@@ -46,6 +47,7 @@ def _isolate_test_environment(
     monkeypatch.setenv("COLABHUB_DATA_DIR", str(test_data_dir))
     monkeypatch.setenv("COLABHUB_DISABLE_AUTO_DAEMON", "1")
     monkeypatch.setenv("COLABHUB_DISABLE_NOTIFICATIONS", "1")
+    monkeypatch.setenv("COLABHUB_DISABLE_USAGE_WATCHER", "1")
     settings.set_data_dir(test_data_dir)
 
     mem_keyring: dict[tuple[str, str], str] = {}

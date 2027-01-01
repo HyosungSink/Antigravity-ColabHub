@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.7.0 (2027-01-01)
+- **Full Machine Usage History Archive, Hardware/Load Profiling & Short-Session Capture (`server/cu_ledger.py`, `server/server.py`, `server/agent_tools.py`, `server/daemon.py`, `server/web_sniper_bridge.py`, `extension/content.js`, `extension/background.js`, `ui/src/views/overview.ts`, `ui/src/app.ts`)**:
+  - **Unlimited Append-Only Usage Archive (Zero Truncation)**: Appends every finalized machine session permanently to `<PLUGIN_DATA>/logs/usage/sessions.jsonl` (`0o600`, cross-process `file_lock` safe, with O(1) `index.json` summary and automatic one-time idempotent migration from legacy `cu_ledger.json`).
+  - **Sticky Hardware Profile & Load Telemetry Peaks**: Captures and persists real GPU model (`gpu_name`), total VRAM (`gpu_vram_total_gb`), RAM (`ram_total_gb`), datacenter region/zone (`region`, `zone`, `location_label`), `peak_vram_used_gb`, `peak_gpu_util_pct`, `avg_gpu_util_pct`, `peak_gpu_temp_c`, and `peak_ram_used_gb` across heartbeats and `inspect` probes, plus granular watchdog stop reasons (`watchdog_deadline`, `watchdog_idle`, `spending_cap`, `balance_floor`, `quiet_hours`).
+  - **Short-Session Capture & Second-Level Start/End Accuracy**:
+    - Records exact creation/adoption timestamps on `colab_runtime(create)` and API/Web Sniper acquisitions (`exact_colabhub` / `exact_web`), and automatically back-anchors externally discovered VMs to Jupyter `/api/status` `started` timestamps (`exact_jupyter`).
+    - Added a passive read-only Colab Web lifecycle monitor in `extension/content.js` & `extension/background.js` posting connect/disconnect/tab-close transitions to `POST /api/usage-event`, capturing even `<45s` Colab Web sessions that open and close between API polls (`stop_reason="web_disconnect"`).
+    - Added a lightweight adaptive usage watcher (`30s` active / `45s` idle) in `server/server.py` so non-extension browser sessions are discovered quickly and GPU VRAM/utilization peaks are sampled densely.
+  - **Interactive History Panel & CSV/JSON Export**: Added `colab_status(action="ledger_history"|"ledger_export")` and upgraded the Overview CU Ledger card into an interactive **Machine Usage History** viewer with per-chip quick filters, account/stop-reason/date-range/keyword filters, matched totals summary, pagination (`+50` / `+200`), and one-click UTF-8-BOM CSV & JSON export.
+
 ## v1.6.9 (2027-01-01)
 - **Instant-Open Dashboard & Deep Startup/Refresh Performance Optimization (`server/server.py`, `server/agent_tools.py`, `server/auth_adapter.py`, `server/runtime_manager.py`, `server/updater.py`, `ui/src/app.ts`, `ui/src/styles.css`, `ui/build.mjs`)**:
   - **Instant-Open Stale-While-Revalidate + Single-Flight Coalescing (`5.3–13.5s -> ~12 ms` first paint)**: Persists scrubbed cloud snapshots in memory + `<data_dir>/dashboard_cache.json` (`0o600`, zero secrets); `open_colabhub()` now returns cached cloud state overlaid with 100% live local state in `~12–15 ms` and starts a single-flight background live refresh that the UI's follow-up `colab_status(action="overview")` joins automatically with zero duplicate API calls.

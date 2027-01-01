@@ -46,11 +46,18 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
     @mcp.tool(
         name="colab_status",
         title="Colab Status, Accounts & CU Ledger",
-        description="Query status/CU/runtimes (overview), switch account, view CU ledger, or set monthly billing day.",
+        description="Query status/CU/runtimes (overview), switch account, view/export usage ledger history, or set billing day.",
         meta=MODEL_AND_APP_META,
     )
     async def colab_status(
-        action: Literal["overview", "switch_account", "ledger", "set_billing"] = "overview",
+        action: Literal[
+            "overview",
+            "switch_account",
+            "ledger",
+            "ledger_history",
+            "ledger_export",
+            "set_billing",
+        ] = "overview",
         account: str = "",
         all_accounts: bool = False,
         refresh_pricing: bool = False,
@@ -58,6 +65,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         days: int = 14,
         day_of_month: int = 0,
         monthly_grant_units: int = 0,
+        hardware: str = "",
+        stop_reason: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        search: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        export_format: Literal["csv", "json"] = "csv",
         verbose: bool = False,
     ) -> types.CallToolResult:
         act = (action or "overview").strip().lower()
@@ -90,11 +105,57 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 text = (
                     f"CU Ledger — 今日: {summary['today_cu']:.2f} CU | 7天: {summary['days_7_cu']:.2f} CU | "
                     f"30天: {summary['days_30_cu']:.2f} CU (活跃 {summary['active_30_cu']:.2f} / "
-                    f"闲置 {summary['idle_30_cu']:.2f}, 闲置占比 {summary['idle_pct']}%) | 会话 {summary['total_sessions']} 次"
+                    f"闲置 {summary['idle_30_cu']:.2f}, 闲置占比 {summary['idle_pct']}%) | "
+                    f"已归档 {summary.get('archive_total', summary['total_sessions'])} 条"
                 )
                 return types.CallToolResult(
                     content=[types.TextContent(type="text", text=text)],
                     structuredContent={"ok": True, "ledger": summary},
+                )
+
+            if act == "ledger_history":
+                hist = await asyncio.to_thread(
+                    srv.ledger_manager.query_history,
+                    hardware=hardware,
+                    account=account,
+                    stop_reason=stop_reason,
+                    date_from=date_from,
+                    date_to=date_to,
+                    search=search,
+                    limit=limit,
+                    offset=offset,
+                    include_active=True,
+                )
+                tot = hist["totals"]
+                mins = int(round((tot.get("duration_seconds") or 0) / 60))
+                text = (
+                    f"Machine Usage History — 匹配 {hist['total_matched']}/{hist['total_archived']} 条 | "
+                    f"总时长 {mins}m | 消耗 {tot['spent_cu']:.2f} CU (活跃 {tot['active_cu']:.2f} / 闲置 {tot['idle_cu']:.2f}) | "
+                    f"归档文件: {hist['file_path']}"
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=text)],
+                    structuredContent=hist,
+                )
+
+            if act == "ledger_export":
+                exp = await asyncio.to_thread(
+                    srv.ledger_manager.export_history,
+                    fmt=export_format,
+                    hardware=hardware,
+                    account=account,
+                    stop_reason=stop_reason,
+                    date_from=date_from,
+                    date_to=date_to,
+                    search=search,
+                    include_active=True,
+                )
+                text = (
+                    f"已导出 {exp['count']} 条机器使用记录 ({exp['format'].upper()}, {exp['size_bytes']} B) -> {exp['path']}"
+                )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=text)],
+                    structuredContent=exp,
                 )
 
             if act == "set_billing":
@@ -183,8 +244,20 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     account=account,
                 )
                 srv.mark_endpoint_active(sess.endpoint)
+                resolved_aid = srv.resolve_account_id(srv.load_settings(), account, strict=False) or ""
+                hw_lbl = srv.hardware_label(sess.accelerator)
+                sh_lbl = "High-RAM" if (high_mem or str(getattr(sess, "machine_shape", "")).upper().endswith("HIGHMEM")) else "Standard"
+                srv.ledger_manager.record_session_start(
+                    sess.endpoint,
+                    session=sess.name,
+                    account_id=resolved_aid,
+                    hardware=hw_lbl,
+                    shape=sh_lbl,
+                    source="colabhub",
+                    specs=srv.engine.get_cached_specs(sess.endpoint, account_id=resolved_aid),
+                )
                 srv._invalidate_accounts_cache()
-                notice = f"已创建 {srv.hardware_label(sess.accelerator)} 实例 {sess.name} ({sess.endpoint})"
+                notice = f"已创建 {hw_lbl} 实例 {sess.name} ({sess.endpoint})"
                 snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
                 return srv._tool_result(snap)
 
@@ -193,6 +266,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     srv.engine.probe_runtime_specs, session=session, account=account
                 )
                 srv.mark_endpoint_active(res["endpoint"])
+                resolved_aid = srv.resolve_account_id(srv.load_settings(), account, strict=False) or ""
+                srv.ledger_manager.enrich_active_runtime(
+                    res["endpoint"],
+                    res.get("specs"),
+                    session=str(res.get("session") or ""),
+                    account_id=resolved_aid,
+                )
                 snap = await asyncio.to_thread(
                     srv._collect_snapshot,
                     f"已刷新 {res['session']} 的实时硬件与机房参数",

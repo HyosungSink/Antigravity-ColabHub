@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.6.9";
+const EXT_VERSION = "1.7.0";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -43,6 +43,33 @@ const DEFAULT_RUNTIME = {
 let tickInFlight = false;
 let runGeneration = 0;
 let pendingImmediateTick = false;
+const passiveUsageTabs = new Map();
+
+async function forwardPassiveUsageEvent(payload) {
+  try {
+    const cfg = await getConfig();
+    if (!String(cfg.bridgeToken || "").trim()) return;
+    await callBridge("/api/usage-event", "POST", payload);
+  } catch {}
+}
+
+if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
+  chrome.tabs.onRemoved.addListener((tabId) => {
+    const prev = passiveUsageTabs.get(tabId);
+    if (!prev) return;
+    passiveUsageTabs.delete(tabId);
+    void forwardPassiveUsageEvent({
+      event: "tab_closed",
+      tab_id: String(tabId),
+      hardware: prev.hardware || "GPU",
+      is_cpu: Boolean(prev.is_cpu),
+      title: prev.title || "",
+      tab_url: prev.tab_url || "",
+      connected_ts: prev.connected_ts || Date.now(),
+      ts: Date.now(),
+    });
+  });
+}
 
 async function getConfig() {
   const data = await chrome.storage.local.get(["config"]);
@@ -1186,6 +1213,40 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           });
         } catch {}
         sendResponse({ ok: true, config: cfg, runtime: rt });
+        return;
+      }
+      if (msg.type === "COLABHUB_USAGE_EVENT") {
+        const tid = typeof sender?.tab?.id === "number" ? sender.tab.id : null;
+        const tabKey = tid !== null ? String(tid) : String(msg.tab_url || "web");
+        const ev = String(msg.event || "").toLowerCase();
+        const nowMs = Number(msg.ts) || Date.now();
+        let connectedTs = 0;
+        if (ev === "connected") {
+          const entry = {
+            hardware: String(msg.hardware || "GPU"),
+            is_cpu: Boolean(msg.is_cpu),
+            title: String(msg.title || ""),
+            tab_url: String(msg.tab_url || sender?.tab?.url || ""),
+            connected_ts: nowMs,
+          };
+          if (tid !== null) passiveUsageTabs.set(tid, entry);
+          connectedTs = nowMs;
+        } else if (ev === "disconnected" || ev === "tab_closed") {
+          const prev = tid !== null ? passiveUsageTabs.get(tid) : null;
+          if (tid !== null) passiveUsageTabs.delete(tid);
+          connectedTs = Number(prev?.connected_ts || 0);
+        }
+        void forwardPassiveUsageEvent({
+          event: ev,
+          tab_id: tabKey,
+          hardware: String(msg.hardware || "GPU"),
+          is_cpu: Boolean(msg.is_cpu),
+          title: String(msg.title || ""),
+          tab_url: String(msg.tab_url || sender?.tab?.url || ""),
+          connected_ts: connectedTs || undefined,
+          ts: nowMs,
+        });
+        sendResponse({ ok: true });
         return;
       }
       if (msg.type === "NOTIFY_ACQUIRED_NOW") {

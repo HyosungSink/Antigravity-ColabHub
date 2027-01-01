@@ -517,7 +517,7 @@ class LocalWebBridgeServer:
                     if route == "/health":
                         self._send_json(
                             200,
-                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.9"},
+                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.0"},
                         )
                         return
                     if route == "/pair":
@@ -593,6 +593,10 @@ class LocalWebBridgeServer:
                         res = bridge._manager.resume_after_human()
                         self._send_json(200, res)
                         return
+                    if route == "/api/usage-event":
+                        res = bridge._manager.on_extension_usage_event(payload)
+                        self._send_json(200, res)
+                        return
                     self._send_json(404, {"ok": False, "error": "Not found"})
 
             try:
@@ -663,6 +667,7 @@ class WebSniperManager:
         self._open_url_fn: Callable[[str, bool], bool] = (
             open_url_fn if open_url_fn is not None else _default_open_chrome_url
         )
+        self._on_usage_event: Optional[Callable[[dict[str, Any]], dict[str, Any]]] = None
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -732,6 +737,22 @@ class WebSniperManager:
         else:
             token, port = _read_bridge_credentials_readonly(preferred_port=preferred_port)
             self._bridge = LocalWebBridgeServer(self, token=token, preferred_port=port)
+
+    def set_usage_event_hook(
+        self, hook: Optional[Callable[[dict[str, Any]], dict[str, Any]]]
+    ) -> None:
+        self._on_usage_event = hook
+
+    def on_extension_usage_event(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """Forward passive Colab Web connect/disconnect lifecycle events to the machine usage ledger."""
+        hook = self._on_usage_event
+        if callable(hook):
+            try:
+                return hook(payload if isinstance(payload, dict) else {})
+            except Exception as exc:
+                logger.debug("Usage event hook error: %s", exc)
+                return {"ok": False, "error": str(exc)}
+        return {"ok": True, "ignored": True}
 
     def _state_file_path(self) -> Path:
         return get_data_dir() / "web_sniper_state.json"

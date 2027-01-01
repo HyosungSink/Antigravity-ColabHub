@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.6.9" }, {});
+const app = new App({ name: "ColabHub", version: "1.7.0" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -1250,6 +1250,97 @@ async function refreshNow(silent = false) {
         render();
       }
     }
+  }
+}
+
+async function handleLoadLedgerHistory(opts: { append?: boolean; limit?: number } = {}) {
+  const append = Boolean(opts.append);
+  const limit = opts.limit ?? 50;
+  const offset = append ? state.ledgerHistoryNextOffset : 0;
+  const myEpoch = ++state.ledgerHistoryEpoch;
+  state.ledgerHistoryLoading = true;
+  state.ledgerHistoryError = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_status",
+      arguments: {
+        action: "ledger_history",
+        hardware: state.ledgerHistoryHw,
+        account: state.ledgerHistoryAccount,
+        stop_reason: state.ledgerHistoryReason,
+        date_from: state.ledgerHistoryDateFrom,
+        date_to: state.ledgerHistoryDateTo,
+        search: state.ledgerHistorySearch,
+        limit,
+        offset,
+      },
+    });
+    if (myEpoch !== state.ledgerHistoryEpoch) return;
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      state.ledgerHistoryError = sc?.error || t("加载机器使用记录失败", "Failed loading machine usage history");
+    } else if (sc) {
+      const incoming = Array.isArray(sc.entries) ? sc.entries : [];
+      state.ledgerHistoryEntries = append ? [...state.ledgerHistoryEntries, ...incoming] : incoming;
+      state.ledgerHistoryTotalMatched = Number(sc.total_matched ?? state.ledgerHistoryEntries.length);
+      state.ledgerHistoryTotalArchived = Number(sc.total_archived ?? state.ledgerHistoryEntries.length);
+      state.ledgerHistoryHasMore = Boolean(sc.has_more);
+      state.ledgerHistoryNextOffset = Number(sc.next_offset ?? state.ledgerHistoryEntries.length);
+      state.ledgerHistoryByHw = sc.by_hardware || {};
+      state.ledgerHistoryAccounts = Array.isArray(sc.accounts) ? sc.accounts : [];
+      state.ledgerHistoryTotals = sc.totals || null;
+      state.ledgerHistoryFilePath = String(sc.file_path || "");
+      state.ledgerHistoryLoadedOnce = true;
+    }
+  } catch (err: any) {
+    if (myEpoch === state.ledgerHistoryEpoch) {
+      state.ledgerHistoryError = `${t("加载机器使用记录失败", "Load error")}: ${err?.message || err}`;
+    }
+  } finally {
+    if (myEpoch === state.ledgerHistoryEpoch) {
+      state.ledgerHistoryLoading = false;
+      render();
+    }
+  }
+}
+
+async function handleExportLedgerHistory(fmt: "csv" | "json") {
+  if (state.ledgerHistoryExporting) return;
+  state.ledgerHistoryExporting = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_status",
+      arguments: {
+        action: "ledger_export",
+        export_format: fmt,
+        hardware: state.ledgerHistoryHw,
+        account: state.ledgerHistoryAccount,
+        stop_reason: state.ledgerHistoryReason,
+        date_from: state.ledgerHistoryDateFrom,
+        date_to: state.ledgerHistoryDateTo,
+        search: state.ledgerHistorySearch,
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("导出机器使用记录失败", "Export failed"), "error");
+    } else if (sc?.path) {
+      state.ledgerHistoryLastExportPath = String(sc.path);
+      showToast(
+        t(
+          `已导出 ${sc.count ?? 0} 条记录 (${fmt.toUpperCase()}) 至 ${sc.path}`,
+          `Exported ${sc.count ?? 0} record(s) (${fmt.toUpperCase()}) to ${sc.path}`
+        ),
+        "success"
+      );
+    }
+  } catch (err: any) {
+    showToast(`${t("导出失败", "Export error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.ledgerHistoryExporting = false;
+    render();
   }
 }
 
@@ -4387,7 +4478,91 @@ function bindEvents() {
   });
   document.getElementById("btn-toggle-ledger")?.addEventListener("click", () => {
     state.showLedgerHistory = !state.showLedgerHistory;
-    render();
+    if (state.showLedgerHistory) {
+      void handleLoadLedgerHistory({ append: false, limit: 50 });
+    } else {
+      render();
+    }
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-ledger-hw]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.ledgerHistoryHw = btn.dataset.ledgerHw || "";
+      void handleLoadLedgerHistory({ append: false, limit: 50 });
+    });
+  });
+  document.getElementById("ledger-filter-account")?.addEventListener("change", (e) => {
+    state.ledgerHistoryAccount = (e.target as HTMLSelectElement).value;
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
+  document.getElementById("ledger-filter-reason")?.addEventListener("change", (e) => {
+    state.ledgerHistoryReason = (e.target as HTMLSelectElement).value;
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-ledger-date-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const p = btn.dataset.ledgerDatePreset || "all";
+      const fmtYmd = (d: Date) =>
+        `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+      const today = new Date();
+      if (p === "all") {
+        state.ledgerHistoryDateFrom = "";
+        state.ledgerHistoryDateTo = "";
+      } else if (p === "today") {
+        const s = fmtYmd(today);
+        state.ledgerHistoryDateFrom = s;
+        state.ledgerHistoryDateTo = s;
+      } else if (p === "7d") {
+        const d0 = new Date(today.getTime() - 6 * 86400 * 1000);
+        state.ledgerHistoryDateFrom = fmtYmd(d0);
+        state.ledgerHistoryDateTo = fmtYmd(today);
+      } else if (p === "30d") {
+        const d0 = new Date(today.getTime() - 29 * 86400 * 1000);
+        state.ledgerHistoryDateFrom = fmtYmd(d0);
+        state.ledgerHistoryDateTo = fmtYmd(today);
+      }
+      void handleLoadLedgerHistory({ append: false, limit: 50 });
+    });
+  });
+  document.getElementById("ledger-date-from")?.addEventListener("change", (e) => {
+    state.ledgerHistoryDateFrom = (e.target as HTMLInputElement).value;
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
+  document.getElementById("ledger-date-to")?.addEventListener("change", (e) => {
+    state.ledgerHistoryDateTo = (e.target as HTMLInputElement).value;
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
+  document.getElementById("ledger-search-input")?.addEventListener("input", (e) => {
+    state.ledgerHistorySearch = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("ledger-search-input")?.addEventListener("keydown", (e) => {
+    if ((e as KeyboardEvent).key === "Enter") {
+      e.preventDefault();
+      void handleLoadLedgerHistory({ append: false, limit: 50 });
+    }
+  });
+  document.getElementById("btn-ledger-apply")?.addEventListener("click", () => {
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
+  document.getElementById("btn-ledger-export-csv")?.addEventListener("click", () => {
+    void handleExportLedgerHistory("csv");
+  });
+  document.getElementById("btn-ledger-export-json")?.addEventListener("click", () => {
+    void handleExportLedgerHistory("json");
+  });
+  document.getElementById("btn-ledger-load-more")?.addEventListener("click", () => {
+    void handleLoadLedgerHistory({ append: true, limit: 50 });
+  });
+  document.getElementById("btn-ledger-load-more-200")?.addEventListener("click", () => {
+    void handleLoadLedgerHistory({ append: true, limit: 200 });
+  });
+  document.getElementById("btn-copy-ledger-export")?.addEventListener("click", () => {
+    if (state.ledgerHistoryLastExportPath) {
+      void copyText(state.ledgerHistoryLastExportPath, "ledger_export");
+    }
+  });
+  document.getElementById("btn-copy-ledger-archive")?.addEventListener("click", () => {
+    const p = state.ledgerHistoryFilePath || state.currentSnapshot?.ledger?.archive_file_path || "";
+    if (p) void copyText(p, "ledger_archive");
   });
   root.querySelectorAll<HTMLButtonElement>("[data-heal-drive]").forEach((btn) => {
     btn.addEventListener("click", () => {

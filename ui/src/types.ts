@@ -268,17 +268,50 @@ export interface LedgerDayPoint {
 }
 
 export interface LedgerSessionEntry {
+  session_id?: string;
   endpoint: string;
   session: string;
+  account_id?: string;
   hardware: string;
   shape: string;
   started_at: string;
   ended_at: string;
+  day?: string;
   duration_seconds: number;
+  active_seconds?: number;
+  idle_seconds?: number;
+  rate_hourly?: number;
+  estimated_cu?: number;
+  actual_drop_cu?: number | null;
   spent_cu: number;
   active_cu: number;
   idle_cu: number;
   stop_reason: string;
+  source?: string;
+  start_precision?: string;
+  gpu_name?: string | null;
+  gpu_vram_total_gb?: number | null;
+  ram_total_gb?: number | null;
+  disk_total_gb?: number | null;
+  region?: string | null;
+  zone?: string | null;
+  location_label?: string | null;
+  peak_vram_used_gb?: number | null;
+  peak_gpu_util_pct?: number | null;
+  avg_gpu_util_pct?: number | null;
+  peak_gpu_temp_c?: number | null;
+  peak_ram_used_gb?: number | null;
+  telemetry_samples?: number;
+}
+
+export interface LedgerHistoryTotals {
+  sessions: number;
+  duration_seconds: number;
+  active_seconds: number;
+  idle_seconds: number;
+  spent_cu: number;
+  active_cu: number;
+  idle_cu: number;
 }
 
 export interface CuLedgerInfo {
@@ -290,6 +323,9 @@ export interface CuLedgerInfo {
   idle_pct: number;
   total_sessions: number;
   active_sessions: number;
+  archive_total?: number;
+  archive_by_hardware?: Record<string, number>;
+  archive_file_path?: string;
   daily_trend: LedgerDayPoint[];
   recent_sessions: LedgerSessionEntry[];
 }
@@ -865,6 +901,27 @@ export interface AppState {
   secretsBusy: boolean;
   daemonBusy: boolean;
   showLedgerHistory: boolean;
+  ledgerHistoryHw: string;
+  ledgerHistoryAccount: string;
+  ledgerHistoryReason: string;
+  ledgerHistoryDateFrom: string;
+  ledgerHistoryDateTo: string;
+  ledgerHistorySearch: string;
+  ledgerHistoryEntries: LedgerSessionEntry[];
+  ledgerHistoryTotalMatched: number;
+  ledgerHistoryTotalArchived: number;
+  ledgerHistoryHasMore: boolean;
+  ledgerHistoryNextOffset: number;
+  ledgerHistoryByHw: Record<string, number>;
+  ledgerHistoryAccounts: string[];
+  ledgerHistoryTotals: LedgerHistoryTotals | null;
+  ledgerHistoryFilePath: string;
+  ledgerHistoryLoading: boolean;
+  ledgerHistoryExporting: boolean;
+  ledgerHistoryLastExportPath: string;
+  ledgerHistoryError: string | null;
+  ledgerHistoryLoadedOnce: boolean;
+  ledgerHistoryEpoch: number;
 
   sshPanelEndpoint: string | null;
   sshBusyEndpoint: string | null;
