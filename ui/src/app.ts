@@ -173,9 +173,11 @@ function openSettingsDrawer() {
   state.settingsKeepPathsDraft = prefs?.default_keep_paths ?? "";
   state.settingsKeepDestDraft =
     prefs?.default_keep_dest_dir || "/content/drive/MyDrive/colabhub_keep";
+  state.settingsKeepLocalDirDraft = prefs?.default_keep_local_dir ?? "";
   state.settingsHistoryLimitDraft = prefs?.console_history_limit ?? 10;
   state.proxyEnabledDraft = proxy?.proxy_enabled ?? prefs?.proxy_enabled ?? false;
   state.proxyUrlDraft = proxy?.proxy_url ?? prefs?.proxy_url ?? "";
+  state.proxyFallbackDraft = proxy?.proxy_fallback_urls ?? prefs?.proxy_fallback_urls ?? "";
   state.proxyBypassDraft = proxy?.proxy_bypass ?? prefs?.proxy_bypass ?? "localhost,127.0.0.1,::1";
   state.proxyAutoDiscoverDraft = proxy?.proxy_auto_discover ?? prefs?.proxy_auto_discover ?? true;
   state.proxyTestMessage = null;
@@ -339,6 +341,7 @@ async function handleSaveSettings(
       args.default_spending_cap_cu = Math.max(0, Number(state.settingsSpendingCapDraft || 0));
       args.default_keep_paths = state.settingsKeepPathsDraft.trim();
       args.default_keep_dest_dir = state.settingsKeepDestDraft.trim();
+      args.default_keep_local_dir = state.settingsKeepLocalDirDraft.trim();
       args.console_history_limit = Math.round(state.settingsHistoryLimitDraft);
     }
 
@@ -582,6 +585,7 @@ async function handleWatchdogAction(
       args.idle_stop_minutes = Math.max(0, Math.round(Number(state.watchdogIdleMinDraft || 0)));
       args.spending_cap_cu = Math.max(0, Number(state.watchdogSpendCapDraft || 0));
       args.keep_paths = state.watchdogKeepPathsDraft.trim();
+      args.keep_local_dir = state.watchdogKeepLocalDraft.trim();
     } else if (action === "extend") {
       args.extend_hours = 2;
     }
@@ -805,6 +809,93 @@ async function handleStopSniper() {
   }
 }
 
+async function handleSecretAction(
+  action: "set" | "toggle" | "delete",
+  opts: { name?: string; value?: string; enabled?: boolean; note?: string } = {}
+) {
+  if (state.secretsBusy) return;
+  state.secretsBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_secrets",
+      arguments: {
+        action,
+        name: opts.name ?? state.secretNameDraft.trim(),
+        value: opts.value ?? state.secretValueDraft,
+        enabled: opts.enabled ?? true,
+        note: opts.note ?? state.secretNoteDraft.trim(),
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "密钥操作失败", "error");
+    } else {
+      if (action === "set") {
+        state.secretNameDraft = "";
+        state.secretValueDraft = "";
+        state.secretNoteDraft = "";
+      }
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`密钥操作失败: ${err?.message || err}`, "error");
+  } finally {
+    state.secretsBusy = false;
+    render();
+  }
+}
+
+async function handleDaemonAction(action: "start" | "stop" | "reload") {
+  if (state.daemonBusy) return;
+  state.daemonBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_daemon",
+      arguments: { action },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "守护进程操作失败", "error");
+    } else {
+      if (action === "reload") {
+        showToast(sc?.message || "已触发零重启热重载", "success");
+      } else {
+        applySnapshotFromResult(res);
+      }
+    }
+  } catch (err: any) {
+    showToast(`守护进程操作失败: ${err?.message || err}`, "error");
+  } finally {
+    state.daemonBusy = false;
+    render();
+  }
+}
+
+async function handleHealDrive(session: string, endpoint: string) {
+  if (state.driveMountBusyEndpoint) return;
+  state.driveMountBusyEndpoint = endpoint;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "mount_colab_drive",
+      arguments: { action: "heal", session },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "Drive FUSE 自愈失败", "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`Drive FUSE 自愈失败: ${err?.message || err}`, "error");
+  } finally {
+    state.driveMountBusyEndpoint = null;
+    render();
+  }
+}
+
 async function handleProxyDetect() {
   if (state.proxyDetecting) return;
   state.proxyDetecting = true;
@@ -878,6 +969,7 @@ async function handleProxySave() {
         action: "save",
         proxy_enabled: state.proxyEnabledDraft,
         proxy_url: state.proxyUrlDraft.trim(),
+        proxy_fallback_urls: state.proxyFallbackDraft.trim(),
         proxy_bypass: state.proxyBypassDraft.trim(),
         proxy_auto_discover: state.proxyAutoDiscoverDraft,
       },
@@ -2046,6 +2138,7 @@ function bindEvents() {
         state.watchdogIdleMinDraft = wd?.idle_stop_minutes ?? 30;
         state.watchdogSpendCapDraft = wd?.spending_cap_cu ?? 0;
         state.watchdogKeepPathsDraft = (wd?.keep_paths || []).join(", ");
+        state.watchdogKeepLocalDraft = wd?.keep_local_dir || "";
       }
       render();
     });
@@ -2067,6 +2160,9 @@ function bindEvents() {
   });
   document.getElementById("wd-keep-paths-input")?.addEventListener("input", (e) => {
     state.watchdogKeepPathsDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("wd-keep-local-input")?.addEventListener("input", (e) => {
+    state.watchdogKeepLocalDraft = (e.target as HTMLInputElement).value;
   });
   root.querySelectorAll<HTMLButtonElement>("[data-wd-preset]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2219,6 +2315,54 @@ function bindEvents() {
   document.getElementById("set-proxy-bypass")?.addEventListener("input", (e) => {
     state.proxyBypassDraft = (e.target as HTMLInputElement).value;
   });
+  document.getElementById("set-proxy-fallbacks")?.addEventListener("input", (e) => {
+    state.proxyFallbackDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("secret-name-input")?.addEventListener("input", (e) => {
+    state.secretNameDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("secret-value-input")?.addEventListener("input", (e) => {
+    state.secretValueDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("secret-note-input")?.addEventListener("input", (e) => {
+    state.secretNoteDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("btn-secret-add")?.addEventListener("click", () => {
+    void handleSecretAction("set");
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-secret-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nm = btn.dataset.secretToggle;
+      const next = btn.dataset.secretNext === "1";
+      if (nm) void handleSecretAction("toggle", { name: nm, enabled: next });
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-secret-delete]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const nm = btn.dataset.secretDelete;
+      if (nm) void handleSecretAction("delete", { name: nm });
+    });
+  });
+  document.getElementById("btn-daemon-start")?.addEventListener("click", () => {
+    void handleDaemonAction("start");
+  });
+  document.getElementById("btn-daemon-stop")?.addEventListener("click", () => {
+    void handleDaemonAction("stop");
+  });
+  document.getElementById("btn-supervisor-reload")?.addEventListener("click", () => {
+    void handleDaemonAction("reload");
+  });
+  document.getElementById("btn-toggle-ledger")?.addEventListener("click", () => {
+    state.showLedgerHistory = !state.showLedgerHistory;
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-heal-drive]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.healDrive || "";
+      const ep = btn.dataset.driveEp || "";
+      if (sess && ep) void handleHealDrive(sess, ep);
+    });
+  });
   root.querySelectorAll<HTMLButtonElement>("[data-pick-proxy]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const u = btn.dataset.pickProxy;
@@ -2281,6 +2425,9 @@ function bindEvents() {
   });
   document.getElementById("set-keep-dest")?.addEventListener("input", (e) => {
     state.settingsKeepDestDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("set-keep-local")?.addEventListener("input", (e) => {
+    state.settingsKeepLocalDirDraft = (e.target as HTMLInputElement).value;
   });
   document.getElementById("set-history-limit")?.addEventListener("input", (e) => {
     state.settingsHistoryLimitDraft = Number((e.target as HTMLInputElement).value);

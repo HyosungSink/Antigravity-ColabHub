@@ -36,6 +36,7 @@ export const state: AppState = {
   settingsSpendingCapDraft: 0,
   settingsKeepPathsDraft: "",
   settingsKeepDestDraft: "/content/drive/MyDrive/colabhub_keep",
+  settingsKeepLocalDirDraft: "",
   settingsHistoryLimitDraft: 10,
 
   watchdogEditEndpoint: null,
@@ -44,6 +45,14 @@ export const state: AppState = {
   watchdogIdleMinDraft: 30,
   watchdogSpendCapDraft: 0,
   watchdogKeepPathsDraft: "",
+  watchdogKeepLocalDraft: "",
+
+  secretNameDraft: "",
+  secretValueDraft: "",
+  secretNoteDraft: "",
+  secretsBusy: false,
+  daemonBusy: false,
+  showLedgerHistory: false,
 
   sshPanelEndpoint: null,
   sshBusyEndpoint: null,
@@ -60,6 +69,7 @@ export const state: AppState = {
 
   proxyEnabledDraft: false,
   proxyUrlDraft: "",
+  proxyFallbackDraft: "",
   proxyBypassDraft: "localhost,127.0.0.1,::1",
   proxyAutoDiscoverDraft: true,
   proxyDetecting: false,

@@ -270,9 +270,15 @@ function renderRuntimeWatchdogPanel(a: AssignmentItem): string {
             <input id="wd-spend-cap-input" class="code-input" type="number" min="0" max="100000" step="5" value="${state.watchdogSpendCapDraft}" ${isBusy ? "disabled" : ""} />
           </div>
         </div>
-        <div class="field-col">
-          <label class="field-label">停机前同步路径（逗号分隔，自动同步到 Drive Keep Plan）</label>
-          <input id="wd-keep-paths-input" class="code-input" type="text" placeholder="如 /content/checkpoints, /content/outputs" value="${escapeHtml(state.watchdogKeepPathsDraft)}" ${isBusy ? "disabled" : ""} />
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label">停机前同步路径（逗号分隔）</label>
+            <input id="wd-keep-paths-input" class="code-input" type="text" placeholder="如 /content/checkpoints, /content/outputs" value="${escapeHtml(state.watchdogKeepPathsDraft)}" ${isBusy ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label">拉回本机目录（免挂 Drive，可选）</label>
+            <input id="wd-keep-local-input" class="code-input" type="text" placeholder="如 ~/Downloads/colabhub_keep" value="${escapeHtml(state.watchdogKeepLocalDraft)}" ${isBusy ? "disabled" : ""} />
+          </div>
         </div>
         <div class="p0-strip-row">
           <div class="preset-mini-row">
@@ -810,6 +816,9 @@ export function renderOverviewTab(snap: Snapshot): string {
                               driveMountedPath
                                 ? `<button class="btn btn-ghost btn-sm" data-open-drive-files="${escapeHtml(targetKey)}" data-drive-path="${escapeHtml(`${driveMountedPath}/MyDrive`)}" title="在文件浏览器打开 Google Drive (${escapeHtml(driveMountedPath)}/MyDrive)">
                                     ${ICONS.drive}<span>云盘</span>
+                                  </button>
+                                  <button class="btn btn-ghost btn-sm" data-heal-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy ? "disabled" : ""} title="检测 Google Drive FUSE 是否假死并原地自愈重挂（无需重启 GPU）">
+                                    <span>修复 FUSE</span>
                                   </button>`
                                 : `<button class="btn btn-ghost btn-sm" data-mount-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy || isAwaitingDriveAuth || isDriveMounting ? "disabled" : ""} title="使用 Colab 官方协议一键挂载 Google Drive 到 /content/drive">
                                     ${ICONS.drive}<span>${isDriveBusy || isDriveMounting ? "挂载中..." : isAwaitingDriveAuth ? "待授权" : "挂载 Drive"}</span>
@@ -1070,6 +1079,123 @@ export function renderOverviewTab(snap: Snapshot): string {
       </div>
       ${createFormHtml}
       ${runtimesHtml}
+    </section>
+
+    ${renderCuLedgerCard(snap)}
+  `;
+}
+
+function renderCuLedgerCard(snap: Snapshot): string {
+  const ledger = snap.ledger;
+  if (!ledger) return "";
+
+  const trend = ledger.daily_trend || [];
+  const maxCu = Math.max(1, ...trend.map((d) => d.cu || 0));
+  const W = 420;
+  const H = 82;
+  const padX = 6;
+  const barW = trend.length > 0 ? Math.max(6, (W - padX * 2) / trend.length - 4) : 16;
+
+  const barsSvg = trend
+    .map((d, idx) => {
+      const slot = (W - padX * 2) / Math.max(1, trend.length);
+      const x = padX + idx * slot + (slot - barW) / 2;
+      const actH = Math.max(0, ((d.active_cu || 0) / maxCu) * (H - 18));
+      const idlH = Math.max(0, ((d.idle_cu || 0) / maxCu) * (H - 18));
+      const totalH = actH + idlH;
+      const yIdl = H - 14 - totalH;
+      const yAct = H - 14 - actH;
+      const showLbl = idx === 0 || idx === trend.length - 1 || idx % 3 === 0;
+      return `
+        <g>
+          <title>${escapeHtml(d.date)}: 总计 ${d.cu.toFixed(2)} CU (活跃 ${d.active_cu.toFixed(2)} / 闲置 ${d.idle_cu.toFixed(2)}, ${d.sessions} 会话)</title>
+          ${idlH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yIdl.toFixed(1)}" width="${barW.toFixed(1)}" height="${idlH.toFixed(1)}" rx="2" fill="#f59e0b" opacity="0.85" />` : ""}
+          ${actH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${actH.toFixed(1)}" rx="2" fill="#3b82f6" />` : ""}
+          ${totalH <= 0.4 ? `<rect x="${x.toFixed(1)}" y="${(H - 16).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="currentColor" opacity="0.16" />` : ""}
+          ${showLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(H - 2).toFixed(1)}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.55">${escapeHtml(d.label)}</text>` : ""}
+        </g>
+      `;
+    })
+    .join("");
+
+  const stopLabels: Record<string, string> = {
+    running: "运行中",
+    manual: "手动停止",
+    cost_breaker: "成本熔断",
+    spending_cap: "消费上限",
+    balance_floor: "余额底线",
+    watchdog_deadline: "定时关机",
+    watchdog_idle: "闲置自停",
+    auto_stop: "任务自停",
+    reclaimed_or_external: "外部/回收",
+  };
+
+  const sessions = ledger.recent_sessions || [];
+  const historyHtml =
+    state.showLedgerHistory
+      ? sessions.length === 0
+        ? `<div class="tiny-label">暂无历史计费流水，运行并释放云端实例后会自动入账。</div>`
+        : `<div class="ledger-table">
+            ${sessions
+              .slice(0, 12)
+              .map((s) => {
+                const mins = Math.max(1, Math.round((s.duration_seconds || 0) / 60));
+                const durStr = mins >= 60 ? `${Math.floor(mins / 60)}h${mins % 60}m` : `${mins}m`;
+                return `
+                  <div class="ledger-row">
+                    <div class="item-top">
+                      <span class="hw-badge ${hardwareBadgeClass(s.hardware)}">${escapeHtml(s.hardware)}</span>
+                      <strong>${escapeHtml(s.session)}</strong>
+                      <span class="tag">${escapeHtml(stopLabels[s.stop_reason] || s.stop_reason)}</span>
+                    </div>
+                    <div class="tiny-label">
+                      ${escapeHtml(durStr)} · <strong>${s.spent_cu.toFixed(2)} CU</strong>
+                      (活跃 ${s.active_cu.toFixed(2)} / 闲置 ${s.idle_cu.toFixed(2)}) · ${escapeHtml(formatLocalTime(s.ended_at))}
+                    </div>
+                  </div>
+                `;
+              })
+              .join("")}
+          </div>`
+      : "";
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.history}
+          <span class="card-title">历史消费账单（CU Ledger · 14 天趋势）</span>
+        </div>
+        <button id="btn-toggle-ledger" type="button" class="link-btn">
+          ${state.showLedgerHistory ? "收起明细" : `查看流水 (${sessions.length})`}
+        </button>
+      </div>
+      <div class="ledger-kpi-row">
+        <div class="ledger-kpi-tile">
+          <div class="tiny-label">今日实耗</div>
+          <div class="ledger-kpi-val">${ledger.today_cu.toFixed(2)} <span class="tiny-label">CU</span></div>
+        </div>
+        <div class="ledger-kpi-tile">
+          <div class="tiny-label">近 7 天</div>
+          <div class="ledger-kpi-val">${ledger.days_7_cu.toFixed(2)} <span class="tiny-label">CU</span></div>
+        </div>
+        <div class="ledger-kpi-tile">
+          <div class="tiny-label">近 30 天</div>
+          <div class="ledger-kpi-val">${ledger.days_30_cu.toFixed(2)} <span class="tiny-label">CU</span></div>
+        </div>
+        <div class="ledger-kpi-tile">
+          <div class="tiny-label">闲置耗费占比</div>
+          <div class="ledger-kpi-val ${ledger.idle_pct >= 30 ? "tone-warn" : ""}">${ledger.idle_pct.toFixed(1)}%</div>
+        </div>
+      </div>
+      <div class="ledger-chart-box">
+        <div class="p0-strip-row">
+          <span class="tiny-label">近 14 天每日 CU 消耗</span>
+          <span class="tiny-label"><span style="color:#3b82f6">■ 活跃计算</span> · <span style="color:#f59e0b">■ 闲置待机</span></span>
+        </div>
+        <svg class="ledger-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">${barsSvg}</svg>
+      </div>
+      ${historyHtml}
     </section>
   `;
 }

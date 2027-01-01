@@ -47,6 +47,13 @@ from colab_engine import (  # noqa: E402
     hardware_label,
 )
 from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
+from cu_ledger import CuLedgerManager  # noqa: E402
+from daemon import (  # noqa: E402
+    get_daemon_status,
+    start_detached_daemon,
+    stop_detached_daemon,
+    trigger_supervisor_hot_reload,
+)
 from detached_jobs import DetachedJobManager  # noqa: E402
 from drive_mount import DEFAULT_MOUNT_PATH, DriveMountManager  # noqa: E402
 from formatters import (  # noqa: E402
@@ -63,16 +70,24 @@ from pricing import (  # noqa: E402
 from proxy_detect import DEFAULT_VERIFY_URL, detect_local_proxies  # noqa: E402
 from proxy_tunnel import (  # noqa: E402
     DEFAULT_PROXY_BYPASS,
+    clear_proxy_circuit_breakers,
     inspect_proxy_state,
     invalidate_system_proxy_cache,
     is_valid_proxy_bypass,
     is_valid_proxy_url,
     mask_proxy_url,
     normalize_proxy_bypass,
+    normalize_proxy_fallback_list,
     normalize_proxy_url,
     probe_proxy_connectivity,
     resolve_effective_proxy,
     sync_process_proxy_env,
+)
+from secrets_vault import (  # noqa: E402
+    delete_secret,
+    get_vault_status,
+    set_secret,
+    toggle_secret,
 )
 from renewal import (  # noqa: E402
     compute_expiring_info,
@@ -153,6 +168,7 @@ keepalive_manager = KeepAliveManager()
 detached_job_manager = DetachedJobManager(engine=engine)
 watchdog_manager = WatchdogManager(engine=engine)
 ssh_tunnel_manager = SshTunnelManager(engine=engine)
+ledger_manager = CuLedgerManager()
 
 OTHER_ACCOUNTS_CACHE_TTL_SEC = 45.0
 _other_accounts_cache_lock = threading.Lock()
@@ -191,12 +207,24 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
             }
             for a in assignments
         ]
+        active_job_eps = {
+            str(j.get("endpoint") or "")
+            for j in detached_job_manager.list_jobs(account=account_id, limit=20)
+            if j.get("status") == "running"
+        }
+        ledger_manager.record_heartbeat(
+            items, usage_dict, account_id=account_id, active_job_endpoints=active_job_eps
+        )
         res = watchdog_manager.evaluate_cost_breakers(
             items, usage_dict, account_id=account_id
         )
         for trig in res.get("triggered") or []:
             if trig.get("stopped"):
-                ssh_tunnel_manager.stop_endpoint(str(trig.get("endpoint") or ""))
+                ep = str(trig.get("endpoint") or "")
+                ssh_tunnel_manager.stop_endpoint(ep)
+                ledger_manager.close_runtime(
+                    ep, stop_reason="cost_breaker", balance_val=usage_dict.get("balance")
+                )
                 _invalidate_accounts_cache(account_id)
     except Exception as exc:
         logger.debug("Background cost breaker sweep skipped for %s: %s", account_id, exc)
@@ -732,6 +760,18 @@ def _collect_snapshot(
         prefs,
         account_id=viewed_aid,
     )
+    active_jobs_list = detached_job_manager.list_jobs(account=viewed_aid or "", limit=15)
+    active_job_eps = {
+        str(j.get("endpoint") or "")
+        for j in active_jobs_list
+        if j.get("status") == "running"
+    }
+    ledger_manager.record_heartbeat(
+        cloud.get("assignments") or [],
+        cloud.get("usage"),
+        account_id=viewed_aid or "",
+        active_job_endpoints=active_job_eps,
+    )
     wd_eval = watchdog_manager.evaluate_cost_breakers(
         cloud.get("assignments") or [],
         cloud.get("usage"),
@@ -740,8 +780,10 @@ def _collect_snapshot(
     wd_notice = None
     if wd_eval.get("triggered"):
         stopped_eps = [t["endpoint"] for t in wd_eval["triggered"] if t.get("stopped")]
+        cur_bal = (cloud.get("usage") or {}).get("balance") if isinstance(cloud.get("usage"), dict) else None
         for ep in stopped_eps:
             ssh_tunnel_manager.stop_endpoint(ep)
+            ledger_manager.close_runtime(ep, stop_reason="cost_breaker", balance_val=cur_bal)
         if stopped_eps:
             cloud["assignments"] = [
                 a for a in (cloud.get("assignments") or []) if a.get("endpoint") not in stopped_eps
@@ -762,7 +804,10 @@ def _collect_snapshot(
         "alerts": alerts,
         "keepalive": keepalive_manager.get_status(),
         "watchdog": watchdog_manager.get_status(),
-        "detached_jobs": detached_job_manager.list_jobs(account=viewed_aid or "", limit=15),
+        "ledger": ledger_manager.get_summary(days=14, account_id=viewed_aid or ""),
+        "secrets": get_vault_status(),
+        "daemon": get_daemon_status(),
+        "detached_jobs": active_jobs_list,
         "ssh": ssh_tunnel_manager.get_status(),
         "sniper": sniper_manager.get_status(),
         "proxy": proxy_state,
@@ -973,6 +1018,7 @@ async def stop_colab_runtime(endpoint_or_name: str, account: str = "") -> types.
         label = await asyncio.to_thread(engine.stop_runtime, endpoint_or_name, account=account)
         watchdog_manager.clear_endpoint(endpoint_or_name)
         ssh_tunnel_manager.stop_endpoint(endpoint_or_name)
+        ledger_manager.close_runtime(endpoint_or_name, stop_reason="manual")
         _invalidate_accounts_cache()
         snap = await asyncio.to_thread(
             _collect_snapshot, f"已停止并释放实例 {label}", False, False, account
@@ -1166,6 +1212,7 @@ async def colab_watchdog(
     balance_floor_cu: Optional[float] = None,
     keep_paths: Optional[str] = None,
     keep_dest_dir: Optional[str] = None,
+    keep_local_dir: Optional[str] = None,
 ) -> types.CallToolResult:
     act = (action or "status").strip().lower()
     try:
@@ -1190,6 +1237,7 @@ async def colab_watchdog(
                 balance_floor_cu=balance_floor_cu,
                 keep_paths=keep_paths,
                 keep_dest_dir=keep_dest_dir,
+                keep_local_dir=keep_local_dir,
             )
             notice = f"看门狗配置已应用（{res.get('session') or '全局成本熔断'}）"
             snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
@@ -1757,15 +1805,15 @@ async def colab_delete_file(
 
 @mcp.tool(
     name="mount_colab_drive",
-    title="Mount Google Drive on Colab VM",
+    title="Mount or Heal Google Drive on Colab VM",
     description=(
-        "Mount Google Drive onto an active Colab VM using Google's official credentials-propagation protocol. "
-        "Two-step flow: action='start' returns status='awaiting_auth' with auth_url and job_id -> user clicks Allow -> call action='confirm' with job_id."
+        "Mount Google Drive onto an active Colab VM using Google's official credentials-propagation protocol, "
+        "or pass action='heal' to detect and repair hung/stale Drive FUSE mounts in place without restarting the GPU kernel."
     ),
     meta=MODEL_AND_APP_META,
 )
 async def mount_colab_drive(
-    action: Literal["start", "confirm", "status", "cancel"] = "start",
+    action: Literal["start", "confirm", "status", "cancel", "heal"] = "start",
     session: str = "",
     job_id: str = "",
     mount_path: str = DEFAULT_MOUNT_PATH,
@@ -1773,6 +1821,20 @@ async def mount_colab_drive(
 ) -> types.CallToolResult:
     act = (action or "start").strip().lower()
     try:
+        if act == "heal":
+            res = await asyncio.to_thread(
+                drive_mount_manager.heal_mount,
+                session=session,
+                mount_path=mount_path,
+                account=account,
+            )
+            notice = str(res.get("message") or "Google Drive FUSE 检查完成")
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": bool(res.get("ok")), "drive_job": res, "snapshot": snap},
+                isError=not bool(res.get("ok")),
+            )
         if act == "start":
             job = await asyncio.to_thread(
                 drive_mount_manager.start_mount,
@@ -1835,7 +1897,137 @@ async def mount_colab_drive(
         return _error_result(f"挂载 Google Drive 失败：{exc}")
 
 
+# ==================== CU Ledger, Standalone Daemon & Zero-Restart Reload ====================
+
+
+@mcp.tool(
+    name="colab_cu_ledger",
+    title="Get Persistent CU Billing Ledger & Trend",
+    description="Return persistent Compute Unit (CU) billing history (today / 7d / 30d totals, active vs. idle CU waste split, daily trend series, and recent closed session stop reasons).",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_cu_ledger(days: int = 14, account: str = "") -> types.CallToolResult:
+    summary = await asyncio.to_thread(
+        ledger_manager.get_summary, days=days, account_id=account
+    )
+    text = (
+        f"CU Ledger — 今日: {summary['today_cu']:.2f} CU | 7天: {summary['days_7_cu']:.2f} CU | "
+        f"30天: {summary['days_30_cu']:.2f} CU (活跃 {summary['active_30_cu']:.2f} / 闲置 {summary['idle_30_cu']:.2f}, 闲置占比 {summary['idle_pct']}%) | "
+        f"历史会话 {summary['total_sessions']} 次"
+    )
+    return types.CallToolResult(
+        content=[types.TextContent(type="text", text=text)],
+        structuredContent={"ok": True, "ledger": summary},
+    )
+
+
+@mcp.tool(
+    name="colab_daemon",
+    title="Manage Detached Background Daemon & Zero-Restart Reload",
+    description="Control the standalone IDE-independent background daemon (action='status'|'start'|'stop'; continues 4-min keep-alive, cost circuit breakers & CU ledger after Antigravity closes and auto-exits when 0 runtimes are active) or trigger ~150ms zero-restart MCP hot reload (action='reload').",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_daemon(
+    action: Literal["status", "start", "stop", "reload"] = "status",
+    interval_seconds: int = 240,
+) -> types.CallToolResult:
+    act = (action or "status").strip().lower()
+    try:
+        if act == "status":
+            st = get_daemon_status()
+            txt = (
+                f"Detached Daemon: {'running (PID ' + str(st['pid']) + ')' if st['running'] else 'stopped'} | "
+                f"sweeps={st['sweeps']} | supervised_mcp={st['supervised_mcp']}"
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=txt)],
+                structuredContent={"ok": True, "daemon": st},
+            )
+        if act == "start":
+            res = await asyncio.to_thread(
+                start_detached_daemon, interval_sec=max(30, min(600, int(interval_seconds or 240)))
+            )
+            notice = (
+                f"独立后台守护进程已启动（PID {res.get('pid')}，关闭 Antigravity 后仍继续保活与熔断，0 实例时自动退出）"
+                if res.get("running")
+                else "启动独立后台守护进程失败"
+            )
+            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": bool(res.get("running")), "daemon": res, "snapshot": snap},
+                isError=not bool(res.get("running")),
+            )
+        if act == "stop":
+            res = await asyncio.to_thread(stop_detached_daemon)
+            notice = "已停止独立后台守护进程"
+            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "daemon": res, "snapshot": snap},
+            )
+        if act == "reload":
+            res = trigger_supervisor_hot_reload(reason="manual_reload")
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=res["message"])],
+                structuredContent=res,
+            )
+        return _error_result(f"不支持的守护进程操作：{action}")
+    except Exception as exc:
+        return _error_result(f"守护进程操作失败：{exc}")
+
+
 # ==================== App-Only Dashboard Control Tools ====================
+
+
+@mcp.tool(
+    name="app_secrets",
+    title="Dashboard OS Keychain Secrets Vault",
+    description="App-only tool (hidden from LLMs) for managing encrypted OS Keychain environment secrets silently injected into Colab VMs with automatic output scrubbing.",
+    meta=APP_ONLY_META,
+)
+async def app_secrets(
+    action: Literal["list", "set", "toggle", "delete"],
+    name: str = "",
+    value: str = "",
+    enabled: bool = True,
+    note: str = "",
+) -> types.CallToolResult:
+    act = (action or "list").strip().lower()
+    try:
+        if act == "list":
+            vault = get_vault_status()
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Vault has {vault['count']} secret(s)")],
+                structuredContent={"ok": True, "secrets": vault},
+            )
+        if act == "set":
+            res = await asyncio.to_thread(set_secret, name, value, enabled=enabled, note=note)
+            notice = f"密钥 {res['name']} 已安全存入系统钥匙串（对 AI 隐藏）"
+            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
+            )
+        if act == "toggle":
+            res = await asyncio.to_thread(toggle_secret, name, enabled)
+            notice = f"密钥 {res['name']} 已{'启用静默注入' if res['enabled'] else '暂停注入'}"
+            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
+            )
+        if act == "delete":
+            res = await asyncio.to_thread(delete_secret, name)
+            notice = f"已从系统钥匙串移除密钥 {res['name']}"
+            snap = await asyncio.to_thread(_collect_snapshot, notice)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "secret": res, "secrets": snap["secrets"], "snapshot": snap},
+            )
+        return _error_result(f"不支持的密钥操作：{action}")
+    except Exception as exc:
+        return _error_result(f"密钥保险库操作失败：{exc}")
 
 
 @mcp.tool(
@@ -1934,6 +2126,7 @@ async def app_settings(
     default_spending_cap_cu: Optional[float] = None,
     default_keep_paths: Optional[str] = None,
     default_keep_dest_dir: Optional[str] = None,
+    default_keep_local_dir: Optional[str] = None,
     console_history_limit: Optional[int] = None,
     dismiss_version: str = "",
 ) -> types.CallToolResult:
@@ -2003,6 +2196,8 @@ async def app_settings(
                 s["default_keep_paths"] = ", ".join(normalize_keep_paths(default_keep_paths))
             if default_keep_dest_dir is not None:
                 s["default_keep_dest_dir"] = normalize_keep_dest_dir(default_keep_dest_dir)
+            if default_keep_local_dir is not None:
+                s["default_keep_local_dir"] = str(default_keep_local_dir).strip()
             if console_history_limit is not None:
                 lim = max(MIN_CONSOLE_HISTORY_LIMIT, min(MAX_CONSOLE_HISTORY_LIMIT, int(console_history_limit)))
                 s["console_history_limit"] = lim
@@ -2037,6 +2232,7 @@ async def app_proxy(
     action: Literal["status", "save", "detect", "test"],
     proxy_enabled: Optional[bool] = None,
     proxy_url: Optional[str] = None,
+    proxy_fallback_urls: Optional[str] = None,
     proxy_bypass: Optional[str] = None,
     proxy_auto_discover: Optional[bool] = None,
 ) -> types.CallToolResult:
@@ -2112,11 +2308,14 @@ async def app_proxy(
             s["proxy_enabled"] = enabled_val
             s["proxy_url"] = norm_url
             s["proxy_bypass"] = norm_bypass
+            if proxy_fallback_urls is not None:
+                s["proxy_fallback_urls"] = ", ".join(normalize_proxy_fallback_list(proxy_fallback_urls))
             if proxy_auto_discover is not None:
                 s["proxy_auto_discover"] = bool(proxy_auto_discover)
 
         await asyncio.to_thread(update_settings, _mut)
         invalidate_system_proxy_cache()
+        clear_proxy_circuit_breakers()
         invalidate_session_pool(None)
         eff = await asyncio.to_thread(sync_process_proxy_env)
         st = await asyncio.to_thread(inspect_proxy_state, collect_proxy_config(load_settings()))

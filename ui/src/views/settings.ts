@@ -13,6 +13,8 @@ export function renderSettingsPanel(snap: Snapshot): string {
   const upd = snap.update;
   const proxy = snap.proxy;
   const ka = snap.keepalive;
+  const daemon = snap.daemon;
+  const secrets = snap.secrets;
 
   const dayOpts = [
     `<option value="0" ${state.settingsBillingDayDraft === 0 ? "selected" : ""}>自动检测（下次到账记录）</option>`,
@@ -137,6 +139,79 @@ export function renderSettingsPanel(snap: Snapshot): string {
           累计巡检 ${ka?.runs ?? 0} 次 · 最近成功：${ka?.last_ok_at ? escapeHtml(formatLocalTime(ka.last_ok_at)) : "尚未执行"}
           ${ka?.last_error ? ` · 最近告警：${escapeHtml(ka.last_error)}` : ""}
         </div>
+        <div class="p0-strip">
+          <div class="p0-strip-row">
+            <span class="tiny-label">
+              <strong>脱离 IDE 独立守护进程：</strong>
+              ${
+                daemon?.running
+                  ? `运行中（PID ${daemon.pid} · 已巡检 ${daemon.sweeps} 次 · 0 实例自动退出）`
+                  : "未启动（开启后关闭 Antigravity 仍持续保活与成本熔断）"
+              }
+              ${daemon?.supervised_mcp ? " · <strong>已启用零重启 MCP 热重载</strong>" : ""}
+            </span>
+            <div class="controls">
+              ${
+                daemon?.running
+                  ? `<button id="btn-daemon-stop" type="button" class="btn btn-ghost btn-sm" ${state.daemonBusy ? "disabled" : ""}>停止守护</button>`
+                  : `<button id="btn-daemon-start" type="button" class="btn btn-secondary btn-sm" ${state.daemonBusy ? "disabled" : ""}>${state.daemonBusy ? "启动中..." : "启动独立守护"}</button>`
+              }
+              <button id="btn-supervisor-reload" type="button" class="btn btn-ghost btn-sm" ${state.daemonBusy ? "disabled" : ""} title="通过 Stdio Supervisor ~150ms 无感热重载服务端代码，无需重启 Antigravity">零重启重载</button>
+            </div>
+          </div>
+        </div>
+      </div>
+
+      <div class="settings-group">
+        <div class="card-head">
+          <div class="item-top">
+            <span class="settings-group-title">零泄漏密钥保险库（Keychain · 对 AI 隐藏）</span>
+            <span class="pill ${(secrets?.enabled_count || 0) > 0 ? "pill-ok" : "pill-muted"}">
+              ${secrets?.enabled_count || 0}/${secrets?.count || 0} 启用
+            </span>
+          </div>
+        </div>
+        <div class="tiny-label">密钥明文仅加密存于 macOS 钥匙串，对 AI Agent 完全不可见；建机和启动后台任务时静默注入云端内存（不写远端磁盘），并对全部终端输出与日志自动脱敏。</div>
+        <div class="settings-grid settings-grid-3">
+          <div class="field-col">
+            <label class="field-label" for="secret-name-input">环境变量名</label>
+            <input id="secret-name-input" class="code-input" type="text" placeholder="如 WANDB_API_KEY" value="${escapeHtml(state.secretNameDraft)}" ${state.secretsBusy ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="secret-value-input">密钥明文（不回显）</label>
+            <input id="secret-value-input" class="code-input" type="password" placeholder="粘贴 Token / API Key" value="${escapeHtml(state.secretValueDraft)}" ${state.secretsBusy ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="secret-note-input">备注（可选）</label>
+            <div class="auth-row">
+              <input id="secret-note-input" class="code-input" type="text" placeholder="如 WandB" value="${escapeHtml(state.secretNoteDraft)}" ${state.secretsBusy ? "disabled" : ""} />
+              <button id="btn-secret-add" type="button" class="btn btn-primary btn-sm" ${state.secretsBusy ? "disabled" : ""}>${state.secretsBusy ? "存入中..." : "存入"}</button>
+            </div>
+          </div>
+        </div>
+        ${
+          secrets && secrets.items.length > 0
+            ? `<div class="secrets-list">
+                ${secrets.items
+                  .map(
+                    (it) => `
+                  <div class="secret-row">
+                    <div class="item-top">
+                      <code>${escapeHtml(it.name)}</code>
+                      <span class="tag">${escapeHtml(it.masked)}</span>
+                      ${it.note ? `<span class="tiny-label">${escapeHtml(it.note)}</span>` : ""}
+                    </div>
+                    <div class="controls">
+                      <button type="button" class="btn btn-ghost btn-sm" data-secret-toggle="${escapeHtml(it.name)}" data-secret-next="${it.enabled ? "0" : "1"}" ${state.secretsBusy ? "disabled" : ""}>${it.enabled ? "已启用" : "已暂停"}</button>
+                      <button type="button" class="btn btn-ghost btn-sm" data-secret-delete="${escapeHtml(it.name)}" ${state.secretsBusy ? "disabled" : ""}>删除</button>
+                    </div>
+                  </div>
+                `
+                  )
+                  .join("")}
+              </div>`
+            : `<div class="tiny-label">当前尚未存入密钥。</div>`
+        }
       </div>
 
       <div class="settings-group">
@@ -194,6 +269,25 @@ export function renderSettingsPanel(snap: Snapshot): string {
               ${state.proxySaving ? "disabled" : ""}
             />
           </div>
+        </div>
+
+        <div class="field-col">
+          <label class="field-label" for="set-proxy-fallbacks">备用代理故障转移池（逗号分隔，主节点异常时自动熔断 60s 并无缝切换）</label>
+          <input
+            id="set-proxy-fallbacks"
+            class="code-input"
+            type="text"
+            placeholder="可选，如 socks5://127.0.0.1:7898, http://127.0.0.1:10809"
+            value="${escapeHtml(state.proxyFallbackDraft)}"
+            ${state.proxySaving ? "disabled" : ""}
+          />
+          ${
+            proxy?.unhealthy_proxies && proxy.unhealthy_proxies.length > 0
+              ? `<div class="tiny-label tone-warn">当前冷却中的异常代理节点：${proxy.unhealthy_proxies
+                  .map((u) => `${escapeHtml(u.display_url)} (${u.cooldown_remaining_sec}s)`)
+                  .join(" · ")}</div>`
+              : ""
+          }
         </div>
 
         ${detectedCandidatesHtml}
@@ -318,7 +412,7 @@ export function renderSettingsPanel(snap: Snapshot): string {
             />
           </div>
           <div class="field-col">
-            <label class="field-label" for="set-keep-dest">产物同步目标目录（需挂载 Drive）</label>
+            <label class="field-label" for="set-keep-dest">云端同步目标目录（需挂载 Drive）</label>
             <input
               id="set-keep-dest"
               class="code-input"
@@ -329,7 +423,18 @@ export function renderSettingsPanel(snap: Snapshot): string {
             />
           </div>
         </div>
-        <div class="tiny-label">触及余额底线或消费上限时，会先自动同步 Keep Plan 路径到 Google Drive，再自动释放付费 GPU/TPU 止损。单实例定时关机 / +2h 续期可在「概览」实例卡片内操作。</div>
+        <div class="field-col">
+          <label class="field-label" for="set-keep-local">停机前拉回本机 Mac 目录（未挂载 Google Drive 时同样有效）</label>
+          <input
+            id="set-keep-local"
+            class="code-input"
+            type="text"
+            placeholder="可选，如 ~/Downloads/colabhub_keep"
+            value="${escapeHtml(state.settingsKeepLocalDirDraft)}"
+            ${state.savingSettings ? "disabled" : ""}
+          />
+        </div>
+        <div class="tiny-label">触及余额底线或消费上限时，会先自动同步 Keep Plan 路径到 Google Drive 及本机 Mac 目录，再自动释放付费 GPU/TPU 止损。单实例定时关机 / +2h 续期可在「概览」实例卡片内操作。</div>
       </div>
 
       <div class="settings-group">

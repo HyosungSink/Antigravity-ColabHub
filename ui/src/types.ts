@@ -135,6 +135,7 @@ export interface RuntimeWatchdogInfo {
   session_spent_cu?: number;
   keep_paths: string[];
   keep_dest_dir: string;
+  keep_local_dir?: string;
   vm_pid?: number | null;
 }
 
@@ -143,8 +144,73 @@ export interface WatchdogStatusInfo {
   default_spending_cap_cu: number;
   default_keep_paths: string;
   default_keep_dest_dir: string;
+  default_keep_local_dir?: string;
   policies: Record<string, RuntimeWatchdogInfo>;
   recent_events: KeepAliveEvent[];
+}
+
+export interface LedgerDayPoint {
+  date: string;
+  label: string;
+  cu: number;
+  active_cu: number;
+  idle_cu: number;
+  sessions: number;
+}
+
+export interface LedgerSessionEntry {
+  endpoint: string;
+  session: string;
+  hardware: string;
+  shape: string;
+  started_at: string;
+  ended_at: string;
+  duration_seconds: number;
+  spent_cu: number;
+  active_cu: number;
+  idle_cu: number;
+  stop_reason: string;
+}
+
+export interface CuLedgerInfo {
+  today_cu: number;
+  days_7_cu: number;
+  days_30_cu: number;
+  active_30_cu: number;
+  idle_30_cu: number;
+  idle_pct: number;
+  total_sessions: number;
+  active_sessions: number;
+  daily_trend: LedgerDayPoint[];
+  recent_sessions: LedgerSessionEntry[];
+}
+
+export interface SecretMetaItem {
+  name: string;
+  masked: string;
+  enabled: boolean;
+  note: string;
+  updated_at: string;
+}
+
+export interface SecretsVaultInfo {
+  count: number;
+  enabled_count: number;
+  items: SecretMetaItem[];
+}
+
+export interface DaemonStatusInfo {
+  running: boolean;
+  pid: number | null;
+  supervised_mcp: boolean;
+  started_at: string;
+  last_sweep_at: string;
+  sweeps: number;
+  active_runtimes: number;
+  empty_streak: number;
+  interval_seconds: number;
+  last_error: string;
+  exit_reason: string;
 }
 
 export interface DetachedJobTelemetry {
@@ -226,12 +292,14 @@ export interface PreferencesInfo {
   default_spending_cap_cu?: number;
   default_keep_paths?: string;
   default_keep_dest_dir?: string;
+  default_keep_local_dir?: string;
   console_history_limit: number;
   sniper_interval_sec?: number;
   sniper_accelerator?: string;
   sniper_high_mem?: boolean;
   proxy_enabled?: boolean;
   proxy_url?: string;
+  proxy_fallback_urls?: string;
   proxy_bypass?: string;
   proxy_auto_discover?: boolean;
 }
@@ -310,6 +378,9 @@ export interface ProxyStateInfo {
   proxy_enabled: boolean;
   proxy_url: string;
   proxy_display_url: string;
+  proxy_fallback_urls?: string;
+  proxy_fallback_display_urls?: string[];
+  unhealthy_proxies?: Array<{ display_url: string; cooldown_remaining_sec: number }>;
   proxy_bypass: string;
   proxy_auto_discover?: boolean;
   powertools_detected: boolean;
@@ -442,6 +513,9 @@ export interface Snapshot {
   alerts?: AlertsInfo;
   keepalive?: KeepAliveInfo;
   watchdog?: WatchdogStatusInfo;
+  ledger?: CuLedgerInfo;
+  secrets?: SecretsVaultInfo;
+  daemon?: DaemonStatusInfo;
   detached_jobs?: DetachedJobItem[];
   ssh?: SshStatusInfo;
   sniper?: SniperInfo;
@@ -502,6 +576,7 @@ export interface AppState {
   settingsSpendingCapDraft: number;
   settingsKeepPathsDraft: string;
   settingsKeepDestDraft: string;
+  settingsKeepLocalDirDraft: string;
   settingsHistoryLimitDraft: number;
 
   // Watchdog, SSH & Port Forwarding per-runtime drawers
@@ -511,6 +586,15 @@ export interface AppState {
   watchdogIdleMinDraft: number;
   watchdogSpendCapDraft: number;
   watchdogKeepPathsDraft: string;
+  watchdogKeepLocalDraft: string;
+
+  // P1: Secrets Vault, CU Ledger, Detached Daemon & Proxy Failover
+  secretNameDraft: string;
+  secretValueDraft: string;
+  secretNoteDraft: string;
+  secretsBusy: boolean;
+  daemonBusy: boolean;
+  showLedgerHistory: boolean;
 
   sshPanelEndpoint: string | null;
   sshBusyEndpoint: string | null;
@@ -529,6 +613,7 @@ export interface AppState {
   // Proxy settings drafts & probe states
   proxyEnabledDraft: boolean;
   proxyUrlDraft: string;
+  proxyFallbackDraft: string;
   proxyBypassDraft: string;
   proxyAutoDiscoverDraft: boolean;
   proxyDetecting: boolean;

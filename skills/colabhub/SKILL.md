@@ -20,8 +20,10 @@ description: All-in-one Google Colab workbench, GPU sniper, 4-minute background 
 - `run_colab_shell(command, session="", accelerator="", high_mem=False, auto_create=True, auto_stop=False, timeout=180, cwd="", account="")`
 - `run_colab_notebook(notebook_path, session="", accelerator="", high_mem=False, auto_create=True, auto_stop=False, in_place=True, output_path="", cell_indices=None, stop_on_error=True, timeout=300, save_images_dir="", account="")`
 - `install_colab_packages(packages, requirements_file="", session="", accelerator="", high_mem=False, auto_create=True, timeout=300, account="")`
-- `mount_colab_drive(action="start", session="", job_id="", mount_path="/content/drive", account="")`: Official Colab `credentials-propagation` Drive mount (`start` → browser Allow → `confirm`).
+- `mount_colab_drive(action="start", session="", job_id="", mount_path="/content/drive", account="")`: Official Colab `credentials-propagation` Drive mount (`start` → browser Allow → `confirm`), plus `action="heal"` for in-place Drive FUSE stale-mount self-healing without restarting the GPU kernel.
 - `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file`
+- `colab_cu_ledger(days=14, account="")`: Query persistent CU billing ledger (today / 7d / 30d totals, active vs. idle waste breakdown, daily trends, and session stop reasons).
+- `colab_daemon(action="status", interval_seconds=240)`: Start/stop the standalone IDE-independent background keep-alive & cost-breaker daemon (auto-exits when 0 runtimes are active) or trigger ~150ms zero-restart MCP hot reload (`action="reload"`).
 
 ### Runtime Lifecycle, Background Keep-Alive, Watchdog & GPU Sniper
 - `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url`
