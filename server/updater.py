@@ -8,6 +8,7 @@ import logging
 import os
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -33,6 +34,9 @@ logger = logging.getLogger("colabhub.updater")
 CHECK_TTL_SECONDS = 6 * 3600
 MANUAL_COOLDOWN_SECONDS = 5.0
 MAX_ZIP_BYTES = 32 * 1024 * 1024
+MAX_EXTRACTED_BYTES = 128 * 1024 * 1024
+MAX_ZIP_ENTRIES = 2000
+MAX_REDIRECT_HOPS = 5
 
 DEFAULT_REPO_URL = "https://github.com/HyosungSink/Antigravity-ColabHub"
 TRUSTED_HOSTS = frozenset(
@@ -149,15 +153,60 @@ def read_plugin_manifest(plugin_root: Path = PLUGIN_ROOT) -> dict[str, str]:
 RUNNING_VERSION: str = read_plugin_manifest()["version"]
 
 
-def safe_extract_zip(zip_path: Path, dest_dir: Path) -> None:
-    """Extract a ZIP archive while strictly preventing Zip Slip path traversal."""
+def safe_extract_zip(
+    zip_path: Path,
+    dest_dir: Path,
+    *,
+    max_total_bytes: int = MAX_EXTRACTED_BYTES,
+    max_entries: int = MAX_ZIP_ENTRIES,
+) -> None:
+    """Extract a ZIP archive while preventing Zip Slip, symlink escapes, and decompression bombs."""
     resolved_dest = dest_dir.resolve()
+    resolved_dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
-        for member in zf.infolist():
+        members = zf.infolist()
+        if len(members) > max_entries:
+            raise ValueError(f"安全校验拦截：压缩包内文件数量超出限制 ({len(members)} > {max_entries})")
+
+        total_uncompressed = 0
+        for member in members:
+            # Reject ZIP symlinks (Unix mode bits stored in upper 16 bits of external_attr)
+            mode = (member.external_attr >> 16) & 0xFFFF
+            if stat.S_ISLNK(mode):
+                raise ValueError(f"安全校验拦截：压缩包包含禁止的符号链接 ({member.filename})")
+            if member.file_size < 0:
+                raise ValueError(f"安全校验拦截：压缩包条目大小异常 ({member.filename})")
+            total_uncompressed += member.file_size
+            if total_uncompressed > max_total_bytes:
+                raise ValueError(f"安全校验拦截：解压总大小超出 {max_total_bytes // (1024 * 1024)} MiB 限制")
+
             member_path = (resolved_dest / member.filename).resolve()
             if resolved_dest != member_path and resolved_dest not in member_path.parents:
                 raise ValueError(f"安全校验拦截：压缩包包含非法路径 ({member.filename})")
-        zf.extractall(resolved_dest)
+
+        written_bytes = 0
+        for member in members:
+            target = (resolved_dest / member.filename).resolve()
+            # Ensure no ancestor component inside dest_dir is an existing symlink
+            rel = target.relative_to(resolved_dest)
+            cur = resolved_dest
+            for part in rel.parts:
+                cur = cur / part
+                if cur.is_symlink():
+                    raise ValueError(f"安全校验拦截：目标路径存在符号链接 ({part})")
+            if member.is_dir():
+                target.mkdir(parents=True, exist_ok=True)
+                continue
+            target.parent.mkdir(parents=True, exist_ok=True)
+            with zf.open(member, "r") as src_fh, open(target, "wb") as dst_fh:
+                while True:
+                    chunk = src_fh.read(65536)
+                    if not chunk:
+                        break
+                    written_bytes += len(chunk)
+                    if written_bytes > max_total_bytes:
+                        raise ValueError("安全校验拦截：解压实际写入字节超出限制")
+                    dst_fh.write(chunk)
 
 
 def _find_plugin_root(extracted_dir: Path) -> Optional[Path]:
@@ -201,30 +250,51 @@ def _check_dirty_git(plugin_root: Path) -> Optional[str]:
 def _download_with_limit(
     sess: Any, url: str, *, max_bytes: int, repo_slug: Optional[tuple[str, str]]
 ) -> bytes:
-    if not is_trusted_url(url, repo_slug):
-        raise ValueError("更新包下载地址未通过白名单域名校验")
-    resp = sess.get(
-        url,
-        headers={"User-Agent": f"Antigravity-ColabHub/{RUNNING_VERSION}"},
-        stream=True,
-        allow_redirects=True,
-        timeout=60,
-    )
-    if not resp.ok:
-        raise RuntimeError(f"下载更新包失败 (HTTP {resp.status_code})")
-    if resp.url and not is_trusted_url(resp.url):
-        raise ValueError(f"更新包重定向域名不受信任：{resp.url}")
-    cl = resp.headers.get("content-length")
-    if cl and cl.isdigit() and int(cl) > max_bytes:
-        raise ValueError("更新包体积超出 32 MiB 安全限制")
-    buf = bytearray()
-    for chunk in resp.iter_content(chunk_size=65536):
-        if not chunk:
-            continue
-        buf.extend(chunk)
-        if len(buf) > max_bytes:
-            raise ValueError("更新包体积超出 32 MiB 安全限制")
-    return bytes(buf)
+    """Download from allowlisted URL with per-hop redirect validation and strict size cap."""
+    cur_url = url
+    for _hop in range(MAX_REDIRECT_HOPS + 1):
+        if not is_trusted_url(cur_url, repo_slug):
+            raise ValueError(f"更新包下载地址未通过白名单域名校验：{cur_url}")
+        resp = sess.get(
+            cur_url,
+            headers={"User-Agent": f"Antigravity-ColabHub/{RUNNING_VERSION}"},
+            stream=True,
+            allow_redirects=False,
+            timeout=60,
+        )
+        try:
+            status = getattr(resp, "status_code", 200)
+            if status in (301, 302, 303, 307, 308):
+                loc = (getattr(resp, "headers", None) or {}).get("location") or (
+                    getattr(resp, "headers", None) or {}
+                ).get("Location")
+                if not loc:
+                    raise RuntimeError(f"下载更新包重定向缺少 Location (HTTP {status})")
+                cur_url = urljoin(cur_url, str(loc))
+                continue
+            if not resp.ok:
+                raise RuntimeError(f"下载更新包失败 (HTTP {status})")
+            if getattr(resp, "url", "") and not is_trusted_url(str(resp.url), repo_slug):
+                raise ValueError(f"更新包重定向域名不受信任：{resp.url}")
+            cl = (getattr(resp, "headers", None) or {}).get("content-length")
+            if cl and str(cl).isdigit() and int(cl) > max_bytes:
+                raise ValueError(f"更新包体积超出 {max(1, max_bytes // (1024 * 1024))} MiB 安全限制")
+            buf = bytearray()
+            for chunk in resp.iter_content(chunk_size=65536):
+                if not chunk:
+                    continue
+                buf.extend(chunk)
+                if len(buf) > max_bytes:
+                    raise ValueError(f"更新包体积超出 {max(1, max_bytes // (1024 * 1024))} MiB 安全限制")
+            return bytes(buf)
+        finally:
+            close_fn = getattr(resp, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+    raise ValueError("更新包重定向次数超出安全限制")
 
 
 def check_for_updates(
@@ -354,9 +424,16 @@ def check_for_updates(
                             )
                             if sums_asset and is_trusted_url(str(sums_asset.get("browser_download_url") or ""), repo_slug):
                                 try:
-                                    s_resp = sess.get(sums_asset["browser_download_url"], timeout=8)
-                                    if s_resp.ok:
-                                        sha256 = _parse_sha256sums(s_resp.text, str(zip_asset.get("name") or ""))
+                                    sums_bytes = _download_with_limit(
+                                        sess,
+                                        str(sums_asset["browser_download_url"]),
+                                        max_bytes=256 * 1024,
+                                        repo_slug=repo_slug,
+                                    )
+                                    sha256 = _parse_sha256sums(
+                                        sums_bytes.decode("utf-8", errors="replace"),
+                                        str(zip_asset.get("name") or ""),
+                                    )
                                 except Exception:
                                     pass
 
@@ -395,6 +472,13 @@ def check_for_updates(
                     "can_install": False,
                     "error": str(exc),
                 }
+        finally:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
         result["checked_at"] = datetime.now(timezone.utc).isoformat()
         try:
@@ -435,6 +519,19 @@ def _check_via_redirect(
             return None
         latest_ver = tag.lstrip("vV")
         dl_url = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases/download/{quote(tag)}/antigravity-colabhub.zip"
+        sha256 = ""
+        if cmp > 0:
+            sums_url = f"https://github.com/{repo_slug[0]}/{repo_slug[1]}/releases/download/{quote(tag)}/SHA256SUMS"
+            try:
+                sums_bytes = _download_with_limit(
+                    sess, sums_url, max_bytes=256 * 1024, repo_slug=repo_slug
+                )
+                sha256 = _parse_sha256sums(
+                    sums_bytes.decode("utf-8", errors="replace"),
+                    "antigravity-colabhub.zip",
+                )
+            except Exception:
+                sha256 = ""
         return {
             "ok": True,
             "status": "available" if cmp > 0 else "current",
@@ -444,8 +541,8 @@ def _check_via_redirect(
             "release_title": f"ColabHub v{latest_ver}",
             "notes": "",
             "download_url": dl_url if cmp > 0 else "",
-            "sha256": "",
-            "can_install": cmp > 0,
+            "sha256": sha256,
+            "can_install": bool(cmp > 0 and sha256),
         }
     except Exception:
         return None
@@ -491,8 +588,9 @@ def install_update(
     plugin_root: Path = PLUGIN_ROOT,
     session_factory: Callable[[], Any] = create_proxied_session,
     run_uv_sync: bool = True,
+    trigger_reload: bool = True,
 ) -> dict[str, Any]:
-    """Download, verify SHA-256 & domain allowlist, check dirty Git, and apply hot update."""
+    """Download, verify SHA-256 & domain allowlist, check dirty Git, and apply hot update with rollback."""
     with _install_lock:
         info = check_for_updates(manual=False, plugin_root=plugin_root, session_factory=session_factory)
         if not info.get("ok"):
@@ -506,6 +604,14 @@ def install_update(
         if not dl_url or not is_trusted_url(dl_url, repo_slug):
             return {"ok": False, "error": "更新包下载地址未通过白名单域名校验"}
 
+        # Fail closed when release lacks a verified SHA-256 digest
+        expected_sha = str(info.get("sha256") or "").strip().lower()
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_sha):
+            return {
+                "ok": False,
+                "error": "该版本缺少 SHA-256 校验摘要，为确保安全已拒绝自动热更新，请前往 GitHub Releases 手动核验安装。",
+            }
+
         dirty_err = _check_dirty_git(plugin_root)
         if dirty_err:
             return {"ok": False, "error": dirty_err, "dirty_git": True}
@@ -515,24 +621,25 @@ def install_update(
             archive_bytes = _download_with_limit(
                 sess, dl_url, max_bytes=MAX_ZIP_BYTES, repo_slug=repo_slug
             )
-            expected_sha = str(info.get("sha256") or "").strip().lower()
-            if expected_sha:
-                actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
-                if actual_sha != expected_sha:
-                    try:
-                        update_cache_path().unlink(missing_ok=True)
-                    except OSError:
-                        pass
-                    return {
-                        "ok": False,
-                        "error": f"更新包 SHA-256 完整性校验未通过（期望 {expected_sha[:12]}…，实际 {actual_sha[:12]}…）",
-                    }
+            actual_sha = hashlib.sha256(archive_bytes).hexdigest().lower()
+            if actual_sha != expected_sha:
+                try:
+                    update_cache_path().unlink(missing_ok=True)
+                except OSError:
+                    pass
+                return {
+                    "ok": False,
+                    "error": f"更新包 SHA-256 完整性校验未通过（期望 {expected_sha[:12]}…，实际 {actual_sha[:12]}…）",
+                }
 
+            uv_warning = ""
             with tempfile.TemporaryDirectory(prefix="colabhub-upd-") as td:
                 td_path = Path(td)
                 zip_path = td_path / "release.zip"
                 extract_dir = td_path / "extracted"
+                backup_dir = td_path / "backup"
                 extract_dir.mkdir(parents=True, exist_ok=True)
+                backup_dir.mkdir(parents=True, exist_ok=True)
                 zip_path.write_bytes(archive_bytes)
 
                 safe_extract_zip(zip_path, extract_dir)
@@ -544,34 +651,96 @@ def install_update(
                 if next_manifest["name"] != manifest["name"]:
                     return {"ok": False, "error": f"插件标识不匹配 ({next_manifest['name']})"}
 
-                prev_pyproject = (plugin_root / "server" / "pyproject.toml").read_bytes() if (plugin_root / "server" / "pyproject.toml").is_file() else b""
+                prev_pyproject = (
+                    (plugin_root / "server" / "pyproject.toml").read_bytes()
+                    if (plugin_root / "server" / "pyproject.toml").is_file()
+                    else b""
+                )
+                prev_uvlock = (
+                    (plugin_root / "server" / "uv.lock").read_bytes()
+                    if (plugin_root / "server" / "uv.lock").is_file()
+                    else b""
+                )
 
                 skip_names = {".git", ".venv", "client_secret.json", "node_modules", "__pycache__"}
-                for item in extracted_root.iterdir():
-                    if item.name in skip_names:
-                        continue
-                    dst = plugin_root / item.name
-                    if item.is_dir():
-                        shutil.copytree(
-                            item,
-                            dst,
-                            dirs_exist_ok=True,
-                            ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__", "client_secret.json"),
-                        )
-                    else:
-                        shutil.copy2(item, dst)
+                backed_up: list[tuple[str, bool]] = []
+                try:
+                    for item in extracted_root.iterdir():
+                        if item.name in skip_names:
+                            continue
+                        dst = plugin_root / item.name
+                        if dst.exists():
+                            bak = backup_dir / item.name
+                            if dst.is_dir():
+                                shutil.copytree(
+                                    dst,
+                                    bak,
+                                    ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__"),
+                                )
+                            else:
+                                shutil.copy2(dst, bak)
+                            backed_up.append((item.name, True))
+                        else:
+                            backed_up.append((item.name, False))
 
-                next_pyproject = (plugin_root / "server" / "pyproject.toml").read_bytes() if (plugin_root / "server" / "pyproject.toml").is_file() else b""
-                if run_uv_sync and next_pyproject != prev_pyproject and shutil.which("uv"):
+                        if item.is_dir():
+                            shutil.copytree(
+                                item,
+                                dst,
+                                dirs_exist_ok=True,
+                                ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__", "client_secret.json"),
+                            )
+                        else:
+                            shutil.copy2(item, dst)
+                except Exception:
+                    # Roll back partial copy on failure
+                    for name, existed in reversed(backed_up):
+                        dst = plugin_root / name
+                        bak = backup_dir / name
+                        try:
+                            if not existed:
+                                if dst.is_dir():
+                                    shutil.rmtree(dst, ignore_errors=True)
+                                elif dst.exists():
+                                    dst.unlink(missing_ok=True)
+                            elif bak.is_dir():
+                                shutil.copytree(bak, dst, dirs_exist_ok=True)
+                            elif bak.is_file():
+                                shutil.copy2(bak, dst)
+                        except Exception:
+                            pass
+                    raise
+
+                next_pyproject = (
+                    (plugin_root / "server" / "pyproject.toml").read_bytes()
+                    if (plugin_root / "server" / "pyproject.toml").is_file()
+                    else b""
+                )
+                next_uvlock = (
+                    (plugin_root / "server" / "uv.lock").read_bytes()
+                    if (plugin_root / "server" / "uv.lock").is_file()
+                    else b""
+                )
+                if run_uv_sync and (next_pyproject != prev_pyproject or next_uvlock != prev_uvlock) and shutil.which("uv"):
                     try:
-                        subprocess.run(
-                            ["uv", "--directory", str(plugin_root / "server"), "sync"],
+                        uv_cmd = (
+                            ["uv", "--directory", str(plugin_root / "server"), "sync", "--frozen"]
+                            if next_uvlock
+                            else ["uv", "--directory", str(plugin_root / "server"), "sync"]
+                        )
+                        uv_proc = subprocess.run(
+                            uv_cmd,
                             capture_output=True,
+                            text=True,
                             timeout=120,
                             check=False,
                         )
-                    except Exception:
-                        pass
+                        if uv_proc.returncode != 0:
+                            uv_warning = (uv_proc.stderr or uv_proc.stdout or f"uv sync exit {uv_proc.returncode}").strip()[:200]
+                            logger.warning("uv sync failed during hot update: %s", uv_warning)
+                    except Exception as uv_exc:
+                        uv_warning = str(uv_exc)[:200]
+                        logger.warning("uv sync exception during hot update: %s", uv_warning)
 
             latest_ver = str(info.get("latest_version") or next_manifest["version"])
             try:
@@ -589,7 +758,7 @@ def install_update(
                 pass
 
             hot_reloading = False
-            if os.environ.get("COLABHUB_SUPERVISED") == "1":
+            if trigger_reload and os.environ.get("COLABHUB_SUPERVISED") == "1":
                 try:
                     from daemon import trigger_supervisor_hot_reload
 
@@ -598,21 +767,33 @@ def install_update(
                 except Exception as exc:
                     logger.debug("Failed triggering zero-restart supervisor reload: %s", exc)
 
+            msg = (
+                f"已成功热更新至 v{latest_ver}，Supervisor 正在零重启无感切换，无需重启 Antigravity。"
+                if (hot_reloading or os.environ.get("COLABHUB_SUPERVISED") == "1")
+                else f"已成功热更新至 v{latest_ver}，请在插件页重载或重启 Antigravity 使新版本生效。"
+            )
+            if uv_warning:
+                msg += f"（注意：依赖同步出现告警：{uv_warning}）"
+
             return {
                 "ok": True,
                 "updated": True,
                 "version": latest_ver,
-                "sha256_verified": bool(expected_sha),
-                "needs_restart": not hot_reloading,
+                "sha256_verified": True,
+                "needs_restart": not (hot_reloading or os.environ.get("COLABHUB_SUPERVISED") == "1"),
                 "hot_reloading": hot_reloading,
-                "message": (
-                    f"已成功热更新至 v{latest_ver}，Supervisor 正在 ~150ms 内零重启无感切换，无需重启 Antigravity！"
-                    if hot_reloading
-                    else f"已成功热更新至 v{latest_ver}，请在插件页重载或重启 Antigravity 使新版本生效。"
-                ),
+                "uv_sync_warning": uv_warning,
+                "message": msg,
             }
         except Exception as exc:
             return {"ok": False, "error": f"热更新失败：{exc}"}
+        finally:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
 
 
 def check_and_notify_on_startup() -> None:
@@ -625,15 +806,16 @@ def check_and_notify_on_startup() -> None:
             info = check_for_updates(manual=False)
             if info.get("has_update") and not info.get("dismissed") and sys.platform == "darwin":
                 ver = info.get("latest_version")
-                subprocess.Popen(
+                proc = subprocess.Popen(
                     [
                         "osascript",
                         "-e",
-                        f'display notification "ColabHub 新版本 v{ver} 已发布，可在设置面板一键热更新" with title "Antigravity-ColabHub"',
+                        f'display notification "ColabHub 新版本 v{ver} 已发布，可在设置面板热更新" with title "Antigravity-ColabHub"',
                     ],
                     stdout=subprocess.DEVNULL,
                     stderr=subprocess.DEVNULL,
                 )
+                threading.Thread(target=proc.wait, daemon=True).start()
         except Exception:
             pass
 

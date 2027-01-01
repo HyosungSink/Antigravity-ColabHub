@@ -16,6 +16,8 @@ from colab_engine import HARDWARE_CATALOG
 from settings import (
     PLUGIN_ROOT,
     atomic_write_json,
+    get_account_settings,
+    get_mutable_account_bucket,
     load_settings,
     parse_iso_timestamp,
     pricing_cache_path,
@@ -74,6 +76,7 @@ def fetch_remote_pricing(
     url = get_pricing_url()
     if not url:
         return None, None
+    sess = None
     try:
         sess = create_proxied_session()
         resp = sess.get(
@@ -96,6 +99,12 @@ def fetch_remote_pricing(
     except (requests.RequestException, ValueError, OSError) as exc:
         logger.debug("Remote pricing fetch failed: %s", exc)
         return None, str(exc)
+    finally:
+        if sess is not None:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
 
 def trigger_background_pricing_refresh() -> None:
@@ -180,8 +189,13 @@ def load_pricing_catalog(
 def observe_live_rate(
     assignments_data: list[dict[str, Any]],
     rate_hourly: Optional[float],
+    *,
+    account_id: Optional[str] = None,
+    ccu_assignments_count: Optional[int] = None,
 ) -> Optional[dict[str, Any]]:
     if rate_hourly is None or len(assignments_data) != 1:
+        return None
+    if ccu_assignments_count is not None and ccu_assignments_count != 1:
         return None
     a = assignments_data[0]
     hw = str(a.get("hardware") or "CPU").upper()
@@ -190,12 +204,19 @@ def observe_live_rate(
         return None
 
     new_val = round(float(rate_hourly), 2)
+    # Guard against delayed ccu-info burn rate after stopping a GPU contaminating CPU pricing
+    if hw == "CPU" and new_val > 1.0:
+        return None
     key = f"{hw}:{shape}"
 
     def _mutate(settings: dict[str, Any]) -> bool:
-        observed = dict(settings.get("observed_rates") or {})
+        bucket = get_mutable_account_bucket(settings, account_id)
+        observed = dict(bucket.get("observed_rates") or {})
         prev = observed.get(key) or {}
         if prev.get("rate") == new_val and prev.get("observed_at"):
+            return False
+        # Do not overwrite an observed positive GPU rate with 0.0 (Free-tier noise)
+        if new_val <= 0 and isinstance(prev.get("rate"), (int, float)) and float(prev["rate"]) > 0:
             return False
         observed[key] = {
             "rate": new_val,
@@ -203,7 +224,7 @@ def observe_live_rate(
             "shape": shape,
             "observed_at": datetime.now(timezone.utc).isoformat(),
         }
-        settings["observed_rates"] = observed
+        bucket["observed_rates"] = observed
         return True
 
     try:
@@ -221,9 +242,15 @@ def build_merged_catalog(
     eligible_gpus: list[str],
     ineligible_gpus: list[str],
     eligible_tpus: list[str],
+    *,
+    account_id: Optional[str] = None,
 ) -> tuple[dict[str, dict[str, Any]], int]:
     raw_models = catalog.get("models") or {}
-    observed = settings.get("observed_rates") or {}
+    acct_settings = get_account_settings(settings, account_id)
+    observed = {
+        **(settings.get("observed_rates") or {}),
+        **(acct_settings.get("observed_rates") or {}),
+    }
     merged: dict[str, dict[str, Any]] = {}
 
     elig_gpu_set = {g.upper() for g in eligible_gpus}

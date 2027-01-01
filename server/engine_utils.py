@@ -196,14 +196,31 @@ if _cm_shutil.which("nvidia-smi"):
         )
         if _q.returncode == 0 and _q.stdout.strip():
             _cols = [c.strip() for c in _q.stdout.strip().splitlines()[0].split(",")]
-            if len(_cols) >= 3:
+            if len(_cols) >= 1 and _cols[0] and "N/A" not in _cols[0].upper():
                 _cm_info["gpu_name"] = _cols[0]
-                _cm_info["gpu_vram_used_gb"] = round(float(_cols[1]) / 1024.0, 2)
-                _cm_info["gpu_vram_total_gb"] = round(float(_cols[2]) / 1024.0, 2)
-            if len(_cols) >= 4 and _cols[3].isdigit():
-                _cm_info["gpu_util_pct"] = int(_cols[3])
-            if len(_cols) >= 5 and _cols[4].isdigit():
-                _cm_info["gpu_temp_c"] = int(_cols[4])
+            if len(_cols) >= 2:
+                try:
+                    _cm_info["gpu_vram_used_gb"] = round(float(_cols[1]) / 1024.0, 2)
+                except Exception:
+                    pass
+            if len(_cols) >= 3:
+                try:
+                    _cm_info["gpu_vram_total_gb"] = round(float(_cols[2]) / 1024.0, 2)
+                except Exception:
+                    pass
+            if len(_cols) >= 4:
+                try:
+                    _cm_info["gpu_util_pct"] = int(float(_cols[3]))
+                except Exception:
+                    pass
+            if len(_cols) >= 5:
+                try:
+                    _cm_info["gpu_temp_c"] = int(float(_cols[4]))
+                except Exception:
+                    pass
+    except Exception:
+        pass
+    try:
         _hdr = _cm_sub.run(["nvidia-smi"], capture_output=True, text=True, timeout=6)
         _m = _cm_re.search(r"CUDA Version:\s*([0-9.]+)", _hdr.stdout or "")
         if _m:
@@ -248,11 +265,82 @@ _endpoint_locks: dict[str, threading.Lock] = {}
 
 def get_endpoint_lock(endpoint: str) -> threading.Lock:
     with _endpoint_locks_guard:
+        if len(_endpoint_locks) > 256:
+            stale = [k for k, lk in _endpoint_locks.items() if k != endpoint and not lk.locked()]
+            for k in stale[: len(stale) // 2 + 1]:
+                _endpoint_locks.pop(k, None)
         lock = _endpoint_locks.get(endpoint)
         if lock is None:
             lock = threading.Lock()
             _endpoint_locks[endpoint] = lock
         return lock
+
+
+def execute_no_history(
+    rt: Any,
+    code: str,
+    *,
+    silent: bool = False,
+    timeout: float = 60.0,
+) -> list[dict[str, Any]]:
+    """Execute code on a ColabRuntime with `store_history=False` so secrets never hit IPython history.sqlite."""
+    import queue as _q
+    import time as _t
+
+    if not code or not code.strip():
+        return []
+
+    # Use underlying KernelWebSocketClient directly when available so store_history=False is honored.
+    ws_client = None
+    try:
+        kc = getattr(rt, "kernel_client", None)
+        mgr = getattr(kc, "_manager", None) if kc is not None else None
+        ws_client = getattr(mgr, "client", None) if mgr is not None else None
+    except Exception:
+        ws_client = None
+
+    if ws_client is None or not hasattr(ws_client, "execute"):
+        # Fallback for test fakes/mocks without full jupyter_kernel_client stack.
+        return list(rt.execute_code(code, timeout=timeout))
+
+    msg_id = ws_client.execute(code, silent=silent, store_history=False, allow_stdin=False)
+    outputs: list[dict[str, Any]] = []
+    deadline = (_t.monotonic() + float(timeout)) if timeout and timeout > 0 else None
+
+    def _next_msg(getter: Any, label: str) -> dict[str, Any]:
+        while True:
+            if hasattr(ws_client, "connection_ready") and not ws_client.connection_ready.is_set():
+                raise RuntimeError("Connection was lost.")
+            wait = 0.5
+            if deadline is not None:
+                left = deadline - _t.monotonic()
+                if left <= 0:
+                    raise TimeoutError(f"Timeout waiting for {label} after {timeout:g}s")
+                wait = min(wait, left)
+            try:
+                msg = getter(timeout=wait)
+            except _q.Empty:
+                continue
+            mtype = (msg.get("header") or {}).get("msg_type")
+            content = msg.get("content") or {}
+            if mtype == "status" and content.get("execution_state") in ("dead", "restarting"):
+                raise RuntimeError(f"Kernel {content.get('execution_state')} before execution finished.")
+            if (msg.get("parent_header") or {}).get("msg_id") == msg_id:
+                return msg
+
+    while True:
+        msg = _next_msg(ws_client.get_iopub_msg, "output")
+        mtype = (msg.get("header") or {}).get("msg_type")
+        content = msg.get("content") or {}
+        if mtype == "stream":
+            outputs.append({"output_type": "stream", "name": content.get("name", "stdout"), "text": content.get("text", "")})
+        elif mtype in ("display_data", "execute_result"):
+            outputs.append({"output_type": mtype, "data": content.get("data", {}), "metadata": content.get("metadata", {})})
+        elif mtype == "error":
+            outputs.append({"output_type": "error", "ename": content.get("ename", "Error"), "evalue": content.get("evalue", ""), "traceback": content.get("traceback", [])})
+        elif mtype == "status" and content.get("execution_state") == "idle":
+            _next_msg(ws_client.get_shell_msg, "reply")
+            return outputs
 
 
 def strip_ansi(text: str) -> str:

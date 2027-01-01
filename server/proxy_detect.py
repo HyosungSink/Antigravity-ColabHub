@@ -18,6 +18,7 @@ from urllib.parse import urlparse
 from proxy_tunnel import (
     PROXY_ENV_KEYS,
     default_port_for_scheme,
+    mask_proxy_url,
     normalize_proxy_url,
     probe_proxy_connectivity,
 )
@@ -92,10 +93,21 @@ def sanitize_proxy_candidate(
     if port < 1 or port > 65535:
         return None
     scheme = parsed.scheme.lower()
-    url = f"{scheme}://{_format_host(host)}:{port}"
+    auth = ""
+    if parsed.username is not None or parsed.password is not None:
+        user = parsed.username or ""
+        pwd = parsed.password or ""
+        auth = f"{user}:{pwd}@" if pwd else f"{user}@"
+    url = f"{scheme}://{auth}{_format_host(host)}:{port}"
     if not normalize_proxy_url(url):
         return None
-    return {"url": url, "protocol": scheme, "host": host, "port": port}
+    return {
+        "url": url,
+        "display_url": mask_proxy_url(url),
+        "protocol": scheme,
+        "host": host,
+        "port": port,
+    }
 
 
 def _build_host_port_candidate(
@@ -274,14 +286,21 @@ def _exec_quiet(cmd: list[str], timeout_sec: float = 1.5) -> str:
 
 
 def parse_mac_tun_routes(stdout: str) -> dict[str, Any]:
-    """Detect active macOS TUN/VPN global takeover routes (e.g. Clash/Mihomo/Surge utun + 198.18.x.x)."""
+    """Detect active macOS TUN/VPN global takeover routes (e.g. Clash/Mihomo/Surge utun + 198.18.x.x).
+
+    Ignores interface-scoped (`IFSCOPE`, flag 'I') split-VPN routes (Tailscale/WireGuard) unless
+    they carry a 198.18.x.x Fake-IP gateway, so split-VPN users can still use `auto_local` no-TUN.
+    """
     takeover_dests = {"default", "0.0.0.0/0", "0/1", "128.0/1", "128.0.0.0/1", "1", "2/7", "4/6", "8/5", "16/4", "32/3", "64/2"}
     for raw in (stdout or "").splitlines():
         parts = raw.split()
         if len(parts) < 4:
             continue
-        dest, gw, _flags, netif = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
+        dest, gw, flags, netif = parts[0].strip(), parts[1].strip(), parts[2].strip(), parts[3].strip()
         if not re.match(r"^(utun|tun|wg|feth|ppp)\d+$", netif, flags=re.I):
+            continue
+        # Interface-scoped routes ('I' flag) only apply to traffic bound to that specific interface
+        if "I" in flags and not gw.startswith("198.18."):
             continue
         if dest in takeover_dests or gw.startswith("198.18."):
             return {
@@ -453,6 +472,7 @@ def detect_local_proxies(
             return None
         return {
             "url": cand["url"],
+            "display_url": cand.get("display_url") or mask_proxy_url(cand["url"]),
             "protocol": cand["protocol"],
             "host": cand["host"],
             "port": cand["port"],

@@ -147,17 +147,18 @@ def order_proxy_candidates(primary_url: Optional[str], fallback_urls: Optional[l
 
     now = time.monotonic()
     healthy: list[str] = []
-    cooling: list[str] = []
+    cooling: list[tuple[float, str]] = []
     with _proxy_cb_lock:
         for u in raw_list:
             until = _proxy_unhealthy_until.get(u, 0.0)
             if until > now:
-                cooling.append(u)
+                cooling.append((until, u))
             else:
                 if u in _proxy_unhealthy_until:
                     _proxy_unhealthy_until.pop(u, None)
                 healthy.append(u)
-    return healthy + cooling
+    cooling.sort(key=lambda item: item[0])
+    return healthy + [u for _, u in cooling]
 
 
 class ProxyAuthRequiredError(RuntimeError):
@@ -169,18 +170,39 @@ class ProxyAuthRequiredError(RuntimeError):
         self.needs_auth = True
 
 
+class ProxyUpstreamRejectionError(ConnectionError):
+    """Raised when a reachable proxy explicitly rejects a target (e.g. HTTP 403/404), not a dead proxy."""
+
+    def __init__(self, message: str, status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
 def _create_ssl_context(verify: bool = True) -> ssl.SSLContext:
     if not verify:
         ctx = ssl.create_default_context()
         ctx.check_hostname = False
         ctx.verify_mode = ssl.CERT_NONE
         return ctx
+    for env_key in ("SSL_CERT_FILE", "REQUESTS_CA_BUNDLE"):
+        ca_path = (os.environ.get(env_key) or "").strip()
+        if ca_path and os.path.isfile(ca_path):
+            try:
+                return ssl.create_default_context(cafile=ca_path)
+            except Exception:
+                pass
     try:
         import certifi  # bundled transitively with requests
 
         return ssl.create_default_context(cafile=certifi.where())
     except Exception:
         return ssl.create_default_context()
+
+
+def _format_host_header(host: str, port: int, explicit_port: Optional[int]) -> str:
+    clean = host.strip("[]")
+    fmt_h = f"[{clean}]" if ":" in clean else clean
+    return f"{fmt_h}:{port}" if explicit_port else fmt_h
 
 
 def default_port_for_scheme(scheme: str) -> int:
@@ -324,13 +346,24 @@ def should_bypass_proxy(url_or_host: str, bypass_csv: str = DEFAULT_PROXY_BYPASS
             m = re.match(r"^\[([^\]]+)\](?::(\d+))?$", url_or_host)
             host = (m.group(1) if m else url_or_host).lower()
             port = int(m.group(2)) if (m and m.group(2)) else 443
-        elif ":" in url_or_host:
-            h, p = url_or_host.rsplit(":", 1)
-            host = h.rstrip(".").lower()
-            port = int(p) if p.isdigit() else 443
         else:
-            host = url_or_host.rstrip(".").lower()
-            port = 443
+            # Handle bare IPv6 literals without brackets (e.g. "::1") before splitting host:port
+            bare_v6 = False
+            try:
+                if isinstance(ipaddress.ip_address(url_or_host.split("%", 1)[0]), ipaddress.IPv6Address):
+                    bare_v6 = True
+            except ValueError:
+                pass
+            if bare_v6:
+                host = url_or_host.lower()
+                port = 443
+            elif ":" in url_or_host:
+                h, p = url_or_host.rsplit(":", 1)
+                host = h.rstrip(".").lower()
+                port = int(p) if p.isdigit() else 443
+            else:
+                host = url_or_host.rstrip(".").lower()
+                port = 443
 
     if not host:
         return False
@@ -742,10 +775,12 @@ def resolve_effective_proxy(
     if allow_system_fallback:
         sys_urls = _get_cached_system_proxy_urls(reader=system_reader)
         if sys_urls:
-            first = sys_urls[0]
+            ordered_sys = order_proxy_candidates(sys_urls[0], sys_urls[1:])
+            first = ordered_sys[0] if ordered_sys else sys_urls[0]
             return {
                 "mode": "system",
                 "proxy_url": first,
+                "fallback_proxies": ordered_sys[1:] if len(ordered_sys) > 1 else [],
                 "display_url": mask_proxy_url(first),
                 "bypass": self_bypass,
                 "backed_off": False,
@@ -788,6 +823,7 @@ def inspect_proxy_state(
     system_reader: Optional[Callable[[], list[dict[str, Any]]]] = None,
     tun_reader: Optional[Callable[[], dict[str, Any]]] = None,
     auto_local_reader: Optional[Callable[[], str]] = None,
+    include_secrets: bool = False,
 ) -> dict[str, Any]:
     tun = _get_cached_tun_info(reader=tun_reader)
     eff = resolve_effective_proxy(
@@ -813,6 +849,12 @@ def inspect_proxy_state(
         "auto_local": "自动免 TUN · 已发现并临时接入本机代理端口（端口关闭自动回退直连）",
         "direct": direct_label,
     }
+    raw_fbs = list(eff.get("self_fallback_urls") or [])
+    masked_fbs = [mask_proxy_url(u) for u in raw_fbs]
+    has_creds = (
+        (eff["self_url"] != eff["self_display_url"])
+        or any(r != m for r, m in zip(raw_fbs, masked_fbs))
+    )
     return {
         "effective_mode": eff["mode"],
         "mode_label": mode_labels.get(eff["mode"], eff["mode"]),
@@ -820,10 +862,11 @@ def inspect_proxy_state(
         "backed_off": eff["backed_off"],
         "backoff_source": eff["backoff_source"],
         "proxy_enabled": eff["self_enabled"],
-        "proxy_url": eff["self_url"],
+        "proxy_url": eff["self_url"] if include_secrets else eff["self_display_url"],
         "proxy_display_url": eff["self_display_url"],
-        "proxy_fallback_urls": ", ".join(eff.get("self_fallback_urls") or []),
-        "proxy_fallback_display_urls": [mask_proxy_url(u) for u in (eff.get("self_fallback_urls") or [])],
+        "proxy_fallback_urls": ", ".join(raw_fbs if include_secrets else masked_fbs),
+        "proxy_fallback_display_urls": masked_fbs,
+        "has_proxy_credentials": has_creds,
         "unhealthy_proxies": get_unhealthy_proxies(),
         "proxy_bypass": eff["self_bypass"],
         "proxy_auto_discover": eff["auto_discover_enabled"],
@@ -957,6 +1000,7 @@ def dial_http_connect(
     use_tls_proxy: bool = False,
     proxy_tls_verify: bool = True,
     timeout: float = 8.0,
+    extra_out: Optional[bytearray] = None,
 ) -> socket.socket:
     """Establish a TCP tunnel via HTTP or HTTPS CONNECT proxy."""
     raw_sock = socket.create_connection((proxy_host, proxy_port), timeout=timeout)
@@ -980,14 +1024,18 @@ def dial_http_connect(
         payload = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
         sock.sendall(payload)
 
-        header_bytes, _rest = _read_http_header_block(sock)
+        header_bytes, rest = _read_http_header_block(sock)
         status_line = header_bytes.split(b"\r\n", 1)[0].decode("latin-1", errors="replace")
         m = re.match(r"^HTTP/\d\.\d\s+(\d{3})", status_line)
         status = int(m.group(1)) if m else 0
         if status == 407:
             raise ProxyAuthRequiredError("HTTP 代理需要认证 (HTTP 407)", status_code=407)
+        if 400 <= status < 500:
+            raise ProxyUpstreamRejectionError(f"HTTP CONNECT rejected: {status_line}", status_code=status)
         if not (200 <= status < 300):
             raise ConnectionError(f"HTTP CONNECT failed: {status_line}")
+        if rest and extra_out is not None:
+            extra_out.extend(rest)
         return sock
     except Exception:
         try:
@@ -1008,6 +1056,7 @@ def dial_via_proxy(
     tls_verify: bool = True,
     proxy_tls_verify: bool = True,
     fallback_direct_on_error: bool = False,
+    extra_out: Optional[bytearray] = None,
 ) -> socket.socket:
     """Connect TCP (and optionally TLS) to target_host:target_port directly or via proxy pool with failover."""
     clean_target = target_host.strip("[]")
@@ -1045,11 +1094,15 @@ def dial_via_proxy(
                     use_tls_proxy=(scheme == "https"),
                     proxy_tls_verify=proxy_tls_verify,
                     timeout=timeout,
+                    extra_out=extra_out,
                 )
             else:
                 raise ValueError(f"Unsupported proxy scheme: {scheme}")
             mark_proxy_healthy(cand_url)
             break
+        except ProxyUpstreamRejectionError:
+            # The proxy itself is alive and explicitly rejected the target (4xx); do not poison healthy proxy
+            raise
         except (ProxyAuthRequiredError, OSError) as exc:
             last_exc = exc
             has_next = idx + 1 < len(candidates)
@@ -1128,6 +1181,8 @@ def _read_chunked_body(sock: socket.socket, initial: bytes, max_bytes: int) -> b
     while True:
         size_line = _ensure_line().split(b";", 1)[0].strip()
         size = int(size_line, 16)
+        if size < 0:
+            raise ValueError("Invalid negative HTTP chunk length")
         if size == 0:
             break
         if len(out) + size > max_bytes:
@@ -1212,7 +1267,7 @@ def https_request_via_proxy(
 
         try:
             sock.settimeout(timeout)
-            host_hdr = f"{host}:{port}" if parsed.port else host
+            host_hdr = _format_host_header(host, port, parsed.port)
             hdrs = {
                 "Host": host_hdr,
                 "Connection": "close",
@@ -1236,11 +1291,32 @@ def https_request_via_proxy(
             if req_body:
                 sock.sendall(req_body)
 
-            header_bytes, rest = _read_http_header_block(sock)
-            lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
-            status_parts = lines[0].split(" ", 2)
-            status = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
-            reason = status_parts[2] if len(status_parts) >= 3 else ""
+            # Skip any 1xx interim responses (100 Continue, 103 Early Hints)
+            rest_buf = bytearray()
+            for _interim in range(8):
+                if b"\r\n\r\n" in rest_buf:
+                    idx_hdr = rest_buf.find(b"\r\n\r\n")
+                    header_bytes = bytes(rest_buf[:idx_hdr])
+                    rest = bytes(rest_buf[idx_hdr + 4 :])
+                    rest_buf.clear()
+                else:
+                    hb, r_tail = _read_http_header_block(sock)
+                    if rest_buf:
+                        combined = bytes(rest_buf) + hb + b"\r\n\r\n" + r_tail
+                        idx_hdr = combined.find(b"\r\n\r\n")
+                        header_bytes = combined[:idx_hdr]
+                        rest = combined[idx_hdr + 4 :]
+                        rest_buf.clear()
+                    else:
+                        header_bytes, rest = hb, r_tail
+                lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
+                status_parts = lines[0].split(" ", 2)
+                status = int(status_parts[1]) if len(status_parts) >= 2 and status_parts[1].isdigit() else 0
+                reason = status_parts[2] if len(status_parts) >= 3 else ""
+                if 100 <= status < 200 and status != 101:
+                    rest_buf.extend(rest)
+                    continue
+                break
             if status == 407 and is_plain_http_over_http_proxy:
                 raise ProxyAuthRequiredError("HTTP 代理需要认证 (HTTP 407)", status_code=407)
 
@@ -1360,6 +1436,9 @@ def probe_proxy_connectivity(
 # ==================== Pure-Python RFC 6455 WebSocket Client ====================
 
 
+MAX_WS_FRAME_BYTES = 16 * 1024 * 1024  # 16 MiB cap per WS message/frame
+
+
 class SimpleWebSocket:
     """Minimal RFC 6455 client WebSocket over any proxied or direct TCP/TLS socket."""
 
@@ -1402,6 +1481,7 @@ class SimpleWebSocket:
     def recv_text(self, timeout: float = 5.0) -> Optional[str]:
         self._sock.settimeout(timeout)
         fragments: list[bytes] = []
+        total_len = 0
         while True:
             b1, b2 = self._read_exact(2)
             fin = bool(b1 & 0x80)
@@ -1412,6 +1492,8 @@ class SimpleWebSocket:
                 length = struct.unpack("!H", self._read_exact(2))[0]
             elif length == 127:
                 length = struct.unpack("!Q", self._read_exact(8))[0]
+            if length > MAX_WS_FRAME_BYTES or (total_len + length) > MAX_WS_FRAME_BYTES:
+                raise ValueError(f"WebSocket frame exceeded {MAX_WS_FRAME_BYTES} byte safety limit")
             mask = self._read_exact(4) if masked else b""
             payload = self._read_exact(length) if length else b""
             if masked:
@@ -1430,6 +1512,7 @@ class SimpleWebSocket:
                 continue
             if opcode in (0x1, 0x2, 0x0):
                 fragments.append(payload)
+                total_len += len(payload)
                 if fin:
                     return b"".join(fragments).decode("utf-8", errors="replace")
 
@@ -1450,12 +1533,13 @@ def open_rfc6455_websocket(
     ws_url: str,
     *,
     proxy_url: Optional[str] = None,
+    fallback_proxies: Optional[list[str]] = None,
     bypass_csv: str = DEFAULT_PROXY_BYPASS,
     headers: Optional[Mapping[str, str]] = None,
     timeout: float = 6.0,
     fallback_direct_on_error: bool = False,
 ) -> SimpleWebSocket:
-    """Open an RFC 6455 WebSocket directly or through HTTP/HTTPS/SOCKS5/SOCKS5h proxy."""
+    """Open an RFC 6455 WebSocket directly or through HTTP/HTTPS/SOCKS5/SOCKS5h proxy pool."""
     parsed = urlparse(ws_url)
     scheme = (parsed.scheme or "wss").lower()
     host = parsed.hostname or ""
@@ -1469,6 +1553,7 @@ def open_rfc6455_websocket(
         host,
         port,
         proxy_url=use_proxy,
+        fallback_proxies=fallback_proxies if use_proxy else None,
         timeout=timeout,
         wrap_tls=(scheme == "wss"),
         fallback_direct_on_error=fallback_direct_on_error,
@@ -1479,7 +1564,7 @@ def open_rfc6455_websocket(
         expected_accept = base64.b64encode(
             hashlib.sha1((ws_key + WS_GUID).encode("ascii")).digest()
         ).decode("ascii")
-        host_hdr = f"{host}:{port}" if parsed.port else host
+        host_hdr = _format_host_header(host, port, parsed.port)
         req_headers = {
             "Host": host_hdr,
             "Upgrade": "websocket",
@@ -1496,7 +1581,7 @@ def open_rfc6455_websocket(
 
         header_bytes, rest = _read_http_header_block(sock)
         lines = header_bytes.decode("latin-1", errors="replace").split("\r\n")
-        if " 101" not in lines[0]:
+        if not re.match(r"^HTTP/\d\.\d\s+101(?:\s|$)", lines[0]):
             raise ConnectionError(f"WebSocket upgrade rejected: {lines[0]}")
         resp_hdrs: dict[str, str] = {}
         for line in lines[1:]:
@@ -1659,7 +1744,11 @@ def _pipe_sockets_ssl_safe(a: socket.socket, b: socket.socket) -> None:
                     eof_b = True
                     made_progress = True
 
-            if made_progress or _ssl_pending(a) > 0 or _ssl_pending(b) > 0:
+            if (
+                made_progress
+                or (not eof_a and len(buf_a_to_b) < max_buf and _ssl_pending(a) > 0)
+                or (not eof_b and len(buf_b_to_a) < max_buf and _ssl_pending(b) > 0)
+            ):
                 continue
 
             rlist: list[socket.socket] = []
@@ -1676,8 +1765,10 @@ def _pipe_sockets_ssl_safe(a: socket.socket, b: socket.socket) -> None:
             if not rlist and not wlist:
                 break
 
+            # Short drain timeout when one side already hit EOF (e.g. client closed over SSLSocket)
+            sel_timeout = 2.0 if (eof_a or eof_b) else 30.0
             try:
-                rr, ww, _ = select.select(rlist, wlist, [], 30.0)
+                rr, ww, _ = select.select(rlist, wlist, [], sel_timeout)
             except (OSError, ValueError):
                 break
             if not rr and not ww:
@@ -1799,6 +1890,7 @@ class LoopbackProxyRelay:
 
     def _handle_client(self, client: socket.socket) -> None:
         upstream: Optional[socket.socket] = None
+        response_started = False
         try:
             client.settimeout(15.0)
             header_bytes, rest = _read_http_header_block(client)
@@ -1816,6 +1908,7 @@ class LoopbackProxyRelay:
                     hdrs[k.strip().lower()] = v.strip()
 
             if not self._check_auth(hdrs):
+                response_started = True
                 client.sendall(
                     b"HTTP/1.1 407 Proxy Authentication Required\r\n"
                     b"Proxy-Authenticate: Basic realm=\"colabhub\"\r\n"
@@ -1839,11 +1932,13 @@ class LoopbackProxyRelay:
                 else:
                     thost, tport = target, 443
 
+                url_host = f"[{thost}]" if ":" in thost else thost
                 use_proxy = (
                     None
-                    if should_bypass_proxy(f"https://{thost}:{tport}", bypass)
+                    if should_bypass_proxy(f"https://{url_host}:{tport}", bypass)
                     else eff_proxy
                 )
+                upstream_extra = bytearray()
                 upstream = dial_via_proxy(
                     thost,
                     tport,
@@ -1852,15 +1947,19 @@ class LoopbackProxyRelay:
                     timeout=12.0,
                     proxy_tls_verify=self._proxy_tls_verify,
                     fallback_direct_on_error=fallback_direct,
+                    extra_out=upstream_extra,
                 )
+                response_started = True
                 client.sendall(b"HTTP/1.1 200 Connection Established\r\n\r\n")
+                if upstream_extra:
+                    client.sendall(bytes(upstream_extra))
                 if rest:
                     upstream.sendall(rest)
                 _pipe_sockets(client, upstream)
                 upstream = None
                 return
 
-            # Plain HTTP request forwarding
+            # Plain HTTP request forwarding (supports failover pool + forces Connection: close to prevent auth leak)
             parsed = urlparse(target)
             thost = parsed.hostname or ""
             tport = parsed.port or 80
@@ -1870,30 +1969,48 @@ class LoopbackProxyRelay:
             use_proxy = None if should_bypass_proxy(target, bypass) else eff_proxy
             proxy_scheme = urlparse(use_proxy).scheme.lower() if use_proxy else ""
             is_http_upstream = proxy_scheme in ("http", "https")
+            active_http_proxy = use_proxy
 
             if is_http_upstream and use_proxy:
-                p = urlparse(use_proxy)
-                phost = p.hostname or ""
-                pport = p.port or default_port_for_scheme(proxy_scheme)
-                raw_up: Optional[socket.socket] = None
-                try:
-                    raw_up = socket.create_connection((phost, pport), timeout=12.0)
-                    raw_up.settimeout(12.0)
-                    if proxy_scheme == "https":
-                        ctx = _create_ssl_context(verify=self._proxy_tls_verify)
-                        upstream = ctx.wrap_socket(raw_up, server_hostname=phost)
-                    else:
-                        upstream = raw_up
-                except OSError:
-                    if raw_up is not None:
-                        try:
-                            raw_up.close()
-                        except OSError:
-                            pass
+                http_cands = [
+                    u
+                    for u in order_proxy_candidates(use_proxy, eff_fallbacks)
+                    if urlparse(u).scheme.lower() in ("http", "https")
+                ]
+                last_err: Optional[Exception] = None
+                for idx_c, cand_u in enumerate(http_cands):
+                    p = urlparse(cand_u)
+                    c_scheme = (p.scheme or "http").lower()
+                    phost = p.hostname or ""
+                    pport = p.port or default_port_for_scheme(c_scheme)
+                    raw_up: Optional[socket.socket] = None
+                    try:
+                        raw_up = socket.create_connection((phost, pport), timeout=12.0)
+                        raw_up.settimeout(12.0)
+                        if c_scheme == "https":
+                            ctx = _create_ssl_context(verify=self._proxy_tls_verify)
+                            upstream = ctx.wrap_socket(raw_up, server_hostname=phost)
+                        else:
+                            upstream = raw_up
+                        active_http_proxy = cand_u
+                        mark_proxy_healthy(cand_u)
+                        break
+                    except OSError as exc:
+                        last_err = exc
+                        if raw_up is not None:
+                            try:
+                                raw_up.close()
+                            except OSError:
+                                pass
+                        if idx_c + 1 < len(http_cands) or len(http_cands) > 1:
+                            mark_proxy_unhealthy(cand_u)
+                        continue
+                if upstream is None:
                     if not fallback_direct:
-                        raise
+                        raise last_err or ConnectionError("All HTTP upstream proxies failed")
                     invalidate_system_proxy_cache()
                     is_http_upstream = False
+                    active_http_proxy = None
                     upstream = socket.create_connection((thost, tport), timeout=12.0)
                     upstream.settimeout(12.0)
             else:
@@ -1911,16 +2028,18 @@ class LoopbackProxyRelay:
             out_lines = [f"{method} {req_target} HTTP/1.1"]
             for line in lines[1:]:
                 low_k = line.split(":", 1)[0].strip().lower()
-                if low_k in ("proxy-authorization", "proxy-connection"):
+                if low_k in ("proxy-authorization", "proxy-connection", "connection", "keep-alive"):
                     continue
                 out_lines.append(line)
-            if is_http_upstream and use_proxy:
-                p = urlparse(use_proxy)
+            out_lines.append("Connection: close")
+            if is_http_upstream and active_http_proxy:
+                p = urlparse(active_http_proxy)
                 if p.username or p.password:
                     tok = base64.b64encode(
                         f"{unquote(p.username or '')}:{unquote(p.password or '')}".encode("utf-8")
                     ).decode("ascii")
                     out_lines.append(f"Proxy-Authorization: Basic {tok}")
+            response_started = True
             upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1"))
             if rest:
                 upstream.sendall(rest)
@@ -1928,12 +2047,13 @@ class LoopbackProxyRelay:
             upstream = None
         except Exception as exc:
             logger.debug("Loopback proxy relay connection error: %s", exc)
-            try:
-                client.sendall(
-                    b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                )
-            except OSError:
-                pass
+            if not response_started:
+                try:
+                    client.sendall(
+                        b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    )
+                except OSError:
+                    pass
         finally:
             if upstream is not None:
                 try:
@@ -1971,6 +2091,20 @@ def get_requests_proxies(config: Optional[Mapping[str, Any]] = None) -> dict[str
     """Return a requests-compatible proxies dict routed through our live loopback relay."""
     relay_url = get_proxy_relay().ensure_started()
     return {"http": relay_url, "https": relay_url}
+
+
+def build_child_proxy_env(base_env: Optional[Mapping[str, str]] = None) -> dict[str, str]:
+    """Build a child-process env restoring original Tier-2 external proxy vars instead of our ephemeral loopback relay."""
+    env = dict(os.environ if base_env is None else base_env)
+    for k in (*PROXY_ENV_KEYS, "NO_PROXY", "no_proxy"):
+        cur = env.get(k, "")
+        if _is_own_relay_url(cur):
+            env.pop(k, None)
+        if k in _INITIAL_ENV and not _is_own_relay_url(_INITIAL_ENV[k]):
+            env[k] = _INITIAL_ENV[k]
+        elif k in ("NO_PROXY", "no_proxy") and k not in _INITIAL_ENV:
+            env.pop(k, None)
+    return env
 
 
 def sync_process_proxy_env(config: Optional[Mapping[str, Any]] = None) -> dict[str, Any]:

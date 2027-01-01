@@ -43,8 +43,9 @@ def _extract_exec_timestamp(last_execution: Optional[str]) -> Optional[float]:
     dt = parse_iso_timestamp(ts_part.strip())
     if dt is None:
         return None
+    # Legacy timestamps without tzinfo were recorded in local time; aware timestamps use UTC
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
+        dt = dt.astimezone()
     return dt.timestamp()
 
 
@@ -114,9 +115,8 @@ def evaluate_alerts(
                     rec["last_active_ts"] = max(float(rec["last_active_ts"]), jupyter_last_act)
                 if last_exec and last_exec != rec.get("last_exec_sig"):
                     exec_ts = _extract_exec_timestamp(last_exec)
-                    rec["last_active_ts"] = (
-                        exec_ts if (exec_ts is not None and exec_ts <= now) else now
-                    )
+                    cand_ts = exec_ts if (exec_ts is not None and exec_ts <= now) else now
+                    rec["last_active_ts"] = max(float(rec["last_active_ts"]), cand_ts)
                     rec["last_exec_sig"] = last_exec
 
             idle_mins = max(0, int((now - float(rec["last_active_ts"])) // 60))

@@ -2,15 +2,18 @@
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
 import logging
 import os
 import re
+import sys
 import threading
+import time
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Callable, Optional, TypeVar
+from typing import Any, Callable, Iterator, Optional, TypeVar
 from urllib.parse import urlparse
 
 logger = logging.getLogger("colabhub.settings")
@@ -53,6 +56,8 @@ ACCOUNT_SCOPED_KEYS = (
     "last_grant_delta",
     "active_session",
     "runtime_specs_cache",
+    "balance_floor_cu",
+    "observed_rates",
 )
 
 
@@ -110,21 +115,90 @@ def account_sessions_path(account_id: Optional[str]) -> Path:
     return get_data_dir() / "accounts" / safe_account_dir_name(norm) / "sessions.json"
 
 
-def atomic_write_json(path: Path, payload: Any) -> None:
-    """Atomically write JSON via a sibling temp file + os.replace to prevent corruption."""
+@contextlib.contextmanager
+def file_lock(lock_path: Path) -> Iterator[None]:
+    """Cross-platform inter-process exclusive file lock (POSIX flock / Windows msvcrt)."""
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    fh = open(lock_path, "a+b")
+    locked = False
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            deadline = time.monotonic() + 5.0
+            while True:
+                try:
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+                    locked = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        break
+                    time.sleep(0.02)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+            locked = True
+        yield
+    finally:
+        if locked:
+            try:
+                if sys.platform == "win32":
+                    import msvcrt
+
+                    fh.seek(0)
+                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+                else:
+                    import fcntl
+
+                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            fh.close()
+        except OSError:
+            pass
+
+
+def atomic_write_json(path: Path, payload: Any, *, mode: int = 0o600) -> None:
+    """Atomically write JSON via a sibling temp file + os.replace with restrictive permissions."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path = path.parent / tmp_name
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)
     try:
         with open(tmp_path, "w", encoding="utf-8") as fh:
+            if os.name != "nt" and mode:
+                try:
+                    os.chmod(tmp_path, mode)
+                except OSError:
+                    pass
             fh.write(serialized)
             fh.flush()
             try:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        os.replace(tmp_path, path)
+        # Windows os.replace can briefly hit PermissionError (WinError 5/32) against concurrent readers.
+        last_err: Optional[OSError] = None
+        for attempt in range(6):
+            try:
+                os.replace(tmp_path, path)
+                last_err = None
+                break
+            except PermissionError as exc:
+                last_err = exc
+                if sys.platform != "win32" or attempt == 5:
+                    raise
+                time.sleep(0.025 * (attempt + 1))
+        if last_err is not None:
+            raise last_err
     except Exception:
         try:
             if tmp_path.exists():
@@ -149,18 +223,20 @@ def load_settings() -> dict[str, Any]:
 
 
 def save_settings(data: dict[str, Any]) -> None:
-    """Persist settings.json atomically under the settings lock."""
+    """Persist settings.json atomically under intra-process and cross-process locks."""
     with _settings_lock:
-        atomic_write_json(settings_path(), data)
+        with file_lock(get_data_dir() / ".settings.lock"):
+            atomic_write_json(settings_path(), data)
 
 
 def update_settings(mutator: Callable[[dict[str, Any]], T]) -> tuple[dict[str, Any], T]:
-    """Perform a locked read-modify-write cycle on settings.json."""
+    """Perform an intra-process + cross-process locked read-modify-write cycle on settings.json."""
     with _settings_lock:
-        data = load_settings()
-        result = mutator(data)
-        save_settings(data)
-        return data, result
+        with file_lock(get_data_dir() / ".settings.lock"):
+            data = load_settings()
+            result = mutator(data)
+            atomic_write_json(settings_path(), data)
+            return data, result
 
 
 def list_registered_accounts(settings: dict[str, Any]) -> list[dict[str, Any]]:
@@ -288,7 +364,7 @@ def ensure_account_entry(
         if is_first_account:
             for k in ACCOUNT_SCOPED_KEYS:
                 if k in settings:
-                    existing[k] = settings[k]
+                    existing[k] = settings.pop(k)
         accounts[aid] = existing
     else:
         existing["id"] = aid

@@ -162,6 +162,15 @@ def _refresh_request() -> Request:
     return Request(session=create_proxied_session())
 
 
+def _safe_close_session(sess: Any) -> None:
+    if sess is None:
+        return
+    try:
+        sess.close()
+    except Exception:
+        pass
+
+
 def open_state_store(account_id: Optional[str] = None) -> StateStore:
     """Open an isolated per-account StateStore, ensuring parent dirs exist first."""
     path = account_sessions_path(account_id)
@@ -201,22 +210,22 @@ def get_user_email(creds: Credentials) -> Optional[str]:
             if cached:
                 return cached
     try:
-        sess = create_proxied_session()
-        resp = sess.get(
-            "https://www.googleapis.com/oauth2/v2/userinfo",
-            headers={"Authorization": f"Bearer {token}"},
-            timeout=5,
-        )
-        if resp.ok:
-            email = resp.json().get("email")
-            if email:
-                cleaned = str(email).strip()
-                if prefix:
-                    with _auth_lock:
-                        if len(_email_cache) > 64:
-                            _email_cache.clear()
-                        _email_cache[prefix] = cleaned
-                return cleaned
+        with create_proxied_session() as sess:
+            resp = sess.get(
+                "https://www.googleapis.com/oauth2/v2/userinfo",
+                headers={"Authorization": f"Bearer {token}"},
+                timeout=5,
+            )
+            if resp.ok:
+                email = resp.json().get("email")
+                if email:
+                    cleaned = str(email).strip()
+                    if prefix:
+                        with _auth_lock:
+                            if len(_email_cache) > 64:
+                                _email_cache.clear()
+                            _email_cache[prefix] = cleaned
+                    return cleaned
     except requests.RequestException as exc:
         logger.debug("Userinfo fetch failed: %s", exc)
     return None
@@ -317,8 +326,13 @@ def load_credentials_for_account(
         if not creds.valid:
             if creds.expired and creds.refresh_token:
                 try:
-                    creds.refresh(_refresh_request())
+                    req = _refresh_request()
+                    try:
+                        creds.refresh(req)
+                    finally:
+                        _safe_close_session(getattr(req, "session", None))
                     _write_account_token(aid, creds.to_json())
+                    invalidate_session_pool(aid)
                 except Exception as exc:
                     logger.warning("Token refresh failed for %s: %s", aid, exc)
                     return None, f"账号 {aid} 授权已过期，请重新登录 ({exc})", aid
@@ -336,29 +350,35 @@ def load_credentials_silent(
 
 
 def _creds_fingerprint(creds: Any) -> str:
-    return str(
-        getattr(creds, "refresh_token", None)
-        or getattr(creds, "token", None)
-        or id(creds)
-    )
+    ref = str(getattr(creds, "refresh_token", None) or "")
+    tok = str(getattr(creds, "token", None) or "")
+    return f"{ref[:24]}|{tok[:24]}|{id(creds) if not (ref or tok) else ''}"
 
 
 def _pool_key(creds: Any, account_id: Optional[str] = None) -> str:
     aid = normalize_account_id(account_id)
+    tid = threading.get_ident()
     if aid:
-        return f"acct:{aid}"
-    return f"cred:{_creds_fingerprint(creds)[:32]}"
+        return f"acct:{aid}:{tid}"
+    return f"cred:{_creds_fingerprint(creds)[:32]}:{tid}"
 
 
 def invalidate_session_pool(account_id: Optional[str] = None) -> None:
-    """Drop cached Keep-Alive AuthorizedSession(s) so the next request opens a clean TLS/proxy tunnel."""
+    """Drop and close cached Keep-Alive AuthorizedSession(s) so the next request opens a clean TLS/proxy tunnel."""
+    to_close: list[Any] = []
     with _session_pool_lock:
         if account_id is None:
+            to_close.extend(s for _, s in _session_pool.values())
             _session_pool.clear()
         else:
             aid = normalize_account_id(account_id)
-            _session_pool.pop(f"acct:{aid}", None)
-            _session_pool.pop(aid, None)
+            prefix = f"acct:{aid}:"
+            for k in list(_session_pool.keys()):
+                if k == aid or k == f"acct:{aid}" or k.startswith(prefix):
+                    _, sess = _session_pool.pop(k)
+                    to_close.append(sess)
+    for sess in to_close:
+        _safe_close_session(sess)
 
 
 def _get_or_create_session(
@@ -373,17 +393,30 @@ def _get_or_create_session(
     eff = resolve_effective_proxy(collect_proxy_config(load_settings()))
     proxy_sig = f"{proxies.get('https', '')}|{eff['mode']}|{eff['proxy_url']}|{eff['bypass']}"
     full_fp = f"{fp}|{proxy_sig}"
+    old_session = None
     with _session_pool_lock:
         if not force_new:
             cached = _session_pool.get(key)
             if cached is not None and cached[0] == full_fp:
                 return cached[1]
+        prev = _session_pool.get(key)
+        if prev is not None:
+            old_session = prev[1]
+        if len(_session_pool) >= 48:
+            oldest_k = next(iter(_session_pool))
+            _, evicted = _session_pool.pop(oldest_k)
+            if old_session is None:
+                old_session = evicted
+            else:
+                _safe_close_session(evicted)
         session = AuthorizedSession(creds)
         session.trust_env = False
         if proxies:
             session.proxies.update(proxies)
         _session_pool[key] = (full_fp, session)
-        return session
+    if old_session is not None:
+        _safe_close_session(old_session)
+    return session
 
 
 def _is_transient_transport_error(exc: Exception) -> tuple[bool, bool]:
@@ -533,7 +566,13 @@ def list_assignments_with_retry(
     attempt = 0
 
     while True:
+        rem_budget = max(2.0, deadline - time.monotonic())
+        req_timeout = min(10.0, rem_budget)
+        sess_obj = getattr(cur_client, "_session", None)
+        orig_default = getattr(sess_obj, "_DEFAULT_TIMEOUT", None) if sess_obj is not None else None
         try:
+            if sess_obj is not None and hasattr(sess_obj, "_DEFAULT_TIMEOUT"):
+                sess_obj._DEFAULT_TIMEOUT = req_timeout
             return cur_client.list_assignments()
         except Exception as exc:
             is_retryable, is_timeout = _is_transient_transport_error(exc)
@@ -555,6 +594,12 @@ def list_assignments_with_retry(
                 cur_client = Client(Prod(), fresh_sess)
             elif account_id:
                 invalidate_session_pool(account_id)
+        finally:
+            if sess_obj is not None and orig_default is not None:
+                try:
+                    sess_obj._DEFAULT_TIMEOUT = orig_default
+                except Exception:
+                    pass
 
 
 def create_colab_client(
@@ -713,14 +758,19 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
 
     _, (removed_id, next_active) = update_settings(_mutate)
     if removed_id:
-        _delete_account_token(removed_id)
-        invalidate_session_pool(removed_id)
+        with _get_account_lock(removed_id):
+            _delete_account_token(removed_id)
+            invalidate_session_pool(removed_id)
     else:
         invalidate_session_pool(None)
-        try:
-            keyring.delete_password(KEYRING_SERVICE_NAME, KEYRING_USERNAME)
-        except Exception:
-            pass
+        for svc, uname in (
+            (KEYRING_SERVICE_NAME, KEYRING_USERNAME),
+            (LEGACY_MONITOR_KEYRING_SERVICE, KEYRING_USERNAME),
+        ):
+            try:
+                keyring.delete_password(svc, uname)
+            except Exception:
+                pass
     _remove_legacy_token()
     with _auth_lock:
         _pending_flow = None

@@ -7,7 +7,12 @@ import logging
 from datetime import date, timedelta
 from typing import Any, Optional
 
-from settings import get_mutable_account_bucket, update_settings
+from settings import (
+    get_account_settings,
+    get_mutable_account_bucket,
+    load_settings,
+    update_settings,
+)
 
 logger = logging.getLogger("colabhub.renewal")
 
@@ -185,12 +190,25 @@ def compute_expiring_info(
 
 
 def update_balance_tracking(
-    current_balance: float,
+    current_balance: Optional[float],
     today: Optional[date] = None,
     account_id: Optional[str] = None,
 ) -> tuple[dict[str, Any], Optional[str]]:
     """Atomically record balance changes and auto-detect monthly CU grants."""
+    if current_balance is None or not isinstance(current_balance, (int, float)):
+        return {}, None
+    bal_val = float(current_balance)
     ref_today = today or date.today()
+
+    # Fast no-op check so 15s polling does not fsync settings.json when balance is unchanged
+    try:
+        cur_settings = load_settings()
+        cur_bucket = get_account_settings(cur_settings, account_id)
+        cur_prev = cur_bucket.get("last_seen_balance")
+        if isinstance(cur_prev, (int, float)) and abs(bal_val - float(cur_prev)) < 0.01:
+            return cur_settings, None
+    except Exception:
+        pass
 
     def _mutate(settings: dict[str, Any]) -> Optional[str]:
         bucket = get_mutable_account_bucket(settings, account_id)
@@ -198,10 +216,12 @@ def update_balance_tracking(
         grant_notice: Optional[str] = None
 
         if isinstance(prev_balance, (int, float)):
-            delta = round(current_balance - float(prev_balance), 2)
+            delta = round(bal_val - float(prev_balance), 2)
             if delta >= GRANT_DETECT_THRESHOLD_CU:
-                bucket["billing_day"] = ref_today.day
-                bucket["billing_day_source"] = "auto"
+                # Preserve manually pinned billing_day; only auto-set when not manual
+                if bucket.get("billing_day_source") != "manual":
+                    bucket["billing_day"] = ref_today.day
+                    bucket["billing_day_source"] = "auto"
                 bucket["last_grant_detected_at"] = ref_today.isoformat()
                 bucket["last_grant_delta"] = delta
 
@@ -226,13 +246,13 @@ def update_balance_tracking(
                 bucket["grant_batches"] = kept
 
                 grant_notice = (
-                    f"检测到计算单元到账 (+{delta:.2f} CU)，已记录发放日为每月 {ref_today.day} 日"
+                    f"检测到计算单元到账 (+{delta:.2f} CU)，已记录批次"
                     f"（{exp_date.isoformat()} 过期）"
                 )
                 logger.info("Auto-detected compute unit grant: +%s CU on %s", delta, ref_today)
 
-        if prev_balance is None or abs(current_balance - float(prev_balance)) >= 0.01:
-            bucket["last_seen_balance"] = round(current_balance, 2)
+        if prev_balance is None or abs(bal_val - float(prev_balance)) >= 0.01:
+            bucket["last_seen_balance"] = round(bal_val, 2)
 
         return grant_notice
 

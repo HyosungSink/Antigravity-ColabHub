@@ -5,8 +5,9 @@ Security guarantees:
   (`service = "colabhub-secrets"`), NEVER in settings.json and NEVER returned to LLMs.
 - Management is restricted to App-only (`visibility: ["app"]`) MCP tools.
 - Enabled secrets are silently injected into remote runtime / detached job memory
-  environments without writing secret values to remote Colab disk files.
-- `scrub_secrets()` masks every active secret value across stdout/stderr/display/tracebacks,
+  environments with `store_history=False` without writing secret values to remote disk.
+- `scrub_secrets()` masks every active AND previously seen secret value (including
+  escaped/ephemeral forms) across stdout/stderr/display/tracebacks, notebook outputs,
   detached job logs, and local ColabHub logs before anything reaches LLM context or disk.
 """
 
@@ -19,6 +20,7 @@ from datetime import datetime, timezone
 from typing import Any, Mapping, Optional
 
 import keyring
+from keyring.errors import KeyringError, PasswordDeleteError
 
 from settings import load_settings, update_settings
 
@@ -27,6 +29,7 @@ logger = logging.getLogger("colabhub.secrets")
 SECRETS_KEYRING_SERVICE = "colabhub-secrets"
 MAX_SECRETS_COUNT = 64
 MAX_SECRET_VALUE_LEN = 8192
+MAX_SEEN_SCRUB_ENTRIES = 256
 _VALID_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 _RESERVED_NAMES = frozenset(
     {
@@ -47,12 +50,41 @@ _RESERVED_NAMES = frozenset(
 
 _cache_lock = threading.RLock()
 _cached_values: Optional[dict[str, str]] = None
+_cache_generation: int = 0
+# Retain every secret value ever observed in this process so toggling OFF / deleting a
+# secret still redacts outputs emitted by already-running remote VMs or detached jobs.
+_seen_scrub_values: dict[str, str] = {}
+_ephemeral_scrub_tokens: dict[str, str] = {}
+_filter_tls = threading.local()
 
 
 def invalidate_secrets_cache() -> None:
-    global _cached_values
+    global _cached_values, _cache_generation
     with _cache_lock:
         _cached_values = None
+        _cache_generation += 1
+
+
+def register_ephemeral_scrub_token(label: str, token: str) -> None:
+    """Register a sensitive derived token (e.g. encoded blob) for process-lifetime scrubbing."""
+    tok = (token or "").strip()
+    if len(tok) < 6:
+        return
+    with _cache_lock:
+        if len(_ephemeral_scrub_tokens) >= MAX_SEEN_SCRUB_ENTRIES:
+            oldest = next(iter(_ephemeral_scrub_tokens))
+            _ephemeral_scrub_tokens.pop(oldest, None)
+        _ephemeral_scrub_tokens[tok] = (label or "SECRET").strip()[:48]
+
+
+def _remember_seen_secret(name: str, val: str) -> None:
+    if len(val) < 6:
+        return
+    with _cache_lock:
+        if len(_seen_scrub_values) >= MAX_SEEN_SCRUB_ENTRIES and val not in _seen_scrub_values:
+            oldest = next(iter(_seen_scrub_values))
+            _seen_scrub_values.pop(oldest, None)
+        _seen_scrub_values[val] = name
 
 
 def validate_secret_name(raw: str) -> str:
@@ -73,26 +105,34 @@ def mask_secret_preview(value: str) -> str:
     return f"{v[:3]}••••{v[-4:]}"
 
 
-def _read_keyring_secret(name: str) -> Optional[str]:
+def _read_keyring_secret(name: str) -> tuple[Optional[str], bool]:
+    """Return `(value_or_none, had_error)` so transient keyring locks never poison the cache."""
     try:
         val = keyring.get_password(SECRETS_KEYRING_SERVICE, name)
-        return val if isinstance(val, str) and val != "" else None
+        return (val if isinstance(val, str) and val != "" else None), False
     except Exception as exc:
         logger.warning("Failed reading secret %s from keyring: %s", name, exc)
-        return None
+        return None, True
 
 
 def _write_keyring_secret(name: str, value: str) -> None:
-    keyring.set_password(SECRETS_KEYRING_SERVICE, name, value)
+    try:
+        keyring.set_password(SECRETS_KEYRING_SERVICE, name, value)
+    except Exception as exc:
+        raise RuntimeError(
+            f"写入 macOS Keychain 失败（请确认钥匙串已解锁）：{exc}"
+        ) from exc
 
 
 def _delete_keyring_secret(name: str) -> None:
     try:
         keyring.delete_password(SECRETS_KEYRING_SERVICE, name)
-    except keyring.errors.KeyringError:
+    except PasswordDeleteError:
         pass
-    except Exception as exc:
-        logger.debug("Ignoring keyring delete error for secret %s: %s", name, exc)
+    except KeyringError as exc:
+        raise RuntimeError(
+            f"从系统凭据库删除密钥 {name} 失败（凭据库可能已锁定）：{exc}"
+        ) from exc
 
 
 def list_secrets_metadata() -> list[dict[str, Any]]:
@@ -128,6 +168,8 @@ def set_secret(
     if not isinstance(value, str) or not value.strip():
         raise ValueError("密钥值不能为空")
     clean_val = value.strip()
+    if "\x00" in clean_val:
+        raise ValueError("密钥值不能包含 NUL (\\x00) 控制字符")
     if len(clean_val) > MAX_SECRET_VALUE_LEN:
         raise ValueError(f"密钥长度不能超过 {MAX_SECRET_VALUE_LEN} 字符")
 
@@ -136,6 +178,7 @@ def set_secret(
         raise ValueError(f"密钥数量已达上限（最多 {MAX_SECRETS_COUNT} 项）")
 
     _write_keyring_secret(clean_name, clean_val)
+    _remember_seen_secret(clean_name, clean_val)
     masked = mask_secret_preview(clean_val)
     now_iso = datetime.now(timezone.utc).isoformat()
     clean_note = (note or "").strip()[:80]
@@ -166,6 +209,11 @@ def set_secret(
 
 def toggle_secret(name: str, enabled: bool) -> dict[str, Any]:
     clean_name = validate_secret_name(name)
+    # Remember current value before disabling so outputs from running VMs stay scrubbed.
+    val, had_err = _read_keyring_secret(clean_name)
+    if val and not had_err:
+        _remember_seen_secret(clean_name, val)
+
     found = {"ok": False}
 
     def _mut(s: dict[str, Any]) -> None:
@@ -184,6 +232,10 @@ def toggle_secret(name: str, enabled: bool) -> dict[str, Any]:
 
 def delete_secret(name: str) -> dict[str, Any]:
     clean_name = validate_secret_name(name)
+    val, had_err = _read_keyring_secret(clean_name)
+    if val and not had_err:
+        _remember_seen_secret(clean_name, val)
+
     _delete_keyring_secret(clean_name)
 
     def _mut(s: dict[str, Any]) -> None:
@@ -202,18 +254,26 @@ def get_enabled_secrets() -> dict[str, str]:
     with _cache_lock:
         if _cached_values is not None:
             return dict(_cached_values)
+        gen_before = _cache_generation
 
     meta_items = list_secrets_metadata()
     resolved: dict[str, str] = {}
+    any_error = False
     for item in meta_items:
         if not item["enabled"]:
             continue
-        val = _read_keyring_secret(item["name"])
-        if val:
+        val, had_err = _read_keyring_secret(item["name"])
+        if had_err:
+            any_error = True
+        elif val:
             resolved[item["name"]] = val
+            _remember_seen_secret(item["name"], val)
 
-    with _cache_lock:
-        _cached_values = dict(resolved)
+    # Never poison the cache when keyring transiently failed or a concurrent mutation bumped generation.
+    if not any_error:
+        with _cache_lock:
+            if _cache_generation == gen_before:
+                _cached_values = dict(resolved)
     return resolved
 
 
@@ -225,7 +285,11 @@ def merge_vault_env(explicit_env: Optional[Mapping[str, str]] = None) -> Optiona
     merged: dict[str, str] = dict(vault)
     if explicit_env:
         for k, v in explicit_env.items():
-            merged[str(k)] = str(v)
+            sk, sv = str(k), str(v)
+            if "\x00" in sv:
+                raise ValueError(f"环境变量 {sk} 不能包含 NUL (\\x00) 控制字符")
+            merged[sk] = sv
+            _remember_seen_secret(sk, sv)
     return merged if merged else None
 
 
@@ -233,24 +297,73 @@ def scrub_secrets(
     text: str,
     *,
     extra_secrets: Optional[Mapping[str, str]] = None,
+    use_cache_only: bool = False,
 ) -> str:
-    """Replace any active secret value in `text` with a clear `[REDACTED:<KEY>]` placeholder."""
+    """Replace active, previously seen, escaped, and ephemeral secret values with `[REDACTED:<KEY>]`."""
     if not text:
         return text
-    secrets_map = get_enabled_secrets()
+
+    # Map candidate secret literal -> key name
+    candidates: dict[str, str] = {}
+    if use_cache_only:
+        with _cache_lock:
+            active_map = dict(_cached_values) if _cached_values else {}
+    else:
+        active_map = get_enabled_secrets()
+    for name, val in active_map.items():
+        if len(val) >= 6:
+            candidates[val] = name
+
+    with _cache_lock:
+        for val, name in _seen_scrub_values.items():
+            candidates.setdefault(val, name)
+        for tok, label in _ephemeral_scrub_tokens.items():
+            candidates.setdefault(tok, label)
+
     if extra_secrets:
-        secrets_map = {**secrets_map, **{str(k): str(v) for k, v in extra_secrets.items() if v}}
-    if not secrets_map:
+        for k, v in extra_secrets.items():
+            sv = str(v)
+            if len(sv) >= 6:
+                candidates[sv] = str(k)
+
+    if not candidates:
         return text
+
+    # Also match Python repr()-escaped variants (multiline PEM/JSON secrets printed via repr/traceback)
+    expanded: dict[str, str] = dict(candidates)
+    for val, name in candidates.items():
+        escaped = repr(val)[1:-1]
+        if escaped != val and len(escaped) >= 6:
+            expanded.setdefault(escaped, name)
 
     out = text
     # Sort longest values first so substrings never partially mask longer tokens
-    for name, val in sorted(secrets_map.items(), key=lambda kv: len(kv[1]), reverse=True):
-        if len(val) < 6:
-            continue
-        if val in out:
-            out = out.replace(val, f"***[REDACTED:{name}]***")
+    for secret_lit, name in sorted(expanded.items(), key=lambda kv: len(kv[0]), reverse=True):
+        if secret_lit in out:
+            out = out.replace(secret_lit, f"***[REDACTED:{name}]***")
     return out
+
+
+class SecretScrubbingFilter(logging.Filter):
+    """Logging filter that redacts known vault secrets from all stdlib log records."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if getattr(_filter_tls, "active", False):
+            return True
+        _filter_tls.active = True
+        try:
+            rendered = record.getMessage()
+            scrubbed = scrub_secrets(rendered, use_cache_only=True)
+            if scrubbed != rendered:
+                record.msg = scrubbed
+                record.args = ()
+            if record.exc_text:
+                record.exc_text = scrub_secrets(record.exc_text, use_cache_only=True)
+        except Exception:
+            pass
+        finally:
+            _filter_tls.active = False
+        return True
 
 
 def get_vault_status() -> dict[str, Any]:

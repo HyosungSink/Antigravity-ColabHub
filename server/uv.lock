@@ -32,12 +32,17 @@ wheels = [
 
 [[package]]
 name = "antigravity-colabhub"
-version = "1.0.0"
+version = "1.2.0"
 source = { virtual = "." }
 dependencies = [
+    { name = "google-auth" },
+    { name = "google-auth-oauthlib" },
     { name = "google-colab-cli" },
+    { name = "keyring" },
     { name = "mcp" },
+    { name = "nbformat" },
     { name = "requests" },
+    { name = "websocket-client" },
 ]
 
 [package.optional-dependencies]
@@ -48,11 +53,16 @@ dev = [
 
 [package.metadata]
 requires-dist = [
+    { name = "google-auth", specifier = ">=2.29.0" },
+    { name = "google-auth-oauthlib", specifier = ">=1.2.0" },
     { name = "google-colab-cli", specifier = ">=0.8.1,<1.0.0" },
+    { name = "keyring", specifier = ">=25.0.0" },
     { name = "mcp", specifier = ">=1.25.0" },
+    { name = "nbformat", specifier = ">=5.10.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24.0" },
     { name = "requests", specifier = ">=2.31.0" },
+    { name = "websocket-client", specifier = ">=1.8.0" },
 ]
 provides-extras = ["dev"]
 
