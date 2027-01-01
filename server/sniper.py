@@ -42,11 +42,18 @@ from keepalive import append_hub_log
 from settings import (
     MAX_SNIPER_INTERVAL_SEC,
     MIN_SNIPER_INTERVAL_SEC,
+    collect_preferences,
     get_active_account_id,
     list_registered_accounts,
     load_settings,
     resolve_account_id,
     update_settings,
+)
+from sniper_heatmap import (
+    COLD_STREAK_THRESHOLD,
+    get_heatmap_summary,
+    record_sniper_outcome,
+    should_probe_target_in_round,
 )
 
 logger = logging.getLogger("colabhub.sniper")
@@ -269,6 +276,9 @@ class SniperQueueManager:
         self._anti_dup_recoveries: int = 0
         self._scheduled_start_at: str = ""
         self._init_script: str = ""
+        self._card_miss_streak: dict[str, int] = {}
+        self._throttled_cards: list[str] = []
+        self._ineligible_skipped: list[str] = []
         self._interval = 30
         self._attempts = 0
         self._consecutive_429 = 0
@@ -389,6 +399,9 @@ class SniperQueueManager:
             self._min_vram_gb = vram_floor
             self._vram_rejections = 0
             self._anti_dup_recoveries = 0
+            self._card_miss_streak = {}
+            self._throttled_cards = []
+            self._ineligible_skipped = []
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
             self._init_script = clean_init
             self._target = {
@@ -625,17 +638,44 @@ class SniperQueueManager:
             max_retry_after: Optional[int] = None
             rate_limited_accounts: set[str] = set()
             abort_round = False
+            hot_pool_on = bool(collect_preferences(load_settings()).get("hot_pool_focus", True))
+            round_throttled: list[str] = []
+            round_ineligible: list[str] = []
 
             # Strict priority order: try highest-priority hardware across accounts before falling back
             for target in targets:
                 if abort_round:
                     break
                 hw_name = target["accelerator"]
+                hw_key = f"{hw_name}:{'hm' if target['high_mem'] else 'std'}"
+                with self._lock:
+                    cur_streak = int(self._card_miss_streak.get(hw_key, 0))
+                if not should_probe_target_in_round(
+                    cur_streak, attempt_no, len(targets), hot_pool_focus=hot_pool_on
+                ):
+                    round_throttled.append(hw_name)
+                    continue
+
+                target_attempted = False
                 for acct in acct_pool:
                     if stop_ev.is_set():
                         return
                     if acct["id"] in rate_limited_accounts:
                         continue
+
+                    # Optional Public API /v1beta/runtimespecs eligibility pre-check
+                    try:
+                        creds, _cerr, _aid = load_credentials_for_account(acct["id"])
+                        if creds is not None:
+                            _, pub_client = create_colab_client(creds, account_id=acct["id"])
+                            elig = pub_client.is_spec_eligible(hw_name, high_mem=bool(target["high_mem"]))
+                            if elig is False:
+                                round_ineligible.append(f"{hw_name}/{acct['label']}")
+                                continue
+                    except Exception:
+                        pass
+
+                    target_attempted = True
                     with self._lock:
                         if run_id != self._run_id:
                             return
@@ -649,7 +689,10 @@ class SniperQueueManager:
                         session_name=session_name,
                         min_vram_gb=min_vram_gb,
                     )
+                    record_sniper_outcome(hw_name, hit=(sess is not None), source="api")
                     if sess is not None:
+                        with self._lock:
+                            self._card_miss_streak[hw_key] = 0
                         init_meta = self._run_post_acquire_init(init_script, sess, acct["id"])
                         acquired = {
                             "session": sess.name,
@@ -704,6 +747,14 @@ class SniperQueueManager:
                             abort_round = True
                             break
 
+                if target_attempted:
+                    with self._lock:
+                        self._card_miss_streak[hw_key] = int(self._card_miss_streak.get(hw_key, 0)) + 1
+
+            with self._lock:
+                self._throttled_cards = round_throttled
+                self._ineligible_skipped = round_ineligible
+
             err_summary = "; ".join(round_errors[:2]) or "未获得分配"
             with self._lock:
                 if run_id != self._run_id:
@@ -753,5 +804,11 @@ class SniperQueueManager:
                 "status_text": self._status_text,
                 "last_error": self._last_error,
                 "acquired_runtime": dict(self._acquired_runtime) if self._acquired_runtime else None,
+                "hot_pool_focus": bool(collect_preferences(load_settings()).get("hot_pool_focus", True)),
+                "cold_streak_threshold": COLD_STREAK_THRESHOLD,
+                "card_miss_streak": dict(self._card_miss_streak),
+                "throttled_cards": list(self._throttled_cards),
+                "ineligible_skipped": list(self._ineligible_skipped),
+                "heatmap": get_heatmap_summary(),
                 "logs": list(self._logs),
             }

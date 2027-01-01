@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.2.0";
+const EXT_VERSION = "1.3.0";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -294,6 +294,42 @@ async function syncAndRunTick(forceAttempt = false) {
     const attempt = (curRt.attempt || 0) + 1;
     const targetHw = targets[(attempt - 1) % Math.max(1, targets.length)] || "A100";
     const highMem = Boolean(remoteState && remoteState.high_mem);
+
+    // Background-tab WebSocket false-disconnect guard:
+    // Chrome aggressively throttles/detaches WebSockets on background tabs so the toolbar says
+    // "Reconnect" even though a paid GPU runtime is ALREADY alive & billing on Google's backend.
+    if (remoteState && remoteState.backend_has_new_gpu) {
+      let pageProbe = null;
+      try {
+        pageProbe = await sendAttemptWithInjectFallback(tab.id, { type: "COLABHUB_PROBE_STATE" });
+      } catch {}
+      const backendHws = Array.isArray(remoteState.backend_active_hardwares)
+        ? remoteState.backend_active_hardwares
+        : [];
+      const liveGpu = backendHws.find((h) => h && h !== "CPU") || targetHw;
+      if (pageProbe && !pageProbe.connected && (pageProbe.pageHidden || !tab.active || pageProbe.looksDisconnected)) {
+        await setConfig({ enabled: false });
+        await chrome.alarms.clear(ALARM_TICK);
+        await updateRuntime(
+          {
+            state: "connected",
+            awaitingResume: false,
+            attempt,
+            lastMessage: `检测到后台标签页 WebSocket 假断连，后端云端 ${liveGpu} 已在运行，直接通知接管`,
+          },
+          `识别后台假断连：云端 ${liveGpu} 已存活计费，跳过重复抢卡并通知 ColabHub 接管`
+        );
+        try {
+          await callBridge("/api/acquired", "POST", {
+            gpu_hint: liveGpu,
+            ws_detached: true,
+            tab_url: tab.url || "",
+            message: `Background tab WebSocket false-disconnect detected; backend ${liveGpu} is alive`,
+          });
+        } catch {}
+        return;
+      }
+    }
 
     try {
       const reply = await sendAttemptWithInjectFallback(tab.id, {

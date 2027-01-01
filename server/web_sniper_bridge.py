@@ -60,6 +60,7 @@ from sniper import (
     parse_target_chain,
     vram_meets_minimum,
 )
+from sniper_heatmap import record_sniper_outcome
 
 logger = logging.getLogger("colabhub.web_sniper")
 
@@ -263,7 +264,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.2.0"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.3.0"},
                     )
                     return
                 if not bridge.verify_token(tok):
@@ -398,6 +399,11 @@ class WebSniperManager:
         self._ext_target: str = ""
         self._ext_tab_url: str = ""
         self._ext_version: str = ""
+        # Cached backend active runtimes snapshot for background-tab WS false-disconnect detection
+        self._backend_cache_mono: float = 0.0
+        self._backend_active_endpoints: list[str] = []
+        self._backend_active_hardwares: list[str] = []
+        self._backend_has_new_gpu: bool = False
 
         token, port = ensure_bridge_credentials(preferred_port=preferred_port)
         self._bridge = LocalWebBridgeServer(self, token=token, preferred_port=port)
@@ -916,6 +922,10 @@ class WebSniperManager:
                 continue
 
             if adopted is not None:
+                try:
+                    record_sniper_outcome(str(adopted.get("hardware") or "GPU"), hit=True, source="web")
+                except Exception:
+                    pass
                 with self._lock:
                     if run_id != self._run_id:
                         return False
@@ -1029,7 +1039,56 @@ class WebSniperManager:
             "adopting_async": adopting_async,
         }
 
+    def _refresh_backend_runtime_hint(self) -> tuple[list[str], list[str], bool]:
+        """Short-cached backend runtime check so Chrome extension detects background-tab WS false disconnects."""
+        now = time.monotonic()
+        with self._lock:
+            if (now - self._backend_cache_mono) < 8.0:
+                return (
+                    list(self._backend_active_endpoints),
+                    list(self._backend_active_hardwares),
+                    self._backend_has_new_gpu,
+                )
+            aid = self._account_id or get_active_account_id(load_settings()) or ""
+            baseline = set(self._baseline_endpoints)
+            rejected = set(self._rejected_endpoints)
+            watching = self._watching
+        if not aid:
+            return [], [], False
+        try:
+            assignments = self._list_assignments_fn(aid)
+        except Exception:
+            assignments = None
+        if assignments is None:
+            with self._lock:
+                return (
+                    list(self._backend_active_endpoints),
+                    list(self._backend_active_hardwares),
+                    self._backend_has_new_gpu,
+                )
+        eps: list[str] = []
+        hws: list[str] = []
+        has_new_gpu = False
+        for a in assignments:
+            ep = str(getattr(a, "endpoint", "") or "")
+            if not ep:
+                continue
+            acc_obj = getattr(a, "accelerator", None)
+            acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
+            hw = hardware_label(acc_val)
+            eps.append(ep)
+            hws.append(hw)
+            if hw != "CPU" and ep not in rejected and (not watching or ep not in baseline):
+                has_new_gpu = True
+        with self._lock:
+            self._backend_cache_mono = now
+            self._backend_active_endpoints = eps
+            self._backend_active_hardwares = hws
+            self._backend_has_new_gpu = has_new_gpu
+        return eps, hws, has_new_gpu
+
     def get_extension_state(self) -> dict[str, Any]:
+        eps, hws, has_new_gpu = self._refresh_backend_runtime_hint()
         with self._lock:
             return {
                 "ok": True,
@@ -1043,6 +1102,9 @@ class WebSniperManager:
                 "interval_seconds": self._extension_interval,
                 "scheduled_start_at": self._scheduled_start_at,
                 "acquired": bool(self._acquired_in_watch and self._adopted_runtime is not None),
+                "backend_active_count": len(eps),
+                "backend_active_hardwares": hws,
+                "backend_has_new_gpu": has_new_gpu,
             }
 
     def on_extension_heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
@@ -1069,6 +1131,11 @@ class WebSniperManager:
                 self._ext_version = ver
             if self._watching and msg and not self._paused_human:
                 self._status_text = f"Chrome 扩展运行中（{st}）：{msg}"
+        if st == "sniping" and target and attempt > 0:
+            try:
+                record_sniper_outcome(target, hit=False, source="web")
+            except Exception:
+                pass
         return self.get_extension_state()
 
     def on_extension_acquired(self, payload: dict[str, Any]) -> dict[str, Any]:

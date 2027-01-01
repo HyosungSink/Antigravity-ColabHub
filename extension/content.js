@@ -194,25 +194,105 @@
     return { connected: false, isCpu: false, gpuHint: "" };
   }
 
+  function findRuntimeMenuButton() {
+    const byId = queryAllDeep("#runtime-menu-button, [id='runtime-menu-button'], colab-menu-button[id*='runtime']").find(
+      (el) => isVisible(el)
+    );
+    if (byId) return byId;
+    const menuBtns = queryAllDeep("colab-menu-button, .goog-menu-button, [role='menubar'] [role='menuitem']");
+    for (const btn of menuBtns) {
+      if (!isVisible(btn)) continue;
+      const txt = getDeepText(btn).trim();
+      if (/^(代码执行程序|程式碼執行階段|執行階段|Runtime|运行时|ランタイム|런타임)$/i.test(txt)) {
+        return btn;
+      }
+    }
+    return null;
+  }
+
+  async function tryExpandCollapsedHeader() {
+    const toggles = queryAllDeep(
+      "#toggle-header-button, [id*='toggle-header'], [aria-label*='Toggle header' i], [aria-label*='切换标题'], [aria-label*='切換標題'], [title*='Toggle header' i]"
+    );
+    const toggle = toggles.find((el) => isVisible(el));
+    if (!toggle) return false;
+    toggle.click();
+    await sleep(450);
+    return Boolean(findRuntimeMenuButton());
+  }
+
+  function findConnectDropdownButton() {
+    const host =
+      document.querySelector("colab-connect-button") ||
+      document.querySelector("#top-toolbar colab-connect-button");
+    if (!host) return null;
+    const candidates = queryAllDeep(
+      "button, colab-toolbar-button, md-icon-button, [role='button']",
+      host
+    ).filter((el) => isVisible(el));
+    const byAria = candidates.find((el) => {
+      const label = [
+        el.getAttribute("aria-label") || "",
+        el.getAttribute("title") || "",
+        el.id || "",
+      ]
+        .join(" ")
+        .trim();
+      return (
+        /connect-dropdown|additional\s+connection|其他连接选项|其他連線選項|その他の接続オプション|추가\s*연결\s*옵션|dropdown|下拉/i.test(
+          label
+        ) || el.getAttribute("aria-haspopup") === "menu"
+      );
+    });
+    if (byAria) return byAria;
+    // Rightmost button inside colab-connect-button is normally the dropdown arrow when >=2 buttons exist.
+    return candidates.length >= 2 ? candidates[candidates.length - 1] : null;
+  }
+
+  async function clickChangeRuntimeMenuItem() {
+    const menuItems = queryAllDeep('[role="menuitem"], .goog-menuitem, md-menu-item, mwc-list-item');
+    for (const item of menuItems) {
+      if (!isVisible(item)) continue;
+      const txt = getDeepText(item).toLowerCase();
+      if (
+        txt.includes("change runtime type") ||
+        txt.includes("更改运行时类型") ||
+        txt.includes("變更執行階段類型") ||
+        txt.includes("ランタイムのタイプを変更") ||
+        txt.includes("런타임 유형 변경")
+      ) {
+        item.click();
+        await sleep(450);
+        return true;
+      }
+    }
+    return false;
+  }
+
   async function openChangeRuntimeDialog() {
-    const runtimeMenu = document.querySelector("#runtime-menu-button");
+    // Path 1: Standard top menu bar #runtime-menu-button (auto-expands collapsed header if hidden)
+    let runtimeMenu = findRuntimeMenuButton();
+    if (!runtimeMenu) {
+      await tryExpandCollapsedHeader();
+      runtimeMenu = findRuntimeMenuButton();
+    }
     if (runtimeMenu && isVisible(runtimeMenu)) {
       runtimeMenu.click();
       await sleep(350);
-      const menuItems = queryAllDeep('[role="menuitem"], .goog-menuitem');
-      for (const item of menuItems) {
-        if (!isVisible(item)) continue;
-        const txt = getDeepText(item).toLowerCase();
-        if (
-          txt.includes("change runtime type") ||
-          txt.includes("更改运行时类型") ||
-          txt.includes("變更執行階段類型") ||
-          txt.includes("ランタイムのタイプを変更")
-        ) {
-          item.click();
-          await sleep(450);
-          return true;
-        }
+      if (await clickChangeRuntimeMenuItem()) {
+        return true;
+      }
+      document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+      await sleep(180);
+    }
+
+    // Path 2: Collapsed top-bar fallback -> top-right colab-connect-button dropdown arrow
+    const dropdownBtn = findConnectDropdownButton();
+    if (dropdownBtn && isVisible(dropdownBtn)) {
+      dropdownBtn.click();
+      await sleep(350);
+      if (await clickChangeRuntimeMenuItem()) {
+        return true;
       }
       document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
     }
@@ -465,7 +545,32 @@
     };
   }
 
+  function probePageState() {
+    const conn = isRuntimeConnected();
+    const txt = getConnectWidgetText().toLowerCase();
+    const looksDisconnected =
+      !conn.connected &&
+      !conn.connecting &&
+      (txt.includes("reconnect") || txt.includes("重新连接") || txt.includes("重新連線") || txt.includes("connect") || txt.includes("连接"));
+    return {
+      connected: conn.connected,
+      connecting: Boolean(conn.connecting),
+      isCpu: Boolean(conn.isCpu),
+      gpuHint: conn.gpuHint || "",
+      pageHidden: document.visibilityState === "hidden",
+      looksDisconnected,
+    };
+  }
+
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
+    if (msg && msg.type === "COLABHUB_PROBE_STATE") {
+      try {
+        sendResponse({ ok: true, ...probePageState() });
+      } catch (err) {
+        sendResponse({ ok: false, error: err?.message || String(err) });
+      }
+      return false;
+    }
     if (msg && msg.type === "COLABHUB_RUN_ATTEMPT") {
       runAttempt(msg.target, Boolean(msg.highMem))
         .then((res) => sendResponse(res))
