@@ -2,7 +2,7 @@
   "name": "colabhub",
   "displayName": "ColabHub",
   "description": "All-in-one native macOS Google Colab workbench for Antigravity: official google-colab-cli OAuth + Keychain multi-account, real-time CU/VRAM/region/idle telemetry, 3-tier dynamic pricing, direct streaming console/files/Drive mount, 4-min background keep-alive, 15-300s GPU sniper with 429 backoff, zero-dep no-TUN proxy engine, and one-click SHA-256 hot updates.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "HyosungSink",
     "url": "https://github.com/HyosungSink"
