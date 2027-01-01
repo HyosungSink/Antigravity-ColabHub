@@ -40,6 +40,8 @@ DEFAULT_SNIPER_INTERVAL_SEC = 30
 MIN_SNIPER_INTERVAL_SEC = 15
 MAX_SNIPER_INTERVAL_SEC = 300
 DEFAULT_PROXY_BYPASS = "localhost,127.0.0.1,::1"
+DEFAULT_KEEP_DEST_DIR = "/content/drive/MyDrive/colabhub_keep"
+MAX_COST_LIMIT_CU = 100000.0
 
 ACCOUNT_SCOPED_KEYS = (
     "billing_day",
@@ -402,6 +404,19 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
     else:
         sniper_interval_sec = DEFAULT_SNIPER_INTERVAL_SEC
 
+    raw_bal_floor = settings.get("balance_floor_cu")
+    balance_floor_cu = (
+        round(float(raw_bal_floor), 2)
+        if isinstance(raw_bal_floor, (int, float)) and 0.0 <= float(raw_bal_floor) <= MAX_COST_LIMIT_CU
+        else 0.0
+    )
+    raw_spend_cap = settings.get("default_spending_cap_cu")
+    default_spending_cap_cu = (
+        round(float(raw_spend_cap), 2)
+        if isinstance(raw_spend_cap, (int, float)) and 0.0 <= float(raw_spend_cap) <= MAX_COST_LIMIT_CU
+        else 0.0
+    )
+
     proxy_cfg = collect_proxy_config(settings)
 
     return {
@@ -412,6 +427,11 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
         "keep_alive_enabled": keep_alive_enabled,
         "idle_alert_minutes": idle_alert_minutes,
         "low_balance_threshold": low_balance_threshold,
+        "balance_floor_cu": balance_floor_cu,
+        "default_spending_cap_cu": default_spending_cap_cu,
+        "default_keep_paths": str(settings.get("default_keep_paths") or "").strip(),
+        "default_keep_dest_dir": str(settings.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR).strip()
+        or DEFAULT_KEEP_DEST_DIR,
         "console_history_limit": console_history_limit,
         "sniper_interval_sec": sniper_interval_sec,
         "sniper_accelerator": str(settings.get("sniper_accelerator") or "L4").strip().upper() or "L4",

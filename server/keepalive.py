@@ -284,6 +284,14 @@ class KeepAliveManager:
         self._active_runtimes = 0
         self._recent_events: list[dict[str, Any]] = []
         self._telemetry_cache: dict[str, dict[str, Any]] = {}
+        self._cost_breaker_hook: Optional[Callable[[str, Any, list[Any]], None]] = None
+
+    def set_cost_breaker_hook(
+        self, hook: Optional[Callable[[str, Any, list[Any]], None]]
+    ) -> None:
+        """Register callback invoked per account during sweeps to enforce Spending Cap / Balance Floor."""
+        with self._lock:
+            self._cost_breaker_hook = hook
 
     def is_enabled(self) -> bool:
         return bool(collect_preferences(load_settings()).get("keep_alive_enabled", True))
@@ -316,11 +324,27 @@ class KeepAliveManager:
         if self._stop_event.wait(20.0):
             return
         while not self._stop_event.is_set():
-            if self.is_enabled():
+            keep_on = self.is_enabled()
+            has_cost_guard = False
+            try:
+                s_now = load_settings()
+                prefs_now = collect_preferences(s_now)
+                pols_now = s_now.get("watchdog_policies") or {}
+                has_cost_guard = bool(
+                    float(prefs_now.get("balance_floor_cu") or 0.0) > 0
+                    or float(prefs_now.get("default_spending_cap_cu") or 0.0) > 0
+                    or (isinstance(pols_now, dict) and any(
+                        isinstance(v, dict) and v.get("enabled") for v in pols_now.values()
+                    ))
+                )
+            except Exception:
+                has_cost_guard = False
+
+            if keep_on or has_cost_guard:
                 try:
-                    self.run_sweep(reason="timer")
+                    self.run_sweep(reason="timer" if keep_on else "watchdog", skip_keepalive=not keep_on)
                 except Exception as exc:
-                    logger.debug("Keep-alive timer sweep error: %s", exc)
+                    logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
             if self._stop_event.wait(float(self._interval)):
                 break
 
@@ -340,7 +364,7 @@ class KeepAliveManager:
             del self._recent_events[MAX_RECENT_EVENTS:]
 
     def run_sweep(
-        self, *, reason: str = "manual", account: str = ""
+        self, *, reason: str = "manual", account: str = "", skip_keepalive: bool = False
     ) -> dict[str, Any]:
         with self._lock:
             if self._sweeping:
@@ -380,25 +404,32 @@ class KeepAliveManager:
                         client, creds=creds, account_id=aid, max_retries=1, total_budget=10.0
                     )
                     total_runtimes += len(assignments)
-                    for a in assignments:
-                        res = self._ping_fn(
-                            a.runtime_proxy_info.url,
-                            a.runtime_proxy_info.token,
-                            a.endpoint,
-                            account_id=aid,
-                        )
-                        touched.append({"account": aid, **res})
-                        if res.get("ok"):
-                            with self._lock:
-                                self._telemetry_cache[a.endpoint] = {
-                                    "jupyter_status": res.get("jupyter_status"),
-                                    "resources": res.get("resources"),
-                                    "last_activity": res.get("last_activity"),
-                                    "ws": res.get("ws"),
-                                    "updated_at": datetime.now(timezone.utc).isoformat(),
-                                }
-                        else:
-                            errors.append(f"{a.endpoint}: {res.get('error')}")
+                    if not skip_keepalive:
+                        for a in assignments:
+                            res = self._ping_fn(
+                                a.runtime_proxy_info.url,
+                                a.runtime_proxy_info.token,
+                                a.endpoint,
+                                account_id=aid,
+                            )
+                            touched.append({"account": aid, **res})
+                            if res.get("ok"):
+                                with self._lock:
+                                    self._telemetry_cache[a.endpoint] = {
+                                        "jupyter_status": res.get("jupyter_status"),
+                                        "resources": res.get("resources"),
+                                        "last_activity": res.get("last_activity"),
+                                        "ws": res.get("ws"),
+                                        "updated_at": datetime.now(timezone.utc).isoformat(),
+                                    }
+                            else:
+                                errors.append(f"{a.endpoint}: {res.get('error')}")
+                    hook = self._cost_breaker_hook
+                    if hook is not None and assignments:
+                        try:
+                            hook(aid, creds, assignments)
+                        except Exception as h_exc:
+                            logger.debug("Watchdog cost breaker hook error for %s: %s", aid, h_exc)
                 except Exception as exc:
                     errors.append(f"{acc['label'] or acc['email']}: {exc}")
 

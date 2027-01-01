@@ -1,0 +1,910 @@
+"""Cloud-side VM auto-stop watchdog & local cost hard circuit breaker (P0-1).
+
+Provides a complete closed-loop safety net alongside the 4-minute keep-alive daemon:
+1. Cloud-side VM watchdog (`/tmp/colabhub_watchdog/watchdog.py` + `state.json`):
+   - Runs detached on the Colab VM itself, continuing to enforce deadlines and idle
+     auto-shutdown even if Antigravity closes or the Mac sleeps.
+   - Supports scheduled max lifetime with one-click `+2h` extension (`extend_runtime`).
+   - Supports idle auto-shutdown by checking active detached jobs (`/tmp/colabhub_jobs/*/pid`),
+     detached job ETA grace windows, and real GPU utilization (`nvidia-smi`), so active
+     training is never killed while forgotten idle GPUs self-terminate.
+   - Runs a pre-shutdown artifact sync guard (`keep_paths` -> `keep_dest_dir`, e.g. mounted
+     Google Drive) before shutting down so checkpoints are preserved.
+2. Local cost hard circuit breaker:
+   - Enforces per-runtime Spending Cap (`spending_cap_cu`) and account Balance Floor
+     (`balance_floor_cu`) during background sweeps and status checks, automatically
+     syncing `keep_paths` and stopping paid runtimes when a hard limit is breached.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import subprocess
+import sys
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Optional
+
+from keepalive import append_hub_log
+from settings import (
+    DEFAULT_KEEP_DEST_DIR,
+    collect_preferences,
+    load_settings,
+    normalize_account_id,
+    update_settings,
+)
+
+logger = logging.getLogger("colabhub.watchdog")
+
+MAX_WATCHDOG_EVENTS = 30
+_SAFE_REMOTE_PATH_RE = re.compile(r"^/[A-Za-z0-9_./@-]+$")
+
+# Self-contained pure-stdlib Python daemon deployed directly onto the Colab VM.
+VM_WATCHDOG_SCRIPT = r'''#!/usr/bin/env python3
+"""Antigravity-ColabHub cloud-side auto-stop watchdog (survives client disconnect/sleep)."""
+import json
+import os
+import shutil
+import signal
+import subprocess
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+BASE_DIR = Path("/tmp/colabhub_watchdog")
+STATE_PATH = BASE_DIR / "state.json"
+LOG_PATH = BASE_DIR / "watchdog.log"
+PID_PATH = BASE_DIR / "pid"
+TRIGGERED_PATH = BASE_DIR / "triggered.json"
+JOBS_DIR = Path("/tmp/colabhub_jobs")
+
+
+def log(msg: str) -> None:
+    ts = datetime.now(timezone.utc).isoformat()
+    try:
+        with LOG_PATH.open("a", encoding="utf-8") as fh:
+            fh.write(f"[{ts}] {msg}\n")
+    except OSError:
+        pass
+
+
+def load_state() -> dict:
+    try:
+        return json.loads(STATE_PATH.read_text(encoding="utf-8"))
+    except Exception:
+        return {}
+
+
+def has_active_detached_job(now: float) -> bool:
+    if not JOBS_DIR.is_dir():
+        return False
+    for job_dir in JOBS_DIR.iterdir():
+        if not job_dir.is_dir():
+            continue
+        pid_file = job_dir / "pid"
+        if pid_file.is_file():
+            try:
+                pid = int(pid_file.read_text(encoding="utf-8").strip())
+                os.kill(pid, 0)
+                return True
+            except Exception:
+                pass
+        eta_file = job_dir / "eta_until"
+        if eta_file.is_file():
+            try:
+                eta_ts = float(eta_file.read_text(encoding="utf-8").strip())
+                if eta_ts > now and not (job_dir / "exit_code").is_file():
+                    return True
+            except Exception:
+                pass
+    return False
+
+
+def max_gpu_utilization() -> int:
+    try:
+        proc = subprocess.run(
+            ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+        if proc.returncode != 0:
+            return 0
+        vals = []
+        for line in (proc.stdout or "").splitlines():
+            s = line.strip()
+            if s.isdigit():
+                vals.append(int(s))
+        return max(vals) if vals else 0
+    except Exception:
+        return 0
+
+
+def sync_keep_paths(state: dict) -> list[str]:
+    keep_paths = state.get("keep_paths") or []
+    dest_root = str(state.get("keep_dest_dir") or "/content/drive/MyDrive/colabhub_keep").strip()
+    if not keep_paths or not dest_root:
+        return []
+    dest_parent = Path(dest_root).parent
+    if dest_root.startswith("/content/drive") and not Path("/content/drive/MyDrive").exists():
+        log("Keep Plan skipped: /content/drive/MyDrive is not mounted")
+        return []
+    if not dest_parent.exists():
+        try:
+            dest_parent.mkdir(parents=True, exist_ok=True)
+        except OSError as exc:
+            log(f"Keep Plan failed creating parent {dest_parent}: {exc}")
+            return []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    sess_name = str(state.get("session") or "runtime").replace("/", "_")
+    target_dir = Path(dest_root) / f"{sess_name}_{stamp}"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError as exc:
+        log(f"Keep Plan failed creating target dir {target_dir}: {exc}")
+        return []
+    synced = []
+    for raw_p in keep_paths:
+        src = Path(str(raw_p).strip())
+        if not src.exists():
+            log(f"Keep Plan path missing: {src}")
+            continue
+        dst = target_dir / src.name
+        try:
+            if shutil.which("rsync"):
+                subprocess.run(["rsync", "-a", str(src), str(target_dir) + "/"], timeout=180, check=False)
+            elif src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+            synced.append(str(src))
+            log(f"Keep Plan synced {src} -> {target_dir}")
+        except Exception as exc:
+            log(f"Keep Plan error syncing {src}: {exc}")
+    return synced
+
+
+def trigger_self_destruct(reason: str, state: dict) -> None:
+    log(f"TRIGGERING AUTO-STOP: reason={reason}")
+    synced = sync_keep_paths(state)
+    try:
+        TRIGGERED_PATH.write_text(
+            json.dumps(
+                {
+                    "reason": reason,
+                    "triggered_at": datetime.now(timezone.utc).isoformat(),
+                    "synced_paths": synced,
+                },
+                ensure_ascii=False,
+            ),
+            encoding="utf-8",
+        )
+    except OSError:
+        pass
+    # Attempt graceful Colab runtime termination so CCU billing halts even offline
+    try:
+        subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "from google.colab import runtime; runtime.unassign()",
+            ],
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        pass
+    time.sleep(2)
+    try:
+        os.kill(1, signal.SIGTERM)
+    except Exception:
+        pass
+    time.sleep(3)
+    try:
+        os.kill(1, signal.SIGKILL)
+    except Exception:
+        pass
+    sys.exit(0)
+
+
+def main() -> None:
+    BASE_DIR.mkdir(parents=True, exist_ok=True)
+    PID_PATH.write_text(str(os.getpid()), encoding="utf-8")
+    log(f"ColabHub VM watchdog started (pid={os.getpid()})")
+    last_active = time.time()
+
+    while True:
+        state = load_state()
+        if not state or not state.get("enabled", True):
+            log("Watchdog disabled in state.json; exiting cleanly.")
+            break
+
+        now = time.time()
+        deadline = float(state.get("deadline_epoch") or 0)
+        if deadline > 0 and now >= deadline:
+            trigger_self_destruct("max_runtime_deadline", state)
+            return
+
+        idle_stop_min = int(state.get("idle_stop_minutes") or 0)
+        if idle_stop_min > 0:
+            gpu_thresh = int(state.get("gpu_idle_threshold_pct") or 5)
+            busy = has_active_detached_job(now) or (max_gpu_utilization() >= gpu_thresh)
+            if busy:
+                last_active = now
+            elif (now - last_active) >= idle_stop_min * 60:
+                trigger_self_destruct(f"idle_timeout_{idle_stop_min}m", state)
+                return
+
+        time.sleep(30)
+
+
+if __name__ == "__main__":
+    main()
+'''
+
+
+def _send_macos_notification(title: str, body: str) -> None:
+    if sys.platform != "darwin":
+        return
+    try:
+        safe_title = title.replace("\\", "\\\\").replace('"', '\\"')
+        safe_body = body.replace("\\", "\\\\").replace('"', '\\"')
+        subprocess.Popen(
+            [
+                "osascript",
+                "-e",
+                f'display notification "{safe_body}" with title "{safe_title}" sound name "Basso"',
+            ],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception:
+        pass
+
+
+def normalize_keep_paths(raw: Any) -> list[str]:
+    """Validate and normalize remote keep_paths list (CSV string or list[str])."""
+    if not raw:
+        return []
+    items = re.split(r"[,;\n]+", raw) if isinstance(raw, str) else list(raw)
+    out: list[str] = []
+    seen: set[str] = set()
+    for it in items:
+        p = str(it or "").strip().replace("\\", "/")
+        if not p:
+            continue
+        if not p.startswith("/"):
+            p = f"/content/{p.lstrip('./')}"
+        p = re.sub(r"/{2,}", "/", p).rstrip("/") or "/"
+        if ".." in p.split("/") or not _SAFE_REMOTE_PATH_RE.match(p):
+            raise ValueError(f"非法的远端同步路径：{it}")
+        if p not in seen:
+            seen.add(p)
+            out.append(p)
+    return out
+
+
+def normalize_keep_dest_dir(raw: str = "") -> str:
+    p = (raw or DEFAULT_KEEP_DEST_DIR).strip().replace("\\", "/")
+    if not p:
+        return DEFAULT_KEEP_DEST_DIR
+    if not p.startswith("/"):
+        p = f"/content/{p.lstrip('./')}"
+    p = re.sub(r"/{2,}", "/", p).rstrip("/") or DEFAULT_KEEP_DEST_DIR
+    if ".." in p.split("/") or not _SAFE_REMOTE_PATH_RE.match(p):
+        raise ValueError(f"非法的同步目标目录：{raw}")
+    return p
+
+
+def build_deploy_watchdog_code(state_payload: dict[str, Any]) -> str:
+    """Build safe Python snippet to deploy/update and start the detached VM watchdog."""
+    script_b64 = base64.b64encode(VM_WATCHDOG_SCRIPT.encode("utf-8")).decode("ascii")
+    state_b64 = base64.b64encode(
+        json.dumps(state_payload, ensure_ascii=False, indent=2).encode("utf-8")
+    ).decode("ascii")
+    return f"""
+import base64, json, os, signal, subprocess, sys
+from pathlib import Path
+
+_wd_dir = Path("/tmp/colabhub_watchdog")
+_wd_dir.mkdir(parents=True, exist_ok=True)
+_script = _wd_dir / "watchdog.py"
+_state = _wd_dir / "state.json"
+_pid_f = _wd_dir / "pid"
+_log_f = _wd_dir / "watchdog.log"
+
+_script.write_bytes(base64.b64decode("{script_b64}"))
+_state_tmp = _wd_dir / "state.json.tmp"
+_state_tmp.write_bytes(base64.b64decode("{state_b64}"))
+os.replace(_state_tmp, _state)
+
+_alive_pid = None
+if _pid_f.is_file():
+    try:
+        _p = int(_pid_f.read_text(encoding="utf-8").strip())
+        os.kill(_p, 0)
+        _alive_pid = _p
+    except Exception:
+        _alive_pid = None
+
+_enabled = bool(json.loads(_state.read_text(encoding="utf-8")).get("enabled", True))
+if _enabled and _alive_pid is None:
+    _fh = open(_log_f, "a", encoding="utf-8")
+    _proc = subprocess.Popen(
+        [sys.executable, str(_script)],
+        stdin=subprocess.DEVNULL,
+        stdout=_fh,
+        stderr=_fh,
+        start_new_session=True,
+        close_fds=True,
+    )
+    _alive_pid = _proc.pid
+elif (not _enabled) and _alive_pid is not None:
+    try:
+        os.kill(_alive_pid, signal.SIGTERM)
+    except Exception:
+        pass
+    _alive_pid = None
+
+print("__COLABHUB_WD__=" + json.dumps({{"ok": True, "enabled": _enabled, "pid": _alive_pid}}))
+"""
+
+
+def build_keep_plan_sync_code(keep_paths: list[str], keep_dest_dir: str, session_name: str) -> str:
+    """Build a quick VM snippet to run Keep Plan artifact sync before local-initiated stop."""
+    payload_b64 = base64.b64encode(
+        json.dumps(
+            {"keep_paths": keep_paths, "keep_dest_dir": keep_dest_dir, "session": session_name},
+            ensure_ascii=False,
+        ).encode("utf-8")
+    ).decode("ascii")
+    return f"""
+import base64, json, shutil, subprocess
+from datetime import datetime, timezone
+from pathlib import Path
+
+_cfg = json.loads(base64.b64decode("{payload_b64}").decode("utf-8"))
+_paths = _cfg.get("keep_paths") or []
+_dest = str(_cfg.get("keep_dest_dir") or "/content/drive/MyDrive/colabhub_keep")
+_synced = []
+_errors = []
+if _paths and (not _dest.startswith("/content/drive") or Path("/content/drive/MyDrive").exists()):
+    _stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    _sess = str(_cfg.get("session") or "runtime").replace("/", "_")
+    _target = Path(_dest) / f"{{_sess}}_{{_stamp}}"
+    _target.mkdir(parents=True, exist_ok=True)
+    for _rp in _paths:
+        _src = Path(str(_rp))
+        if not _src.exists():
+            continue
+        try:
+            if shutil.which("rsync"):
+                subprocess.run(["rsync", "-a", str(_src), str(_target) + "/"], timeout=120, check=False)
+            elif _src.is_dir():
+                shutil.copytree(_src, _target / _src.name, dirs_exist_ok=True)
+            else:
+                shutil.copy2(_src, _target / _src.name)
+            _synced.append(str(_src))
+        except Exception as _e:
+            _errors.append(f"{{_src}}: {{_e}}")
+print("__COLABHUB_SYNC__=" + json.dumps({{"synced": _synced, "errors": _errors}}))
+"""
+
+
+class WatchdogManager:
+    """Manages per-runtime VM watchdogs and local CU Spending Cap / Balance Floor circuit breakers."""
+
+    def __init__(
+        self,
+        engine: Any,
+        *,
+        notify_fn: Callable[[str, str], None] = _send_macos_notification,
+    ) -> None:
+        self._engine = engine
+        self._notify_fn = notify_fn
+        self._lock = threading.RLock()
+        self._events: list[dict[str, Any]] = []
+        # Track first-seen timestamp & starting balance per active endpoint for Spending Cap math
+        self._runtime_baselines: dict[str, dict[str, Any]] = {}
+        self._tripped_endpoints: set[str] = set()
+
+    def _record_event(self, message: str, level: str = "info") -> None:
+        ev = {
+            "time": datetime.now(timezone.utc).isoformat(),
+            "level": level,
+            "message": message,
+        }
+        with self._lock:
+            self._events.insert(0, ev)
+            del self._events[MAX_WATCHDOG_EVENTS:]
+        append_hub_log(level, "watchdog", message)
+
+    def _load_policies(self) -> dict[str, dict[str, Any]]:
+        raw = load_settings().get("watchdog_policies")
+        return dict(raw) if isinstance(raw, dict) else {}
+
+    def _save_policy(self, endpoint: str, policy: Optional[dict[str, Any]]) -> None:
+        def _mut(s: dict[str, Any]) -> None:
+            pols = s.get("watchdog_policies")
+            if not isinstance(pols, dict):
+                pols = {}
+                s["watchdog_policies"] = pols
+            if policy is None:
+                pols.pop(endpoint, None)
+            else:
+                pols[endpoint] = policy
+
+        update_settings(_mut)
+
+    def clear_endpoint(self, endpoint: str) -> None:
+        ep = (endpoint or "").strip()
+        if not ep:
+            return
+        with self._lock:
+            self._runtime_baselines.pop(ep, None)
+            self._tripped_endpoints.discard(ep)
+        try:
+            self._save_policy(ep, None)
+        except OSError:
+            pass
+
+    def _deploy_policy_to_vm(
+        self,
+        session_state: Any,
+        policy: dict[str, Any],
+        *,
+        account: str = "",
+    ) -> dict[str, Any]:
+        code = build_deploy_watchdog_code(policy)
+        raw_outputs = self._engine._execute_on_session(
+            session_state,
+            code,
+            label="watchdog-deploy",
+            timeout=30.0,
+            account=account,
+        )
+        text = "".join(
+            str(o.get("text") or "")
+            for o in (raw_outputs or [])
+            if o.get("output_type") == "stream"
+        )
+        m = re.search(r"__COLABHUB_WD__=(\{.*\})", text)
+        if m:
+            try:
+                return json.loads(m.group(1))
+            except ValueError:
+                pass
+        return {"ok": True, "enabled": bool(policy.get("enabled", True)), "pid": None}
+
+    def configure(
+        self,
+        *,
+        session: str = "",
+        account: str = "",
+        max_runtime_minutes: Optional[int] = None,
+        idle_stop_minutes: Optional[int] = None,
+        spending_cap_cu: Optional[float] = None,
+        balance_floor_cu: Optional[float] = None,
+        keep_paths: Any = None,
+        keep_dest_dir: Optional[str] = None,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Configure cloud-side VM watchdog and/or account cost circuit breakers."""
+        now = now_ts if now_ts is not None else time.time()
+
+        # Update global/account balance floor if provided
+        if balance_floor_cu is not None:
+            floor_val = round(max(0.0, min(100000.0, float(balance_floor_cu))), 2)
+
+            def _mut_floor(s: dict[str, Any]) -> None:
+                s["balance_floor_cu"] = floor_val
+
+            update_settings(_mut_floor)
+            self._record_event(
+                f"账户余额熔断底线已设为 {floor_val:.2f} CU"
+                if floor_val > 0
+                else "账户余额熔断底线已关闭",
+                "info",
+            )
+
+        has_runtime_cfg = any(
+            v is not None
+            for v in (max_runtime_minutes, idle_stop_minutes, spending_cap_cu, keep_paths, keep_dest_dir)
+        )
+        if not has_runtime_cfg and not (session or "").strip():
+            return {"ok": True, **self.get_status()}
+
+        s, _ = self._engine.resolve_or_create_session(
+            session=session, auto_create=False, account=account
+        )
+        existing = self._load_policies().get(s.endpoint) or {}
+        prefs = collect_preferences(load_settings())
+
+        max_min = (
+            max(0, min(1440, int(max_runtime_minutes)))
+            if max_runtime_minutes is not None
+            else int(existing.get("max_runtime_minutes") or 0)
+        )
+        idle_min = (
+            max(0, min(720, int(idle_stop_minutes)))
+            if idle_stop_minutes is not None
+            else int(existing.get("idle_stop_minutes") or 0)
+        )
+        cap_cu = (
+            round(max(0.0, min(100000.0, float(spending_cap_cu))), 2)
+            if spending_cap_cu is not None
+            else float(existing.get("spending_cap_cu") or 0.0)
+        )
+        paths = (
+            normalize_keep_paths(keep_paths)
+            if keep_paths is not None
+            else list(existing.get("keep_paths") or normalize_keep_paths(prefs.get("default_keep_paths")))
+        )
+        dest_dir = (
+            normalize_keep_dest_dir(keep_dest_dir)
+            if keep_dest_dir is not None
+            else str(existing.get("keep_dest_dir") or prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
+        )
+
+        deadline_epoch = (now + max_min * 60.0) if max_min > 0 else 0.0
+        enabled = bool(max_min > 0 or idle_min > 0 or cap_cu > 0)
+
+        policy: dict[str, Any] = {
+            "endpoint": s.endpoint,
+            "session": s.name,
+            "account_id": normalize_account_id(account),
+            "enabled": enabled,
+            "max_runtime_minutes": max_min,
+            "deadline_epoch": deadline_epoch,
+            "deadline_iso": (
+                datetime.fromtimestamp(deadline_epoch, tz=timezone.utc).isoformat()
+                if deadline_epoch > 0
+                else ""
+            ),
+            "idle_stop_minutes": idle_min,
+            "gpu_idle_threshold_pct": 5,
+            "spending_cap_cu": cap_cu,
+            "keep_paths": paths,
+            "keep_dest_dir": dest_dir,
+            "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+        }
+
+        vm_result = {"ok": True, "enabled": enabled, "pid": None}
+        if max_min > 0 or idle_min > 0 or existing.get("vm_pid"):
+            vm_result = self._deploy_policy_to_vm(s, policy, account=account)
+            policy["vm_pid"] = vm_result.get("pid")
+
+        self._save_policy(s.endpoint, policy if enabled else None)
+        with self._lock:
+            self._tripped_endpoints.discard(s.endpoint)
+            if s.endpoint not in self._runtime_baselines:
+                self._runtime_baselines[s.endpoint] = {
+                    "started_ts": now,
+                    "start_balance": None,
+                    "last_ts": now,
+                    "estimated_spent_cu": 0.0,
+                }
+
+        parts = []
+        if max_min > 0:
+            parts.append(f"定时关机 {max_min}m")
+        if idle_min > 0:
+            parts.append(f"闲置 {idle_min}m 自动停机")
+        if cap_cu > 0:
+            parts.append(f"消费上限 {cap_cu:.2f} CU")
+        if paths:
+            parts.append(f"停机前同步 {len(paths)} 项产物")
+        summary = " · ".join(parts) if parts else "已关闭看门狗"
+        self._record_event(f"[{s.name}] 看门狗已更新：{summary}", "info")
+
+        return {
+            "ok": True,
+            "session": s.name,
+            "endpoint": s.endpoint,
+            "policy": self._format_policy_view(policy, now=now),
+            "vm": vm_result,
+            **self.get_status(now_ts=now),
+        }
+
+    def extend(
+        self,
+        *,
+        session: str = "",
+        account: str = "",
+        extend_hours: float = 2.0,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """One-click extend scheduled VM shutdown deadline (default +2h)."""
+        now = now_ts if now_ts is not None else time.time()
+        hrs = max(0.25, min(24.0, float(extend_hours or 2.0)))
+        s, _ = self._engine.resolve_or_create_session(
+            session=session, auto_create=False, account=account
+        )
+        existing = self._load_policies().get(s.endpoint) or {}
+        base_epoch = max(now, float(existing.get("deadline_epoch") or now))
+        new_deadline = base_epoch + hrs * 3600.0
+        remaining_min = max(1, int(round((new_deadline - now) / 60.0)))
+
+        policy = {
+            **existing,
+            "endpoint": s.endpoint,
+            "session": s.name,
+            "account_id": normalize_account_id(account) or str(existing.get("account_id") or ""),
+            "enabled": True,
+            "max_runtime_minutes": remaining_min,
+            "deadline_epoch": new_deadline,
+            "deadline_iso": datetime.fromtimestamp(new_deadline, tz=timezone.utc).isoformat(),
+            "idle_stop_minutes": int(existing.get("idle_stop_minutes") or 0),
+            "gpu_idle_threshold_pct": int(existing.get("gpu_idle_threshold_pct") or 5),
+            "spending_cap_cu": float(existing.get("spending_cap_cu") or 0.0),
+            "keep_paths": list(existing.get("keep_paths") or []),
+            "keep_dest_dir": str(existing.get("keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
+        }
+        vm_result = self._deploy_policy_to_vm(s, policy, account=account)
+        policy["vm_pid"] = vm_result.get("pid")
+        self._save_policy(s.endpoint, policy)
+
+        self._record_event(
+            f"[{s.name}] 看门狗定时关机已延长 +{hrs:g}h（新剩余 {remaining_min} 分钟）",
+            "info",
+        )
+        return {
+            "ok": True,
+            "session": s.name,
+            "endpoint": s.endpoint,
+            "extended_hours": hrs,
+            "policy": self._format_policy_view(policy, now=now),
+            "vm": vm_result,
+            **self.get_status(now_ts=now),
+        }
+
+    def disable(
+        self,
+        *,
+        session: str = "",
+        account: str = "",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Disable and cleanly stop the cloud VM watchdog for a runtime."""
+        now = now_ts if now_ts is not None else time.time()
+        s, _ = self._engine.resolve_or_create_session(
+            session=session, auto_create=False, account=account
+        )
+        off_policy = {
+            "endpoint": s.endpoint,
+            "session": s.name,
+            "enabled": False,
+            "deadline_epoch": 0.0,
+            "idle_stop_minutes": 0,
+            "spending_cap_cu": 0.0,
+            "keep_paths": [],
+            "keep_dest_dir": DEFAULT_KEEP_DEST_DIR,
+        }
+        vm_result = {"ok": True, "enabled": False, "pid": None}
+        try:
+            vm_result = self._deploy_policy_to_vm(s, off_policy, account=account)
+        except Exception as exc:
+            logger.debug("Best-effort VM watchdog disable failed for %s: %s", s.endpoint, exc)
+        self._save_policy(s.endpoint, None)
+        self._record_event(f"[{s.name}] 已关闭自动停机看门狗", "info")
+        return {
+            "ok": True,
+            "session": s.name,
+            "endpoint": s.endpoint,
+            "vm": vm_result,
+            **self.get_status(now_ts=now),
+        }
+
+    def _run_keep_plan_best_effort(
+        self,
+        endpoint: str,
+        session_name: str,
+        keep_paths: list[str],
+        keep_dest_dir: str,
+        account_id: str,
+    ) -> list[str]:
+        if not keep_paths:
+            return []
+        try:
+            s, _ = self._engine.resolve_or_create_session(
+                session=session_name or endpoint, auto_create=False, account=account_id
+            )
+            code = build_keep_plan_sync_code(keep_paths, keep_dest_dir, s.name)
+            outs = self._engine._execute_on_session(
+                s, code, label="keep-plan-sync", timeout=90.0, account=account_id
+            )
+            text = "".join(
+                str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+            )
+            m = re.search(r"__COLABHUB_SYNC__=(\{.*\})", text)
+            if m:
+                data = json.loads(m.group(1))
+                return list(data.get("synced") or [])
+        except Exception as exc:
+            logger.warning("Keep Plan pre-stop sync failed for %s: %s", endpoint, exc)
+        return []
+
+    def evaluate_cost_breakers(
+        self,
+        assignments_data: list[dict[str, Any]],
+        usage_data: Optional[dict[str, Any]],
+        *,
+        account_id: str = "",
+        now_ts: Optional[float] = None,
+        stop_fn: Optional[Callable[[str, str], Any]] = None,
+    ) -> dict[str, Any]:
+        """Annotate assignments with watchdog status & enforce Spending Cap / Balance Floor hard stops."""
+        now = now_ts if now_ts is not None else time.time()
+        settings = load_settings()
+        prefs = collect_preferences(settings)
+        policies = self._load_policies()
+        balance_floor = float(prefs.get("balance_floor_cu") or 0.0)
+        default_cap = float(prefs.get("default_spending_cap_cu") or 0.0)
+        default_keep_paths = normalize_keep_paths(prefs.get("default_keep_paths") or "")
+        default_keep_dest = str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
+
+        balance = usage_data.get("balance") if isinstance(usage_data, dict) else None
+        has_balance = isinstance(balance, (int, float))
+        balance_val = float(balance) if has_balance else None
+
+        active_eps = {str(a.get("endpoint") or "") for a in assignments_data}
+        with self._lock:
+            for ep in list(self._runtime_baselines.keys()):
+                if ep not in active_eps:
+                    self._runtime_baselines.pop(ep, None)
+                    self._tripped_endpoints.discard(ep)
+
+        triggered: list[dict[str, Any]] = []
+        do_stop = stop_fn or (lambda ep, aid: self._engine.stop_runtime(ep, account=aid))
+
+        for a in assignments_data:
+            ep = str(a.get("endpoint") or "")
+            if not ep:
+                continue
+            hw = str(a.get("hardware") or "CPU")
+            sess_name = str(a.get("name") or ep)
+            rate_hr = a.get("rate_hourly")
+            rate_f = float(rate_hr) if isinstance(rate_hr, (int, float)) and rate_hr > 0 else 0.0
+            pol = policies.get(ep)
+
+            with self._lock:
+                base = self._runtime_baselines.get(ep)
+                if base is None:
+                    base = {
+                        "started_ts": now,
+                        "start_balance": balance_val,
+                        "last_ts": now,
+                        "estimated_spent_cu": 0.0,
+                    }
+                    self._runtime_baselines[ep] = base
+                else:
+                    if base.get("start_balance") is None and balance_val is not None:
+                        base["start_balance"] = balance_val
+                    dt_hr = max(0.0, (now - float(base.get("last_ts") or now)) / 3600.0)
+                    base["estimated_spent_cu"] = float(base.get("estimated_spent_cu") or 0.0) + dt_hr * rate_f
+                    base["last_ts"] = now
+
+                est_spent = float(base["estimated_spent_cu"])
+                if (
+                    len(assignments_data) == 1
+                    and balance_val is not None
+                    and base.get("start_balance") is not None
+                ):
+                    actual_drop = max(0.0, float(base["start_balance"]) - balance_val)
+                    spent_cu = round(max(est_spent, actual_drop), 3)
+                else:
+                    spent_cu = round(est_spent, 3)
+
+            eff_cap = float((pol or {}).get("spending_cap_cu") or 0.0) or default_cap
+            keep_paths = list((pol or {}).get("keep_paths") or default_keep_paths)
+            keep_dest = str((pol or {}).get("keep_dest_dir") or default_keep_dest)
+
+            wd_view = self._format_policy_view(pol, now=now) if pol else None
+            if wd_view is None and (eff_cap > 0 or balance_floor > 0):
+                wd_view = {
+                    "enabled": True,
+                    "endpoint": ep,
+                    "session": sess_name,
+                    "max_runtime_minutes": 0,
+                    "remaining_minutes": None,
+                    "deadline_iso": "",
+                    "idle_stop_minutes": 0,
+                    "spending_cap_cu": eff_cap,
+                    "keep_paths": keep_paths,
+                    "keep_dest_dir": keep_dest,
+                }
+            if wd_view is not None:
+                wd_view["session_spent_cu"] = spent_cu
+            a["watchdog"] = wd_view
+
+            # Check hard stop triggers (only once per endpoint)
+            with self._lock:
+                already_tripped = ep in self._tripped_endpoints
+
+            if already_tripped:
+                continue
+
+            reason = ""
+            # 1. Local belt-and-suspenders check for expired max_runtime_deadline
+            deadline_ep = float((pol or {}).get("deadline_epoch") or 0.0)
+            if pol and pol.get("enabled") and deadline_ep > 0 and now >= deadline_ep:
+                reason = f"已到达定时关机截止时间（{pol.get('max_runtime_minutes')} 分钟）"
+            # 2. Per-runtime Spending Cap hard breaker
+            elif eff_cap > 0 and spent_cu >= eff_cap:
+                reason = f"触发单次会话消费上限熔断（已消耗 {spent_cu:.2f} CU ≥ 上限 {eff_cap:.2f} CU）"
+            # 3. Account Balance Floor hard breaker (stops paid GPU/TPU runtimes)
+            elif balance_floor > 0 and balance_val is not None and balance_val <= balance_floor and hw != "CPU":
+                reason = f"触发账户余额底线硬熔断（余额 {balance_val:.2f} CU ≤ 底线 {balance_floor:.2f} CU）"
+
+            if reason:
+                with self._lock:
+                    self._tripped_endpoints.add(ep)
+                synced = self._run_keep_plan_best_effort(ep, sess_name, keep_paths, keep_dest, account_id)
+                try:
+                    do_stop(ep, account_id)
+                    sync_note = f"（已提前同步 {len(synced)} 项产物）" if synced else ""
+                    msg = f"[{sess_name}/{hw}] {reason}，已自动停机止损{sync_note}"
+                    self._record_event(msg, "warn")
+                    self._notify_fn("ColabHub 自动停机止损", msg)
+                    self._save_policy(ep, None)
+                    triggered.append(
+                        {"endpoint": ep, "session": sess_name, "reason": reason, "synced_paths": synced, "stopped": True}
+                    )
+                except Exception as exc:
+                    err_msg = f"[{sess_name}/{hw}] {reason}，自动停机执行失败：{exc}"
+                    self._record_event(err_msg, "error")
+                    with self._lock:
+                        self._tripped_endpoints.discard(ep)
+                    triggered.append(
+                        {"endpoint": ep, "session": sess_name, "reason": reason, "stopped": False, "error": str(exc)}
+                    )
+
+        return {
+            "balance_floor_cu": balance_floor,
+            "default_spending_cap_cu": default_cap,
+            "triggered": triggered,
+        }
+
+    def _format_policy_view(self, pol: dict[str, Any], *, now: float) -> dict[str, Any]:
+        deadline_ep = float(pol.get("deadline_epoch") or 0.0)
+        rem_min = max(0, int((deadline_ep - now) // 60)) if deadline_ep > 0 else None
+        return {
+            "enabled": bool(pol.get("enabled", False)),
+            "endpoint": str(pol.get("endpoint") or ""),
+            "session": str(pol.get("session") or ""),
+            "max_runtime_minutes": int(pol.get("max_runtime_minutes") or 0),
+            "remaining_minutes": rem_min,
+            "deadline_iso": str(pol.get("deadline_iso") or ""),
+            "idle_stop_minutes": int(pol.get("idle_stop_minutes") or 0),
+            "spending_cap_cu": float(pol.get("spending_cap_cu") or 0.0),
+            "keep_paths": list(pol.get("keep_paths") or []),
+            "keep_dest_dir": str(pol.get("keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "vm_pid": pol.get("vm_pid"),
+        }
+
+    def get_status(self, *, now_ts: Optional[float] = None) -> dict[str, Any]:
+        now = now_ts if now_ts is not None else time.time()
+        prefs = collect_preferences(load_settings())
+        policies = self._load_policies()
+        active_views = {
+            ep: self._format_policy_view(p, now=now)
+            for ep, p in policies.items()
+            if isinstance(p, dict) and p.get("enabled")
+        }
+        with self._lock:
+            events = list(self._events[:15])
+        return {
+            "balance_floor_cu": float(prefs.get("balance_floor_cu") or 0.0),
+            "default_spending_cap_cu": float(prefs.get("default_spending_cap_cu") or 0.0),
+            "default_keep_paths": str(prefs.get("default_keep_paths") or ""),
+            "default_keep_dest_dir": str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "policies": active_views,
+            "recent_events": events,
+        }
