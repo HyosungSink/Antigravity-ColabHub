@@ -4,8 +4,8 @@
 
 ```text
 Antigravity Host
- ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 39 个工具)
- └── AI Agent (32 个模型可见工具，无法访问 app_* 内部工具)
+ ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 43 个工具)
+ └── AI Agent (34 个模型可见工具，无法访问 app_* 内部工具)
         │ MCP JSON-RPC (stdio)
         ▼
  supervisor.py (保持 stdio 连接，按需重启 server.py)
@@ -32,22 +32,27 @@ server/
 ├── supervisor.py         stdio 监督进程，支持热重载 server.py
 ├── daemon.py             独立后台守护进程（单实例文件锁 + 空闲自动退出）
 ├── server.py             MCP 工具注册与状态聚合入口
-├── auth_adapter.py       OAuth 流程与系统钥匙串多账号存储
-├── secrets_vault.py      系统钥匙串环境变量管理、内存注入与输出脱敏
+├── auth_adapter.py       OAuth 流程与 macOS Keychain 多账号存储
+├── secrets_vault.py      macOS Keychain 环境变量管理、内存注入与输出脱敏
+├── public_api.py         官方 Colab Public API (v1beta/runtimes) 异步 :wait 客户端
+├── quota_project.py      免 gcloud 自动创建免费 GCP 配额项目与 API 启用
+├── gpu_leases.py         多 Agent GPU 租约锁与 1–4 卡分片协调
 ├── proxy_tunnel.py       标准库 HTTP/HTTPS/SOCKS5/WebSocket 转发与备用代理切换
 ├── proxy_detect.py       系统代理、TUN 路由与本地端口探测
-├── watchdog.py           云端自动关机脚本部署、费用上限检查与停机前备份
+├── watchdog.py           云端自动关机脚本部署、静默时段、60 秒预警与停机前备份
 ├── cu_ledger.py          历史 CU 消耗记录与活跃/闲置拆分
 ├── detached_jobs.py      云端后台任务管理与本地正则日志解析
 ├── web_sniper_bridge.py  浏览器抢卡自动接管、Webhook 与 Chrome 扩展本地桥接
-├── sniper.py             后台轮询抢卡、显存检查、超时对账与 429 退避
+├── sniper.py             后台轮询抢卡、动态热池、显存检查、超时对账与 429 退避
+├── sniper_heatmap.py     近 7 天按卡型 × 24h 放货命中热力统计
 ├── ssh_bridge.py         OpenSSH ProxyCommand 桥接与 Ed25519 密钥管理
 ├── ssh_tunnel.py         ControlMaster 管理与本地端口转发
+├── terminal_pty.py       内嵌 xterm.js 交互式 SSH 终端的本地 PTY 管理器
 ├── drive_mount.py        Google Drive 挂载与 FUSE 异常重挂
 ├── keepalive.py          4 分钟后台保活调度
 ├── runtime_manager.py    实例创建、接管、硬件探测与内核管理
 ├── kernel_executor.py    同步 Python/Bash/Notebook 执行
-├── file_transfer.py      文件与目录上传下载
+├── file_transfer.py      文件与目录上传下载（大文件自动走 ControlMaster SSH rsync）
 ├── pricing.py            实测/远端/内置三层费率目录
 ├── renewal.py            90 天过期时间估算
 ├── alerts.py             闲置与低余额提示
@@ -60,8 +65,8 @@ docs/                     VitePress 在线文档
 
 ## 安全设计要点
 
-- **前端/模型工具隔离**：涉及 OAuth 授权、用户密钥、代理配置与更新安装的 6 个 `app_*` 工具设置了 `visibility: ["app"]`，不会暴露给模型。
-- **凭据不落明文**：OAuth Token 和用户自定义环境变量保存在系统钥匙串；远端执行时只注入进程内存，并在返回输出和写日志前替换已知明文。
+- **前端/模型工具隔离**：涉及 OAuth 授权、用户密钥、代理配置、内嵌终端、文件编辑与更新安装的 9 个 `app_*` 工具设置了 `visibility: ["app"]`，不会暴露给模型。
+- **凭据不落明文**：OAuth Token 和用户自定义环境变量保存在 macOS Keychain；远端执行时只注入进程内存，并在返回输出和写日志前替换已知明文。
 - **本地服务隔离**：回环代理和网页抢卡桥接都只绑定 `127.0.0.1`。回环代理要求每次请求的 Basic 认证令牌，网页桥接校验随机 Token 并限制 CORS 来源为浏览器扩展与 `colab.research.google.com`。
 - **更新校验**：插件更新只允许下载 GitHub 官方域名下的发布包，校验 `SHA256SUMS`、检查压缩包内路径穿越，并在检测到 Git 未提交修改时拒绝覆盖。
 - **原子写入**：持久化 JSON 文件都先写临时文件再 `fsync` + `os.replace`，避免中途退出写坏配置。

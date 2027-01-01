@@ -65,3 +65,23 @@ ssh colabhub-<session>
 ```
 
 如果之前外部终端异常断开导致云端残留了 `sshd` 会话并报 `HTTP 429`，在 `colab_ssh_config` 或 `colab_port_forward` 里传入 `force=True`，会先清理远端残留进程再重新建立连接。
+
+## 内嵌 `xterm.js` 交互式 SSH 终端
+
+在面板的「控制台与终端」标签页或实例卡片点击「SSH 终端」，可以直接在侧边栏打开基于 `xterm.js` 与本机 PTY（[server/terminal_pty.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/terminal_pty.py)）的真终端：
+
+- 复用同一条 `ControlMaster` SSH 连接，不额外占用连接额度，也自动沿用免 TUN 代理；
+- 支持完整 VT100 / 256 色终端交互，可直接运行 `nvtop`、`htop`、`tmux`、`vim` 等全屏 TUI 程序；
+- 自动适配侧边栏尺寸缩放，支持 `Ctrl+C`、清屏、切换标签暂停轮询以及重连时回放缓冲输出。
+
+## ControlMaster SSH `rsync` 断点续传
+
+`colab_upload_file` 与 `colab_download_file` 会在传输大文件（默认超过 `rsync_threshold_mb = 16 MB`）或整个目录时，自动复用 `ControlMaster` SSH 隧道切换为 `rsync --partial --inplace`（带压缩与断点续传），也可以通过参数 `use_rsync=True` / `False` 显式控制：
+
+```text
+# 上传大数据集目录（自动走 SSH rsync）
+colab_upload_file(local_path="/Users/you/datasets/imagenet_subset", remote_path="/content/data", use_rsync=True)
+
+# 拉回大型 Checkpoint 权重文件
+colab_download_file(remote_path="/content/checkpoints/model.safetensors", local_path="~/Downloads", use_rsync=True)
+```

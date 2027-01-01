@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.3.0";
+const EXT_VERSION = "1.3.1";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -20,18 +20,25 @@ const DEFAULT_CONFIG = {
 const DEFAULT_RUNTIME = {
   connectedToBridge: false,
   remoteWatching: false,
+  remoteControlled: false,
+  userStoppedManually: false,
+  autoOpenedAt: 0,
   remoteTargets: [],
   pausedHuman: false,
   pausedReason: "",
   awaitingResume: false,
   state: "idle",
   attempt: 0,
-  lastMessage: "等待配置本地 Bridge 地址与 Token",
+  currentTarget: "",
+  tabUrl: "",
+  lastMessage: "等待一键配对本地 Bridge（在 ColabHub 面板点击开始网页抢卡即可自动配对）",
   lastUpdatedAt: "",
   logs: [],
 };
 
 let tickInFlight = false;
+let runGeneration = 0;
+let pendingImmediateTick = false;
 
 async function getConfig() {
   const data = await chrome.storage.local.get(["config"]);
@@ -127,6 +134,56 @@ async function findColabTab() {
   return preferred.find((t) => t.active) || preferred[0] || null;
 }
 
+async function waitForTabComplete(tabId, timeoutMs = 12000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const t = await chrome.tabs.get(tabId);
+      if (t && t.status === "complete" && isNotebookColabUrl(t.url)) {
+        await new Promise((r) => setTimeout(r, 1500));
+        return t;
+      }
+    } catch {
+      return null;
+    }
+    await new Promise((r) => setTimeout(r, 400));
+  }
+  try {
+    return await chrome.tabs.get(tabId);
+  } catch {
+    return null;
+  }
+}
+
+async function ensureNotebookColabTab() {
+  const existing = await findColabTab();
+  if (existing && typeof existing.id === "number" && isNotebookColabUrl(existing.url)) {
+    return existing;
+  }
+  const rt = await getRuntime();
+  const now = Date.now();
+  // Avoid spawning multiple tabs if we just auto-opened one within the last 90 seconds
+  if (rt.autoOpenedAt && now - Number(rt.autoOpenedAt) < 90000) {
+    return existing;
+  }
+  try {
+    await updateRuntime(
+      { autoOpenedAt: now, state: "opening_tab", lastMessage: "正在 Chrome 自动打开新的 Colab 笔记本页..." },
+      "未检测到已打开的 Colab 笔记本页，自动新建 Colab 笔记本标签页"
+    );
+    const created = await chrome.tabs.create({
+      url: "https://colab.research.google.com/#create=true",
+      active: false,
+    });
+    if (!created || typeof created.id !== "number") {
+      return existing;
+    }
+    return (await waitForTabComplete(created.id, 12000)) || created;
+  } catch {
+    return existing;
+  }
+}
+
 async function sendAttemptWithInjectFallback(tabId, payload) {
   try {
     return await chrome.tabs.sendMessage(tabId, payload);
@@ -174,35 +231,95 @@ async function runIdleHeartbeat() {
       pausedHuman: Boolean(remoteState.paused_human),
       pausedReason: remoteState.paused_reason || "",
     });
+    // Remote stop from Antigravity dashboard
+    if (cfg.enabled && rt.remoteControlled && !remoteState.watching) {
+      runGeneration += 1;
+      pendingImmediateTick = false;
+      await setConfig({ enabled: false });
+      await chrome.alarms.clear(ALARM_TICK);
+      await updateRuntime(
+        {
+          remoteControlled: false,
+          state: "idle",
+          currentTarget: "",
+          tabUrl: "",
+          lastMessage: "ColabHub 面板已停止监听，扩展已同步停止",
+        },
+        "收到 ColabHub 面板停止信号，自动停止网页抢卡"
+      );
+      return;
+    }
+    // Remote auto-start from Antigravity dashboard when user clicked Start there
+    if (
+      remoteState.watching &&
+      !cfg.enabled &&
+      !remoteState.paused_human &&
+      !remoteState.acquired &&
+      !rt.userStoppedManually
+    ) {
+      runGeneration += 1;
+      await setConfig({ enabled: true });
+      await scheduleNextAlarm(remoteState.interval_seconds || cfg.intervalSec);
+      await updateRuntime(
+        {
+          remoteControlled: true,
+          awaitingResume: false,
+          pausedHuman: false,
+          state: "sniping",
+          attempt: 0,
+          autoOpenedAt: 0,
+          lastMessage: "收到 ColabHub 面板开抢信号，自动启动网页抢卡",
+        },
+        "检测到 ColabHub 面板启动监听，自动开始网页抢卡"
+      );
+      void syncAndRunTick(true);
+      return;
+    }
+    if (!remoteState.watching && rt.userStoppedManually) {
+      await updateRuntime({ userStoppedManually: false });
+    }
     // If paused awaiting human verification and user clicked "Resume" in Antigravity, auto-resume!
     if (rt.awaitingResume && !remoteState.paused_human && remoteState.watching) {
+      runGeneration += 1;
       await setConfig({ enabled: true });
+      await scheduleNextAlarm(cfg.intervalSec);
       await updateRuntime(
-        { awaitingResume: false, pausedHuman: false, state: "sniping", lastMessage: "已收到 Antigravity 恢复信号，继续网页抢卡" },
+        { awaitingResume: false, pausedHuman: false, remoteControlled: true, state: "sniping", lastMessage: "已收到 Antigravity 恢复信号，继续网页抢卡" },
         "收到 Antigravity 验证完成信号，自动恢复抢卡"
       );
       void syncAndRunTick(true);
       return;
     }
-    await callBridge("/api/heartbeat", "POST", {
+    const hbPayload = {
       state: cfg.enabled ? "sniping" : (rt.pausedHuman ? "paused_human" : "idle"),
       attempt: rt.attempt || 0,
       extension_version: EXT_VERSION,
       message: rt.lastMessage || (cfg.enabled ? "运行中" : "已连接（待机）"),
-    });
+    };
+    if (cfg.enabled) {
+      if (rt.currentTarget) hbPayload.current_target = rt.currentTarget;
+      if (rt.tabUrl) hbPayload.tab_url = rt.tabUrl;
+    }
+    await callBridge("/api/heartbeat", "POST", hbPayload);
   } catch {
     await updateRuntime({ connectedToBridge: false });
   }
 }
 
 async function syncAndRunTick(forceAttempt = false) {
-  if (tickInFlight) return;
+  if (tickInFlight) {
+    if (forceAttempt) pendingImmediateTick = true;
+    return;
+  }
   tickInFlight = true;
+  const myGen = runGeneration;
+  const isStale = () => myGen !== runGeneration;
   try {
     let cfg = await getConfig();
     let remoteState = null;
     try {
       remoteState = await callBridge("/api/state", "GET");
+      if (isStale()) return;
       await updateRuntime({
         connectedToBridge: true,
         remoteWatching: Boolean(remoteState.watching),
@@ -211,6 +328,7 @@ async function syncAndRunTick(forceAttempt = false) {
         pausedReason: remoteState.paused_reason || "",
       });
     } catch (err) {
+      if (isStale()) return;
       await updateRuntime(
         { connectedToBridge: false, lastMessage: `未连接 ColabHub: ${err.message}` },
         forceAttempt ? `连接 ColabHub 失败: ${err.message}` : ""
@@ -218,10 +336,13 @@ async function syncAndRunTick(forceAttempt = false) {
       if (!cfg.enabled) return;
     }
 
+    if (isStale()) return;
     // Re-check enabled flag in case STOP_SNIPER arrived during bridge fetch
     cfg = await getConfig();
     if (!cfg.enabled) {
-      await chrome.alarms.clear(ALARM_TICK);
+      if (myGen === runGeneration) {
+        await chrome.alarms.clear(ALARM_TICK);
+      }
       return;
     }
 
@@ -236,7 +357,7 @@ async function syncAndRunTick(forceAttempt = false) {
         "检测到人工验证暂停状态，等待验证完成"
       );
       // Keep polling every 30s so resuming from Antigravity wakes the extension automatically
-      await scheduleNextAlarm(30);
+      if (!isStale()) await scheduleNextAlarm(30);
       return;
     }
 
@@ -249,22 +370,56 @@ async function syncAndRunTick(forceAttempt = false) {
           state: "scheduled",
           lastMessage: `等待预约开抢时间（约 ${remSec}s 后开始）`,
         });
-        await scheduleNextAlarm(Math.min(300, Math.max(MIN_INTERVAL_SEC, remSec)));
+        if (!isStale()) {
+          await scheduleNextAlarm(Math.min(300, Math.max(MIN_INTERVAL_SEC, remSec)));
+        }
         return;
       }
     }
 
     if (remoteState && remoteState.acquired) {
+      if (isStale()) return;
       await setConfig({ enabled: false });
-      await chrome.alarms.clear(ALARM_TICK);
+      if (myGen === runGeneration) {
+        await chrome.alarms.clear(ALARM_TICK);
+      }
       await updateRuntime(
-        { state: "connected", awaitingResume: false, lastMessage: "ColabHub 已完成实例接管，自动停止抢卡" },
+        {
+          remoteControlled: false,
+          state: "connected",
+          currentTarget: "",
+          tabUrl: "",
+          awaitingResume: false,
+          lastMessage: "ColabHub 已完成实例接管，自动停止抢卡",
+        },
         "ColabHub 已接管目标算力，停止后续轮询"
       );
       return;
     }
 
-    const tab = await findColabTab();
+    // If started remotely from ColabHub dashboard and the user clicked Stop there, stop synchronously!
+    const rtNow = await getRuntime();
+    if (remoteState && !remoteState.watching && rtNow.remoteControlled) {
+      if (isStale()) return;
+      await setConfig({ enabled: false });
+      if (myGen === runGeneration) {
+        await chrome.alarms.clear(ALARM_TICK);
+      }
+      await updateRuntime(
+        {
+          remoteControlled: false,
+          state: "idle",
+          currentTarget: "",
+          tabUrl: "",
+          lastMessage: "ColabHub 面板已停止监听，扩展已同步停止",
+        },
+        "收到 ColabHub 面板停止信号，停止抢卡"
+      );
+      return;
+    }
+
+    const tab = await ensureNotebookColabTab();
+    if (isStale()) return;
     if (!tab || typeof tab.id !== "number") {
       // Check if user's active tab is stuck on Google login page
       let loginHint = "未找到已打开的 colab.research.google.com 笔记本标签页";
@@ -278,7 +433,7 @@ async function syncAndRunTick(forceAttempt = false) {
         { state: "waiting_tab", lastMessage: loginHint },
         "请先在 Chrome 打开一个已登录的 Colab 笔记本页面"
       );
-      await scheduleNextAlarm(cfg.intervalSec);
+      if (!isStale()) await scheduleNextAlarm(cfg.intervalSec);
       return;
     }
 
@@ -291,28 +446,48 @@ async function syncAndRunTick(forceAttempt = false) {
             .filter(Boolean);
 
     const curRt = await getRuntime();
-    const attempt = (curRt.attempt || 0) + 1;
+    const prevAttempt = curRt.attempt || 0;
+    const attempt = prevAttempt + 1;
     const targetHw = targets[(attempt - 1) % Math.max(1, targets.length)] || "A100";
     const highMem = Boolean(remoteState && remoteState.high_mem);
 
     // Background-tab WebSocket false-disconnect guard:
-    // Chrome aggressively throttles/detaches WebSockets on background tabs so the toolbar says
-    // "Reconnect" even though a paid GPU runtime is ALREADY alive & billing on Google's backend.
-    if (remoteState && remoteState.backend_has_new_gpu) {
+    // Only trigger when the bridge is actively watching and confirmed a newly allocated matching GPU.
+    if (remoteState && remoteState.watching && remoteState.backend_has_new_gpu) {
       let pageProbe = null;
       try {
-        pageProbe = await sendAttemptWithInjectFallback(tab.id, { type: "COLABHUB_PROBE_STATE" });
+        pageProbe = await sendAttemptWithInjectFallback(tab.id, {
+          type: "COLABHUB_PROBE_STATE",
+          attempt: prevAttempt,
+        });
       } catch {}
+      if (isStale()) return;
+      const newHws = Array.isArray(remoteState.backend_new_hardwares)
+        ? remoteState.backend_new_hardwares
+        : [];
       const backendHws = Array.isArray(remoteState.backend_active_hardwares)
         ? remoteState.backend_active_hardwares
         : [];
-      const liveGpu = backendHws.find((h) => h && h !== "CPU") || targetHw;
-      if (pageProbe && !pageProbe.connected && (pageProbe.pageHidden || !tab.active || pageProbe.looksDisconnected)) {
+      const liveGpu =
+        newHws.find((h) => h && h !== "CPU") ||
+        backendHws.find((h) => h && h !== "CPU") ||
+        targetHw;
+      const isFalseDisconnect = Boolean(
+        pageProbe &&
+          !pageProbe.connected &&
+          !pageProbe.connecting &&
+          (pageProbe.looksDisconnected || ((pageProbe.pageHidden || !tab.active) && prevAttempt > 0))
+      );
+      if (isFalseDisconnect) {
         await setConfig({ enabled: false });
-        await chrome.alarms.clear(ALARM_TICK);
+        if (myGen === runGeneration) {
+          await chrome.alarms.clear(ALARM_TICK);
+        }
         await updateRuntime(
           {
             state: "connected",
+            currentTarget: "",
+            tabUrl: "",
             awaitingResume: false,
             attempt,
             lastMessage: `检测到后台标签页 WebSocket 假断连，后端云端 ${liveGpu} 已在运行，直接通知接管`,
@@ -339,10 +514,13 @@ async function syncAndRunTick(forceAttempt = false) {
         attempt,
       });
 
+      if (isStale()) return;
       // Re-check enabled flag after async content-script work so STOP_SNIPER is never resurrected
       const latestCfg = await getConfig();
       if (!latestCfg.enabled) {
-        await chrome.alarms.clear(ALARM_TICK);
+        if (myGen === runGeneration) {
+          await chrome.alarms.clear(ALARM_TICK);
+        }
         return;
       }
 
@@ -352,13 +530,17 @@ async function syncAndRunTick(forceAttempt = false) {
 
       if (reply.status === "paused_human") {
         await setConfig({ enabled: false });
-        await chrome.alarms.clear(ALARM_TICK);
+        if (myGen === runGeneration) {
+          await chrome.alarms.clear(ALARM_TICK);
+        }
         await updateRuntime(
           {
             state: "paused_human",
             pausedHuman: true,
             awaitingResume: true,
             pausedReason: reply.reason || "captcha_or_login",
+            currentTarget: targetHw,
+            tabUrl: tab.url || "",
             lastMessage: reply.message || "检测到登录或人机验证，已自动暂停",
           },
           `安全暂停：${reply.message || reply.reason}`
@@ -382,10 +564,14 @@ async function syncAndRunTick(forceAttempt = false) {
 
       if (reply.status === "connected") {
         await setConfig({ enabled: false });
-        await chrome.alarms.clear(ALARM_TICK);
+        if (myGen === runGeneration) {
+          await chrome.alarms.clear(ALARM_TICK);
+        }
         await updateRuntime(
           {
             state: "connected",
+            currentTarget: "",
+            tabUrl: "",
             awaitingResume: false,
             attempt,
             lastMessage: reply.message || "网页端已连上算力，已通知 ColabHub 自动接管",
@@ -411,42 +597,71 @@ async function syncAndRunTick(forceAttempt = false) {
           state: "sniping",
           awaitingResume: false,
           attempt,
+          currentTarget: targetHw,
+          tabUrl: tab.url || "",
           lastMessage: reply.message || `第 ${attempt} 轮尝试 ${targetHw}`,
         },
         `第 ${attempt} 轮 (${targetHw}): ${reply.message || reply.status}`
       );
       try {
-        await callBridge("/api/heartbeat", "POST", {
+        const replyStatusLower = String(reply.status || "").toLowerCase();
+        const isExplicitMiss =
+          reply.outcome === "miss" ||
+          ["no_gpu", "failed", "unavailable", "miss"].includes(replyStatusLower);
+        const hbBody = {
           state: "sniping",
           attempt,
           current_target: targetHw,
           tab_url: tab.url || "",
           extension_version: EXT_VERSION,
           message: reply.message || `第 ${attempt} 轮尝试 ${targetHw}`,
-        });
+        };
+        if (isExplicitMiss) {
+          hbBody.outcome = "miss";
+        }
+        await callBridge("/api/heartbeat", "POST", hbBody);
       } catch {}
-      await scheduleNextAlarm(nextSec);
+      if (!isStale()) await scheduleNextAlarm(nextSec);
     } catch (err) {
+      if (isStale()) return;
       const latestCfg = await getConfig();
       await updateRuntime(
-        { state: "error", attempt, lastMessage: `页面通信失败: ${err.message}` },
+        {
+          state: "error",
+          attempt,
+          currentTarget: targetHw,
+          tabUrl: tab.url || "",
+          lastMessage: `页面通信失败: ${err.message}`,
+        },
         `页面通信失败: ${err.message}`
       );
-      if (latestCfg.enabled) {
+      if (latestCfg.enabled && !isStale()) {
         await scheduleNextAlarm(latestCfg.intervalSec);
       }
     }
   } finally {
     tickInFlight = false;
+    if (pendingImmediateTick) {
+      pendingImmediateTick = false;
+      void syncAndRunTick(true);
+    }
+  }
+}
+
+async function restoreAlarmsOnWake() {
+  await ensureIdleHeartbeatAlarm();
+  const cfg = await getConfig();
+  if (cfg.enabled) {
+    await scheduleNextAlarm(cfg.intervalSec);
   }
 }
 
 chrome.runtime.onStartup.addListener(() => {
-  void ensureIdleHeartbeatAlarm();
+  void restoreAlarmsOnWake();
 });
 
 chrome.runtime.onInstalled.addListener(() => {
-  void ensureIdleHeartbeatAlarm();
+  void restoreAlarmsOnWake();
 });
 
 chrome.alarms.onAlarm.addListener((alarm) => {
@@ -458,13 +673,111 @@ chrome.alarms.onAlarm.addListener((alarm) => {
 });
 
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
-  // Strictly allow messages only from this extension's own popup/pages (never content scripts or external senders)
-  if (!sender || sender.id !== chrome.runtime.id || sender.tab) {
+  const isPairContentScript = Boolean(
+    msg &&
+      msg.type === "AUTO_PAIR" &&
+      sender &&
+      sender.id === chrome.runtime.id &&
+      sender.tab &&
+      /^http:\/\/127\.0\.0\.1(?::\d{1,5})?\/pair(?:$|[?#])/.test(String(sender.tab.url || ""))
+  );
+  // Strictly allow messages only from this extension's own popup/pages (or loopback /pair content script for AUTO_PAIR)
+  if (!isPairContentScript && (!sender || sender.id !== chrome.runtime.id || sender.tab)) {
     sendResponse({ ok: false, error: "Unauthorized sender" });
     return false;
   }
   (async () => {
     try {
+      if (isPairContentScript) {
+        const cleanedUrl = normalizeBridgeUrl(msg.bridgeUrl);
+        const nonce = String(msg.nonce || "").trim();
+        if (!nonce) {
+          sendResponse({ ok: false, error: "Missing pairing nonce" });
+          return;
+        }
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), 5000);
+        let pairRes;
+        try {
+          const r = await fetch(`${cleanedUrl}/api/pair`, {
+            method: "POST",
+            headers: {
+              "Content-Type": "application/json",
+              "X-ColabHub-Extension": "1",
+            },
+            body: JSON.stringify({ nonce, extension_version: EXT_VERSION }),
+            signal: controller.signal,
+          });
+          pairRes = await r.json().catch(() => ({}));
+          if (!r.ok || !pairRes.ok || !pairRes.bridge_token) {
+            throw new Error(pairRes.error || `HTTP ${r.status}`);
+          }
+        } finally {
+          clearTimeout(timer);
+        }
+
+        const shouldStart = Boolean(
+          msg.autostart || pairRes.autostart || (pairRes.state && pairRes.state.watching)
+        );
+        const cfg = await setConfig({
+          bridgeUrl: normalizeBridgeUrl(pairRes.bridge_url || cleanedUrl),
+          bridgeToken: String(pairRes.bridge_token || "").trim(),
+          enabled: shouldStart ? true : (await getConfig()).enabled,
+        });
+        await ensureIdleHeartbeatAlarm();
+        try {
+          await callBridge("/api/heartbeat", "POST", {
+            state: shouldStart ? "sniping" : "idle",
+            extension_version: EXT_VERSION,
+            message: shouldStart ? "自动配对成功，正在启动网页抢卡" : "自动配对成功（待机）",
+          });
+        } catch {}
+
+        if (shouldStart) {
+          runGeneration += 1;
+          try {
+            await callBridge("/api/resume", "POST", {});
+          } catch {}
+          await scheduleNextAlarm(pairRes.state?.interval_seconds || cfg.intervalSec);
+          await updateRuntime(
+            {
+              connectedToBridge: true,
+              remoteWatching: Boolean(pairRes.state?.watching ?? true),
+              remoteControlled: true,
+              userStoppedManually: false,
+              remoteTargets: Array.isArray(pairRes.state?.targets) ? pairRes.state.targets : [],
+              state: "sniping",
+              attempt: 0,
+              autoOpenedAt: 0,
+              pausedHuman: false,
+              pausedReason: "",
+              awaitingResume: false,
+              lastMessage: "自动配对成功，正在自动打开 Colab 笔记本并开始抢卡",
+            },
+            `一键自动配对成功（${cfg.bridgeUrl}），立即启动网页抢卡`
+          );
+          void syncAndRunTick(true);
+        } else {
+          await updateRuntime(
+            {
+              connectedToBridge: true,
+              remoteWatching: Boolean(pairRes.state?.watching),
+              remoteTargets: Array.isArray(pairRes.state?.targets) ? pairRes.state.targets : [],
+              lastMessage: "自动配对成功，已连接 ColabHub 本地桥接",
+            },
+            `一键自动配对成功（${cfg.bridgeUrl}）`
+          );
+        }
+
+        // Auto-close the temporary 127.0.0.1/pair handoff tab cleanly
+        if (sender.tab && typeof sender.tab.id === "number") {
+          setTimeout(() => {
+            chrome.tabs.remove(sender.tab.id).catch(() => {});
+          }, 250);
+        }
+        sendResponse({ ok: true, started: shouldStart });
+        return;
+      }
       if (msg.type === "GET_POPUP_STATE") {
         const [config, runtime] = await Promise.all([getConfig(), getRuntime()]);
         sendResponse({ ok: true, config, runtime });
@@ -511,16 +824,24 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "START_SNIPER") {
+        runGeneration += 1;
         const cfg = await setConfig({ enabled: true });
         // Clear any paused_human state on the server so starting from Chrome never deadlocks
         try {
           await callBridge("/api/resume", "POST", {});
         } catch {}
         await ensureIdleHeartbeatAlarm();
+        // Always arm ALARM_TICK even if a prior tick is still unwinding
+        await scheduleNextAlarm(cfg.intervalSec);
         await updateRuntime(
           {
             state: "sniping",
+            remoteControlled: false,
+            userStoppedManually: false,
             attempt: 0,
+            autoOpenedAt: 0,
+            currentTarget: "",
+            tabUrl: "",
             pausedHuman: false,
             pausedReason: "",
             awaitingResume: false,
@@ -533,10 +854,20 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         return;
       }
       if (msg.type === "STOP_SNIPER") {
+        runGeneration += 1;
+        pendingImmediateTick = false;
         const cfg = await setConfig({ enabled: false });
         await chrome.alarms.clear(ALARM_TICK);
         const rt = await updateRuntime(
-          { state: "idle", awaitingResume: false, lastMessage: "已手动停止网页抢卡" },
+          {
+            state: "idle",
+            remoteControlled: false,
+            userStoppedManually: true,
+            currentTarget: "",
+            tabUrl: "",
+            awaitingResume: false,
+            lastMessage: "已手动停止网页抢卡",
+          },
           "已停止网页抢卡"
         );
         try {

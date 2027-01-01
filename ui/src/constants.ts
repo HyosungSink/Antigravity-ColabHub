@@ -1,47 +1,94 @@
+import { isEn, t } from "./i18n.js";
 import type { HardwareSpecRef } from "./types.js";
+
+const HARDWARE_CATALOG_EN: Record<
+  string,
+  Pick<HardwareSpecRef, "vram" | "ram_standard" | "note">
+> = {
+  CPU: {
+    vram: "No GPU",
+    ram_standard: "~12.7 GB",
+    note: "Lightweight scripts, data cleaning & debugging",
+  },
+  T4: {
+    vram: "15 GB",
+    ram_standard: "~12.7 GB",
+    note: "Entry GPU · inference & small/medium models",
+  },
+  L4: {
+    vram: "22.5 GB",
+    ram_standard: "~53 GB",
+    note: "Value GPU · fixed High-RAM tier",
+  },
+  G4: {
+    vram: "96 GB (RTX PRO 6000)",
+    ram_standard: "Fixed High-RAM",
+    note: "Workstation-class GPU · single fixed tier",
+  },
+  A100: {
+    vram: "40 / 80 GB",
+    ram_standard: "~83.5 GB",
+    note: "Flagship training GPU · LLM fine-tuning",
+  },
+  H100: {
+    vram: "80 GB",
+    ram_standard: "~167 GB",
+    note: "Large-scale training & inference · fixed High-RAM",
+  },
+  V5E1: {
+    vram: "16 GB HBM",
+    ram_standard: "~47 GB",
+    note: "TPU v5e-1 · JAX / PyTorch XLA",
+  },
+  V6E1: {
+    vram: "32 GB HBM",
+    ram_standard: "~170 GB",
+    note: "TPU v6e-1 · high-bandwidth matrix acceleration",
+  },
+};
 
 export const FALLBACK_CATALOG: Record<string, HardwareSpecRef> = {
   CPU: {
-    vram: "无 GPU",
+    vram: "No GPU",
     ram_standard: "~12.7 GB",
     ram_high_mem: "~51 GB",
     supports_high_mem: true,
-    note: "轻量脚本、数据清洗与调试",
+    note: "Lightweight scripts, data cleaning & debugging",
   },
   T4: {
     vram: "15 GB",
     ram_standard: "~12.7 GB",
     ram_high_mem: "~51 GB",
     supports_high_mem: true,
-    note: "入门 GPU · 推理与中小模型",
+    note: "Entry GPU · inference & small/medium models",
   },
   L4: {
     vram: "22.5 GB",
     ram_standard: "~53 GB",
     ram_high_mem: null,
     supports_high_mem: false,
-    note: "高性价比 GPU · 固定高内存规格",
+    note: "Value GPU · fixed High-RAM tier",
   },
   G4: {
     vram: "96 GB (RTX PRO 6000)",
-    ram_standard: "固定高内存",
+    ram_standard: "Fixed High-RAM",
     ram_high_mem: null,
     supports_high_mem: false,
-    note: "新一代工作站级 GPU · 固定单一规格",
+    note: "Workstation-class GPU · single fixed tier",
   },
   A100: {
     vram: "40 / 80 GB",
     ram_standard: "~83.5 GB",
     ram_high_mem: "~167 GB",
     supports_high_mem: true,
-    note: "旗舰训练 GPU · 大模型微调",
+    note: "Flagship training GPU · LLM fine-tuning",
   },
   H100: {
     vram: "80 GB",
     ram_standard: "~167 GB",
     ram_high_mem: null,
     supports_high_mem: false,
-    note: "超大规模训练与推理 · 固定高内存规格",
+    note: "Large-scale training & inference · fixed High-RAM",
   },
   V5E1: {
     vram: "16 GB HBM",
@@ -55,9 +102,82 @@ export const FALLBACK_CATALOG: Record<string, HardwareSpecRef> = {
     ram_standard: "~170 GB",
     ram_high_mem: null,
     supports_high_mem: false,
-    note: "TPU v6e-1 · 高带宽矩阵加速",
+    note: "TPU v6e-1 · high-bandwidth matrix acceleration",
   },
 };
+
+export function localizeHardwareSpec(hw: string, raw: HardwareSpecRef): HardwareSpecRef {
+  const key = (hw || "CPU").toUpperCase();
+  if (isEn()) {
+    const en = HARDWARE_CATALOG_EN[key];
+    if (en) {
+      return {
+        ...raw,
+        vram: en.vram,
+        ram_standard: en.ram_standard,
+        note: en.note,
+      };
+    }
+    return {
+      ...raw,
+      vram: raw.vram === "无 GPU" ? "No GPU" : raw.vram,
+      ram_standard: raw.ram_standard === "固定高内存" ? "Fixed High-RAM" : raw.ram_standard,
+      note: raw.note,
+    };
+  }
+  const zhNotes: Record<string, Pick<HardwareSpecRef, "vram" | "ram_standard" | "note">> = {
+    CPU: {
+      vram: t("无 GPU", "No GPU"),
+      ram_standard: "~12.7 GB",
+      note: t("轻量脚本、数据清洗与调试", "Lightweight scripts, data cleaning & debugging"),
+    },
+    T4: {
+      vram: "15 GB",
+      ram_standard: "~12.7 GB",
+      note: t("入门 GPU · 推理与中小模型", "Entry GPU · inference & small/medium models"),
+    },
+    L4: {
+      vram: "22.5 GB",
+      ram_standard: "~53 GB",
+      note: t("高性价比 GPU · 固定高内存规格", "Value GPU · fixed High-RAM tier"),
+    },
+    G4: {
+      vram: "96 GB (RTX PRO 6000)",
+      ram_standard: t("固定高内存", "Fixed High-RAM"),
+      note: t("新一代工作站级 GPU · 固定单一规格", "Workstation-class GPU · single fixed tier"),
+    },
+    A100: {
+      vram: "40 / 80 GB",
+      ram_standard: "~83.5 GB",
+      note: t("旗舰训练 GPU · 大模型微调", "Flagship training GPU · LLM fine-tuning"),
+    },
+    H100: {
+      vram: "80 GB",
+      ram_standard: "~167 GB",
+      note: t("超大规模训练与推理 · 固定高内存规格", "Large-scale training & inference · fixed High-RAM"),
+    },
+    V5E1: {
+      vram: "16 GB HBM",
+      ram_standard: "~47 GB",
+      note: "TPU v5e-1 · JAX / PyTorch XLA",
+    },
+    V6E1: {
+      vram: "32 GB HBM",
+      ram_standard: "~170 GB",
+      note: t("TPU v6e-1 · 高带宽矩阵加速", "TPU v6e-1 · high-bandwidth matrix acceleration"),
+    },
+  };
+  const zh = zhNotes[key];
+  if (zh) {
+    return {
+      ...raw,
+      vram: zh.vram,
+      ram_standard: zh.ram_standard,
+      note: zh.note,
+    };
+  }
+  return raw;
+}
 
 export const ICONS = {
   logo: `<svg class="brand-logo" viewBox="-10 -10 148 148" fill="none" aria-hidden="true">

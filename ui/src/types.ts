@@ -160,6 +160,7 @@ export interface PendingShutdownInfo {
   kind: "deadline" | "quiet_hours" | string;
   reason: string;
   remaining_sec: number;
+  account_id?: string;
 }
 
 export interface QuietHoursInfo {
@@ -825,6 +826,7 @@ export interface AppState {
   toastTimer: number | null;
 
   confirmingStopEndpoint: string | null;
+  confirmRestartEndpoint: string | null;
   stoppingEndpoint: string | null;
   restartingEndpoint: string | null;
   probingEndpoint: string | null;
@@ -899,6 +901,7 @@ export interface AppState {
   editorSaving: boolean;
   editorError: string | null;
   editorConflict: boolean;
+  editorDiscardPrompt: string | null;
 
   showTerminal: boolean;
   terminalId: string | null;

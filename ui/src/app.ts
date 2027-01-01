@@ -31,15 +31,162 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.3.0" }, {});
+const app = new App({ name: "ColabHub", version: "1.3.1" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
 let xtermFitAddon: FitAddon | null = null;
 let xtermHostEl: HTMLDivElement | null = null;
 let xtermResizeObserver: ResizeObserver | null = null;
-let terminalPollRunning = false;
 let terminalPollEpoch = 0;
+let terminalPollLoopEpoch = 0;
+let terminalPollLoopTermId: string | null = null;
+
+// Serialized coalescing write queue for xterm input & Ctrl+C (C-13)
+let terminalWriteBuffer = "";
+let terminalWriteFlushTimer: number | null = null;
+let terminalWriteChain: Promise<void> = Promise.resolve();
+let terminalWriteEpoch = 0;
+
+// Pending editor discard action when user has unsaved edits (H-19)
+let pendingEditorDiscardAction: (() => void) | null = null;
+
+// Lightweight 1s local countdown timer for 60s pending_shutdowns (H-20)
+let pendingShutdownTimer: number | null = null;
+let pendingShutdownSyncedAt = 0;
+let pendingShutdownZeroRefreshed = false;
+
+function resetTerminalWriteQueue() {
+  terminalWriteEpoch++;
+  terminalWriteBuffer = "";
+  if (terminalWriteFlushTimer !== null) {
+    window.clearTimeout(terminalWriteFlushTimer);
+    terminalWriteFlushTimer = null;
+  }
+}
+
+function enqueueTerminalWrite(data: string, immediate = false) {
+  if (!state.terminalId || !state.terminalConnected || !data) return;
+  const tid = state.terminalId;
+  const epoch = terminalWriteEpoch;
+  terminalWriteBuffer += data;
+
+  const flush = () => {
+    if (terminalWriteFlushTimer !== null) {
+      window.clearTimeout(terminalWriteFlushTimer);
+      terminalWriteFlushTimer = null;
+    }
+    if (epoch !== terminalWriteEpoch || !terminalWriteBuffer) return;
+    const payload = terminalWriteBuffer;
+    terminalWriteBuffer = "";
+    terminalWriteChain = terminalWriteChain
+      .then(async () => {
+        if (
+          epoch !== terminalWriteEpoch ||
+          state.terminalId !== tid ||
+          !state.terminalConnected
+        ) {
+          return;
+        }
+        const res = await app.callServerTool({
+          name: "app_terminal",
+          arguments: { action: "write", term_id: tid, data: payload },
+        });
+        if (epoch !== terminalWriteEpoch || state.terminalId !== tid) return;
+        const sc: any = res.structuredContent;
+        if (sc?.output && xtermInstance) {
+          xtermInstance.write(String(sc.output));
+        }
+        if (sc?.closed) {
+          state.terminalConnected = false;
+          state.terminalId = null;
+          terminalPollEpoch++;
+          render();
+        }
+      })
+      .catch(() => {});
+  };
+
+  if (immediate) {
+    flush();
+  } else if (terminalWriteFlushTimer === null) {
+    terminalWriteFlushTimer = window.setTimeout(flush, 8);
+  }
+}
+
+function pauseTerminalPolling() {
+  terminalPollEpoch++;
+}
+
+function maybeResumeTerminalPoll() {
+  if (
+    state.activeTab === "console" &&
+    !state.showSettings &&
+    state.showTerminal &&
+    state.terminalConnected &&
+    state.terminalId
+  ) {
+    if (
+      terminalPollLoopEpoch !== terminalPollEpoch ||
+      terminalPollLoopTermId !== state.terminalId
+    ) {
+      const nextEpoch = ++terminalPollEpoch;
+      void startTerminalPollLoop(state.terminalId, nextEpoch);
+    }
+  }
+}
+
+function setActiveTab(tab: "overview" | "sniper" | "console") {
+  if (state.activeTab === tab) return;
+  if (state.activeTab === "console" && tab !== "console") {
+    pauseTerminalPolling();
+  }
+  state.activeTab = tab;
+  render();
+  if (tab === "console") {
+    maybeResumeTerminalPoll();
+  }
+}
+
+function isEditorDirty(): boolean {
+  return Boolean(
+    state.editorPath && state.editorContent !== state.editorOriginalContent
+  );
+}
+
+function clearEditorState() {
+  state.editorPath = null;
+  state.editorSession = null;
+  state.editorContent = "";
+  state.editorOriginalContent = "";
+  state.editorSha256 = "";
+  state.editorLoading = false;
+  state.editorSaving = false;
+  state.editorError = null;
+  state.editorConflict = false;
+  state.editorDiscardPrompt = null;
+  pendingEditorDiscardAction = null;
+}
+
+function requestEditorDiscardOrRun(promptMsg: string, action: () => void) {
+  if (!isEditorDirty()) {
+    state.editorDiscardPrompt = null;
+    pendingEditorDiscardAction = null;
+    action();
+    return;
+  }
+  state.editorDiscardPrompt = promptMsg;
+  pendingEditorDiscardAction = action;
+  render();
+}
+
+function isEditingInTerminalOrEditor(): boolean {
+  const el = document.activeElement;
+  if (!el) return false;
+  if (el.id === "file-editor-textarea") return true;
+  if (el.closest("#xterm-mount")) return true;
+  return false;
+}
 
 function ensureXtermInstance(): { term: Terminal; fit: FitAddon; host: HTMLDivElement } {
   if (!xtermInstance || !xtermFitAddon || !xtermHostEl) {
@@ -62,26 +209,7 @@ function ensureXtermInstance(): { term: Terminal; fit: FitAddon; host: HTMLDivEl
     xtermInstance.open(xtermHostEl);
 
     xtermInstance.onData((data) => {
-      if (!state.terminalId || !state.terminalConnected) return;
-      const tid = state.terminalId;
-      void app
-        .callServerTool({
-          name: "app_terminal",
-          arguments: { action: "write", term_id: tid, data },
-        })
-        .then((res) => {
-          const sc: any = res.structuredContent;
-          if (sc?.output && xtermInstance) {
-            xtermInstance.write(String(sc.output));
-          }
-          if (sc?.closed) {
-            state.terminalConnected = false;
-            state.terminalId = null;
-            terminalPollEpoch++;
-            render();
-          }
-        })
-        .catch(() => {});
+      enqueueTerminalWrite(data, false);
     });
 
     xtermInstance.onResize(({ cols, rows }) => {
@@ -98,7 +226,7 @@ function ensureXtermInstance(): { term: Terminal; fit: FitAddon; host: HTMLDivEl
 }
 
 function attachXtermToDom() {
-  if (!state.showTerminal) return;
+  if (!state.showTerminal || state.activeTab !== "console" || state.showSettings) return;
   const mount = document.getElementById("xterm-mount");
   if (!mount) return;
   const { fit, host } = ensureXtermInstance();
@@ -122,22 +250,23 @@ function attachXtermToDom() {
   }
 }
 
-async function startTerminalPollLoop(termId: string) {
-  if (terminalPollRunning) return;
-  const myEpoch = ++terminalPollEpoch;
-  terminalPollRunning = true;
+async function startTerminalPollLoop(termId: string, myEpoch: number) {
+  terminalPollLoopEpoch = myEpoch;
+  terminalPollLoopTermId = termId;
   try {
     while (
       myEpoch === terminalPollEpoch &&
       state.terminalConnected &&
       state.terminalId === termId &&
-      state.showTerminal
+      state.showTerminal &&
+      state.activeTab === "console" &&
+      !state.showSettings
     ) {
       const res = await app.callServerTool({
         name: "app_terminal",
         arguments: { action: "poll", term_id: termId, wait_ms: 350 },
       });
-      if (myEpoch !== terminalPollEpoch) break;
+      if (myEpoch !== terminalPollEpoch || state.terminalId !== termId) break;
       const sc: any = res.structuredContent;
       if (sc?.output && xtermInstance) {
         xtermInstance.write(String(sc.output));
@@ -155,12 +284,14 @@ async function startTerminalPollLoop(termId: string) {
       }
     }
   } catch {
-    if (myEpoch === terminalPollEpoch) {
+    if (myEpoch === terminalPollEpoch && state.terminalId === termId) {
       state.terminalConnected = false;
       render();
     }
   } finally {
-    terminalPollRunning = false;
+    if (myEpoch === terminalPollLoopEpoch) {
+      terminalPollLoopTermId = null;
+    }
   }
 }
 
@@ -171,6 +302,22 @@ async function handleOpenTerminal(sessionOverride?: string) {
     showToast(t("请先创建或选择一个运行中的实例", "Select or create a running runtime first"), "error");
     return;
   }
+
+  // C-12: If an active terminal is open for a DIFFERENT session, close it cleanly first
+  if (state.terminalId && state.terminalSession && state.terminalSession !== targetSession) {
+    const oldTid = state.terminalId;
+    terminalPollEpoch++;
+    resetTerminalWriteQueue();
+    state.terminalId = null;
+    state.terminalConnected = false;
+    try {
+      await app.callServerTool({
+        name: "app_terminal",
+        arguments: { action: "close", term_id: oldTid },
+      });
+    } catch {}
+  }
+
   state.showTerminal = true;
   state.terminalOpening = true;
   state.terminalError = null;
@@ -195,6 +342,7 @@ async function handleOpenTerminal(sessionOverride?: string) {
       state.terminalError = sc?.error || t("启动 SSH 终端失败", "Failed to open SSH terminal");
       state.terminalConnected = false;
     } else {
+      resetTerminalWriteQueue();
       state.terminalId = String(sc.term_id);
       state.terminalSession = String(sc.session || targetSession);
       state.terminalConnected = true;
@@ -202,9 +350,16 @@ async function handleOpenTerminal(sessionOverride?: string) {
       if (!sc.reused) {
         term.reset();
         term.write(`\x1b[36m[ColabHub] Connected to ${state.terminalSession} via ControlMaster SSH...\x1b[0m\r\n`);
+      } else if (sc.replay_output) {
+        // L-1: Replay buffered output when re-attaching a reused PTY
+        term.reset();
+        term.write(String(sc.replay_output));
       }
-      void startTerminalPollLoop(state.terminalId);
-      term.focus();
+      if (sc.output) {
+        term.write(String(sc.output));
+      }
+      const myEpoch = ++terminalPollEpoch;
+      void startTerminalPollLoop(state.terminalId, myEpoch);
     }
   } catch (err: any) {
     state.terminalError = `${t("启动终端失败", "Terminal error")}: ${err?.message || err}`;
@@ -212,15 +367,28 @@ async function handleOpenTerminal(sessionOverride?: string) {
   } finally {
     state.terminalOpening = false;
     render();
+    // H-19: Focus xterm AFTER render() completes so focus isn't lost on DOM replacement
+    if (
+      state.terminalConnected &&
+      state.showTerminal &&
+      state.activeTab === "console" &&
+      !state.showSettings &&
+      xtermInstance
+    ) {
+      xtermInstance.focus();
+    }
   }
 }
 
 async function handleCloseTerminal() {
   terminalPollEpoch++;
+  resetTerminalWriteQueue();
   const tid = state.terminalId;
   state.terminalId = null;
+  state.terminalSession = null;
   state.terminalConnected = false;
   state.showTerminal = false;
+  state.terminalError = null;
   render();
   if (tid) {
     try {
@@ -233,16 +401,33 @@ async function handleCloseTerminal() {
 }
 
 async function handleToggleLocale() {
-  const nextLoc = state.uiLocale === "en" ? "zh" : "en";
+  const prevLoc = state.uiLocale;
+  const nextLoc = prevLoc === "en" ? "zh" : "en";
+  state.refreshEpoch++;
+  state.sniperPollEpoch++;
   state.uiLocale = nextLoc;
   setLocale(nextLoc);
   render();
   try {
-    await app.callServerTool({
+    const res = await app.callServerTool({
       name: "app_settings",
       arguments: { action: "save", ui_locale: nextLoc },
     });
-  } catch {}
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      state.uiLocale = prevLoc;
+      setLocale(prevLoc);
+      showToast(sc?.error || t("切换语言失败", "Failed to save language preference"), "error");
+      render();
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    state.uiLocale = prevLoc;
+    setLocale(prevLoc);
+    showToast(`${t("切换语言失败", "Failed to save language")}: ${err?.message || err}`, "error");
+    render();
+  }
 }
 
 async function handlePublicApiAction(action: "init_quota_project" | "check_specs" | "set_backend") {
@@ -272,13 +457,25 @@ async function handlePublicApiAction(action: "init_quota_project" | "check_specs
   }
 }
 
-async function handleCancelPendingShutdown(sessionOrEp: string, ep: string) {
+async function handleCancelPendingShutdown(
+  sessionOrEp: string,
+  ep: string,
+  accountId = ""
+) {
   state.watchdogBusyEndpoint = ep;
   render();
   try {
+    const args: Record<string, unknown> = {
+      action: "cancel_shutdown",
+      session: sessionOrEp,
+      snooze_minutes: 30,
+    };
+    if (accountId) {
+      args.account = accountId;
+    }
     const res = await app.callServerTool({
       name: "colab_watchdog",
-      arguments: { action: "cancel_shutdown", session: sessionOrEp, snooze_minutes: 30 },
+      arguments: args,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -334,9 +531,29 @@ async function handleGpuLeaseAction(
   }
 }
 
-async function handleOpenFileEditor(remotePath: string) {
+async function handleOpenFileEditor(remotePath: string, forceDiscard = false) {
   const targetSession = state.filesSession || getActiveFileSession();
   if (!targetSession) return;
+  if (!forceDiscard && isEditorDirty()) {
+    const isReload = state.editorPath === remotePath && state.editorSession === targetSession;
+    requestEditorDiscardOrRun(
+      isReload
+        ? t(
+            `文件 ${state.editorPath} 有未保存修改，确认重新加载并覆盖？`,
+            `Unsaved changes in ${state.editorPath}. Reload from remote and discard edits?`
+          )
+        : t(
+            `文件 ${state.editorPath} 有未保存修改，确认放弃并打开 ${remotePath}？`,
+            `Unsaved changes in ${state.editorPath}. Discard edits and open ${remotePath}?`
+          ),
+      () => {
+        void handleOpenFileEditor(remotePath, true);
+      }
+    );
+    return;
+  }
+  state.editorDiscardPrompt = null;
+  pendingEditorDiscardAction = null;
   state.editorPath = remotePath;
   state.editorSession = targetSession;
   state.editorLoading = true;
@@ -452,7 +669,10 @@ async function openExternalLink(url: string, copyFallbackKey?: string) {
     // Fall through to clipboard copy fallback (common for 127.0.0.1 forwarded ports)
   }
   await copyText(url, copyFallbackKey || `link:${url}`);
-  showToast(`未能直接拉起浏览器，已复制链接：${url}`, "info");
+  showToast(
+    t(`未能直接拉起浏览器，已复制链接：${url}`, `Could not open browser; link copied: ${url}`),
+    "info"
+  );
 }
 
 async function ensureWebBridgeSecrets(forceRotate = false): Promise<{
@@ -470,7 +690,7 @@ async function ensureWebBridgeSecrets(forceRotate = false): Promise<{
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false || !sc?.credentials) {
-      showToast(sc?.error || "获取本地桥接凭据失败", "error");
+      showToast(sc?.error || t("获取本地桥接凭据失败", "Failed to load local bridge credentials"), "error");
       return null;
     }
     state.webBridgeSecrets = {
@@ -483,7 +703,7 @@ async function ensureWebBridgeSecrets(forceRotate = false): Promise<{
     }
     return state.webBridgeSecrets;
   } catch (err: any) {
-    showToast(`获取本地桥接凭据失败: ${err?.message || err}`, "error");
+    showToast(`${t("获取本地桥接凭据失败", "Bridge credentials error")}: ${err?.message || err}`, "error");
     return null;
   }
 }
@@ -510,7 +730,7 @@ async function copyText(text: string, key: string) {
     }, 1800);
     render();
   } catch {
-    showToast("复制失败，请手动选择复制", "error");
+    showToast(t("复制失败，请手动选择复制", "Copy failed; please copy manually"), "error");
   }
 }
 
@@ -579,7 +799,10 @@ async function pollSniperStatus() {
         state.currentSnapshot.sniper = sc.sniper;
         if (wasRunning && !sc.sniper.running && sc.sniper.acquired_runtime) {
           showToast(
-            `抢卡成功：${sc.sniper.acquired_runtime.hardware} (${sc.sniper.acquired_runtime.session})`,
+            t(
+              `抢卡成功：${sc.sniper.acquired_runtime.hardware} (${sc.sniper.acquired_runtime.session})`,
+              `GPU acquired: ${sc.sniper.acquired_runtime.hardware} (${sc.sniper.acquired_runtime.session})`
+            ),
             "success"
           );
           syncSniperPolling();
@@ -602,11 +825,20 @@ async function pollSniperStatus() {
         const wasPaused = Boolean(state.currentSnapshot.web_sniper?.paused_human);
         state.currentSnapshot.web_sniper = wsc.web_sniper;
         if (!wasPaused && wsc.web_sniper.paused_human) {
-          showToast("Colab 网页端需要人工验证，请切换到 Chrome 处理后继续", "error");
+          showToast(
+            t(
+              "Colab 网页端需要人工验证，请切换到 Chrome 处理后继续",
+              "Colab Web requires human verification. Complete it in Chrome, then resume."
+            ),
+            "error"
+          );
         }
         if (wasWatching && !wsc.web_sniper.watching && wsc.web_sniper.adopted_runtime) {
           showToast(
-            `网页抢卡已自动接管：${wsc.web_sniper.adopted_runtime.hardware} (${wsc.web_sniper.adopted_runtime.session})`,
+            t(
+              `网页抢卡已自动接管：${wsc.web_sniper.adopted_runtime.hardware} (${wsc.web_sniper.adopted_runtime.session})`,
+              `Adopted web runtime: ${wsc.web_sniper.adopted_runtime.hardware} (${wsc.web_sniper.adopted_runtime.session})`
+            ),
             "success"
           );
           syncSniperPolling();
@@ -635,7 +867,8 @@ function syncPreferencesFromSnapshot(snap: Snapshot) {
     state.pollIntervalSeconds = prefs.poll_interval_seconds;
     syncPolling();
   }
-  if (prefs.ui_locale && (prefs.ui_locale === "zh" || prefs.ui_locale === "en")) {
+  // H-21: Only overwrite uiLocale when backend explicitly has "zh" or "en"; preserve host auto-detect when unset ("")
+  if (prefs.ui_locale === "zh" || prefs.ui_locale === "en") {
     state.uiLocale = prefs.ui_locale;
     setLocale(prefs.ui_locale);
   }
@@ -652,7 +885,96 @@ function syncPreferencesFromSnapshot(snap: Snapshot) {
   syncSniperPolling();
 }
 
+function renderPendingShutdownsBanner(snap: Snapshot | null): string {
+  const pendingShutdowns = snap?.watchdog?.pending_shutdowns || [];
+  if (pendingShutdowns.length === 0) return "";
+  const elapsedSec =
+    pendingShutdownSyncedAt > 0
+      ? Math.max(0, Math.floor((Date.now() - pendingShutdownSyncedAt) / 1000))
+      : 0;
+  return pendingShutdowns
+    .map((ps) => {
+      const rem = Math.max(0, Math.round(ps.remaining_sec) - elapsedSec);
+      const acctTag = ps.account_id ? ` · ${escapeHtml(ps.account_id)}` : "";
+      return `
+        <div class="pending-shutdown-banner" role="alert">
+          <div class="pending-shutdown-text">
+            ${ICONS.alert}
+            <span>
+              <strong>${escapeHtml(t("关机前 60 秒预警", "60s Pre-Shutdown Warning"))}</strong> ·
+              <code>${escapeHtml(ps.session)}</code> (${escapeHtml(ps.hardware)})${acctTag} —
+              ${escapeHtml(ps.reason)} (<span data-pending-rem-ep="${escapeHtml(ps.endpoint)}" data-pending-base="${Math.round(ps.remaining_sec)}">${rem}s</span>)
+            </span>
+          </div>
+          <button
+            type="button"
+            class="btn btn-danger btn-sm"
+            data-cancel-shutdown="${escapeHtml(ps.session || ps.endpoint)}"
+            data-cancel-ep="${escapeHtml(ps.endpoint)}"
+            data-cancel-account="${escapeHtml(ps.account_id || "")}"
+            ${state.watchdogBusyEndpoint === ps.endpoint ? "disabled" : ""}
+          >${escapeHtml(t("取消本次关机 (+30m)", "Cancel Shutdown (+30m)"))}</button>
+        </div>
+      `;
+    })
+    .join("");
+}
+
+function bindPendingShutdownEvents(container: ParentNode) {
+  container.querySelectorAll<HTMLButtonElement>("[data-cancel-shutdown]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.cancelShutdown;
+      const ep = btn.dataset.cancelEp || target || "";
+      const acct = btn.dataset.cancelAccount || "";
+      if (target) void handleCancelPendingShutdown(target, ep, acct);
+    });
+  });
+}
+
+function patchPendingShutdownsBannerDom() {
+  const host = document.getElementById("global-pending-shutdowns");
+  if (!host) return;
+  host.innerHTML = renderPendingShutdownsBanner(state.currentSnapshot);
+  bindPendingShutdownEvents(host);
+}
+
+function syncPendingShutdownTimer() {
+  const pending = state.currentSnapshot?.watchdog?.pending_shutdowns || [];
+  if (pending.length === 0) {
+    if (pendingShutdownTimer !== null) {
+      window.clearInterval(pendingShutdownTimer);
+      pendingShutdownTimer = null;
+    }
+    pendingShutdownZeroRefreshed = false;
+    return;
+  }
+  if (pendingShutdownTimer !== null) return;
+  pendingShutdownTimer = window.setInterval(() => {
+    const items = state.currentSnapshot?.watchdog?.pending_shutdowns || [];
+    if (items.length === 0) {
+      if (pendingShutdownTimer !== null) {
+        window.clearInterval(pendingShutdownTimer);
+        pendingShutdownTimer = null;
+      }
+      return;
+    }
+    const elapsedSec = Math.max(0, Math.floor((Date.now() - pendingShutdownSyncedAt) / 1000));
+    let anyZero = false;
+    document.querySelectorAll<HTMLElement>("[data-pending-rem-ep]").forEach((el) => {
+      const base = Number(el.dataset.pendingBase || 0);
+      const rem = Math.max(0, base - elapsedSec);
+      el.textContent = `${rem}s`;
+      if (rem <= 0) anyZero = true;
+    });
+    if (anyZero && !pendingShutdownZeroRefreshed) {
+      pendingShutdownZeroRefreshed = true;
+      void refreshNow(true);
+    }
+  }, 1000);
+}
+
 function openSettingsDrawer() {
+  pauseTerminalPolling();
   const snap = state.currentSnapshot;
   const prefs = snap?.preferences;
   const renewal = snap?.cloud.renewal;
@@ -712,11 +1034,16 @@ function closeSettingsDrawer() {
   state.showSettings = false;
   state.secretValueDraft = "";
   render();
+  maybeResumeTerminalPoll();
 }
 
 function shouldSkipSilentRender(): boolean {
-  // Always respect active user typing (including unauthenticated OAuth code input & billing editor!)
+  // Always respect active user typing / xterm / inline editor focus
   if (isUserTyping()) return true;
+  // H-20: Never skip render when a 60s pre-shutdown warning is active (unless user is actively typing, handled via DOM patch)
+  if ((state.currentSnapshot?.watchdog?.pending_shutdowns?.length ?? 0) > 0) {
+    return false;
+  }
   if (!state.currentSnapshot?.cloud.authenticated) {
     return Boolean(state.authCodeDraft.trim());
   }
@@ -752,7 +1079,10 @@ function applySnapshotFromResult(result: any, silent = false) {
     state.sniperPollEpoch++;
   }
   state.currentSnapshot = snap as Snapshot;
+  pendingShutdownSyncedAt = Date.now();
+  pendingShutdownZeroRefreshed = false;
   syncPreferencesFromSnapshot(state.currentSnapshot);
+  syncPendingShutdownTimer();
   if (state.currentSnapshot.notice) {
     showToast(state.currentSnapshot.notice, "success");
     state.currentSnapshot.notice = null;
@@ -784,9 +1114,22 @@ function applySnapshotFromResult(result: any, silent = false) {
 
   if (silent && shouldSkipSilentRender()) {
     updateSyncTimeLabel();
+    // H-20: Keep global 60s warning banner live in DOM without clobbering editor/terminal focus
+    patchPendingShutdownsBannerDom();
     return;
   }
   render();
+}
+
+function normalizeTimeHHMM(raw: string): string | null {
+  const m = raw.trim().match(/^(\d{1,2}):(\d{2})$/);
+  if (!m) return null;
+  const hh = Number(m[1]);
+  const mm = Number(m[2]);
+  if (!Number.isInteger(hh) || !Number.isInteger(mm) || hh < 0 || hh > 23 || mm < 0 || mm > 59) {
+    return null;
+  }
+  return `${String(hh).padStart(2, "0")}:${String(mm).padStart(2, "0")}`;
 }
 
 async function refreshNow(silent = false) {
@@ -802,7 +1145,7 @@ async function refreshNow(silent = false) {
     });
     if (myEpoch !== state.refreshEpoch) return;
     if (res.isError) {
-      if (!silent) showToast("刷新失败，请稍后重试", "error");
+      if (!silent) showToast(t("刷新失败，请稍后重试", "Refresh failed. Please try again."), "error");
     } else {
       state.isRefreshing = false;
       applySnapshotFromResult(res, silent);
@@ -810,13 +1153,14 @@ async function refreshNow(silent = false) {
     }
   } catch (err: any) {
     if (myEpoch === state.refreshEpoch && !silent) {
-      showToast(`刷新失败: ${err?.message || err}`, "error");
+      showToast(`${t("刷新失败", "Refresh error")}: ${err?.message || err}`, "error");
     }
   } finally {
     state.isRefreshing = false;
     if (!rendered) {
       if (silent && shouldSkipSilentRender()) {
         updateSyncTimeLabel();
+        patchPendingShutdownsBannerDom();
       } else {
         render();
       }
@@ -836,7 +1180,7 @@ async function handleSaveSettings(
       state.settingsMonthlyGrantDraft < 1 ||
       state.settingsMonthlyGrantDraft > 100000
     ) {
-      showToast("每月发放额度需为 1 ~ 100000 之间的正整数", "error");
+      showToast(t("每月发放额度需为 1 ~ 100000 之间的正整数", "Monthly grant must be between 1 and 100,000 CU"), "error");
       return;
     }
     if (
@@ -844,7 +1188,7 @@ async function handleSaveSettings(
       state.settingsIdleAlertDraft < 0 ||
       state.settingsIdleAlertDraft > 1440
     ) {
-      showToast("闲置预警时长需在 0 ~ 1440 分钟之间", "error");
+      showToast(t("闲置预警时长需在 0 ~ 1440 分钟之间", "Idle alert must be between 0 and 1440 minutes"), "error");
       return;
     }
     if (
@@ -852,7 +1196,7 @@ async function handleSaveSettings(
       state.settingsLowBalanceDraft < 0 ||
       state.settingsLowBalanceDraft > 100000
     ) {
-      showToast("低余额预警阈值需在 0 ~ 100000 CU 之间", "error");
+      showToast(t("低余额预警阈值需在 0 ~ 100000 CU 之间", "Low balance threshold must be between 0 and 100,000 CU"), "error");
       return;
     }
     if (
@@ -860,9 +1204,24 @@ async function handleSaveSettings(
       state.settingsHistoryLimitDraft < 1 ||
       state.settingsHistoryLimitDraft > 50
     ) {
-      showToast("控制台历史条数需在 1 ~ 50 之间", "error");
+      showToast(t("控制台历史条数需在 1 ~ 50 之间", "Console history limit must be between 1 and 50"), "error");
       return;
     }
+    // M-20: Validate & normalize Quiet Hours HH:MM client-side before saving
+    const normStart = normalizeTimeHHMM(state.settingsQuietStartDraft);
+    const normEnd = normalizeTimeHHMM(state.settingsQuietEndDraft);
+    if (!normStart || !normEnd) {
+      showToast(
+        t(
+          "静默时段格式错误，请输入有效的 24 小时制时间（如 02:00 和 07:00）",
+          "Invalid quiet hours time. Use 24-hour HH:MM format (e.g. 02:00 and 07:00)."
+        ),
+        "error"
+      );
+      return;
+    }
+    state.settingsQuietStartDraft = normStart;
+    state.settingsQuietEndDraft = normEnd;
   }
 
   state.savingSettings = true;
@@ -889,8 +1248,8 @@ async function handleSaveSettings(
       args.console_history_limit = Math.round(state.settingsHistoryLimitDraft);
       args.api_backend = state.settingsApiBackendDraft;
       args.quiet_hours_enabled = state.settingsQuietEnabledDraft;
-      args.quiet_hours_start = state.settingsQuietStartDraft.trim();
-      args.quiet_hours_end = state.settingsQuietEndDraft.trim();
+      args.quiet_hours_start = state.settingsQuietStartDraft;
+      args.quiet_hours_end = state.settingsQuietEndDraft;
       args.hot_pool_focus = state.settingsHotPoolDraft;
       args.rsync_threshold_mb = Math.max(1, Math.min(1024, Math.round(Number(state.settingsRsyncThresholdDraft || 16))));
     }
@@ -901,16 +1260,19 @@ async function handleSaveSettings(
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "保存设置失败", "error");
+      showToast(sc?.error || t("保存设置失败", "Failed to save settings"), "error");
     } else {
       if (!resetObserved && !clearHistory) {
         state.createHwDraft = state.settingsDefaultHwDraft || "CPU";
         state.showSettings = false;
       }
       applySnapshotFromResult(res);
+      if (!state.showSettings) {
+        maybeResumeTerminalPoll();
+      }
     }
   } catch (err: any) {
-    showToast(`保存设置失败: ${err?.message || err}`, "error");
+    showToast(`${t("保存设置失败", "Save settings error")}: ${err?.message || err}`, "error");
   } finally {
     state.savingSettings = false;
     render();
@@ -930,7 +1292,7 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
   if (!targetSession) {
     state.filesEntries = [];
     state.filesSession = null;
-    state.filesError = "当前没有运行中的云端服务器";
+    state.filesError = t("当前没有运行中的云端服务器", "No active cloud runtime");
     render();
     return;
   }
@@ -950,7 +1312,7 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
     if (myEpoch !== state.filesLoadEpoch) return;
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      state.filesError = sc?.error || "读取云端文件列表失败";
+      state.filesError = sc?.error || t("读取云端文件列表失败", "Failed to list remote files");
       state.filesEntries = [];
     } else {
       state.filesPath = sc?.path || nextPath;
@@ -958,7 +1320,7 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
     }
   } catch (err: any) {
     if (myEpoch !== state.filesLoadEpoch) return;
-    state.filesError = `读取云端文件列表失败: ${err?.message || err}`;
+    state.filesError = `${t("读取云端文件列表失败", "Failed to list files")}: ${err?.message || err}`;
     state.filesEntries = [];
   } finally {
     if (myEpoch === state.filesLoadEpoch) {
@@ -982,15 +1344,15 @@ async function handleDeleteFile(remotePath: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "删除云端文件失败", "error");
+      showToast(sc?.error || t("删除云端文件失败", "Failed to delete remote file"), "error");
     } else {
-      showToast(`已删除 ${remotePath}`, "success");
+      showToast(`${t("已删除", "Deleted")} ${remotePath}`, "success");
       state.deletingFile = null;
       await handleLoadFiles(state.filesPath, targetSession);
       return;
     }
   } catch (err: any) {
-    showToast(`删除云端文件失败: ${err?.message || err}`, "error");
+    showToast(`${t("删除云端文件失败", "Delete error")}: ${err?.message || err}`, "error");
   } finally {
     state.deletingFile = null;
     render();
@@ -1007,12 +1369,12 @@ async function handleCheckUpdate() {
       arguments: { action: "check_update" },
     });
     if (res.isError) {
-      showToast("检查更新失败，请稍后重试", "error");
+      showToast(t("检查更新失败，请稍后重试", "Update check failed. Please retry."), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`检查更新失败: ${err?.message || err}`, "error");
+    showToast(`${t("检查更新失败", "Update check error")}: ${err?.message || err}`, "error");
   } finally {
     state.checkingUpdate = false;
     render();
@@ -1030,13 +1392,16 @@ async function handleInstallUpdate() {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "热更新失败", "error");
+      showToast(sc?.error || t("热更新失败", "Hot update failed"), "error");
     } else {
       applySnapshotFromResult(res);
-      showToast(sc?.install?.message || "热更新完成，请重载或重启 Antigravity 生效", "success");
+      showToast(
+        sc?.install?.message || t("热更新完成，请重载或重启 Antigravity 生效", "Update installed. Reload or restart Antigravity to apply."),
+        "success"
+      );
     }
   } catch (err: any) {
-    showToast(`热更新失败: ${err?.message || err}`, "error");
+    showToast(`${t("热更新失败", "Hot update error")}: ${err?.message || err}`, "error");
   } finally {
     state.installingUpdate = false;
     render();
@@ -1056,7 +1421,7 @@ async function handleDismissUpdate(version: string) {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("操作失败", "Action failed")}: ${err?.message || err}`, "error");
   } finally {
     state.dismissingUpdate = false;
     render();
@@ -1076,12 +1441,12 @@ async function handleKeepAlive(enabled: boolean | null, trigger: boolean) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "保活操作失败", "error");
+      showToast(sc?.error || t("保活操作失败", "Keep-alive action failed"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`保活操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("保活操作失败", "Keep-alive error")}: ${err?.message || err}`, "error");
   } finally {
     state.keepAliveBusy = false;
     render();
@@ -1112,13 +1477,13 @@ async function handleStartSniper() {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "启动抢卡失败", "error");
+      showToast(sc?.error || t("启动抢卡失败", "Failed to start sniper"), "error");
     } else {
       applySnapshotFromResult(res);
       syncSniperPolling();
     }
   } catch (err: any) {
-    showToast(`启动抢卡失败: ${err?.message || err}`, "error");
+    showToast(`${t("启动抢卡失败", "Start sniper error")}: ${err?.message || err}`, "error");
   } finally {
     state.sniperBusy = false;
     render();
@@ -1147,7 +1512,7 @@ async function handleWatchdogAction(
     const res = await app.callServerTool({ name: "colab_watchdog", arguments: args });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "看门狗操作失败", "error");
+      showToast(sc?.error || t("看门狗操作失败", "Watchdog action failed"), "error");
     } else {
       if (action === "configure" || action === "disable") {
         state.watchdogEditEndpoint = null;
@@ -1155,7 +1520,7 @@ async function handleWatchdogAction(
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`看门狗操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("看门狗操作失败", "Watchdog error")}: ${err?.message || err}`, "error");
   } finally {
     state.watchdogBusyEndpoint = null;
     render();
@@ -1166,7 +1531,7 @@ async function handleStartDetachedJob() {
   if (state.detachedJobBusy) return;
   const raw = state.consoleCode.trim();
   if (!raw) {
-    showToast("请先输入要在后台运行的代码或 Shell 命令", "error");
+    showToast(t("请先输入要在后台运行的代码或 Shell 命令", "Enter Python code or shell command first"), "error");
     return;
   }
   state.detachedJobBusy = true;
@@ -1182,8 +1547,8 @@ async function handleStartDetachedJob() {
       args.command = lines.slice(1).join("\n").trim();
     } else if (
       lines.every((ln) => {
-        const t = ln.trim();
-        return !t || t.startsWith("!");
+        const tr = ln.trim();
+        return !tr || tr.startsWith("!");
       }) &&
       lines.some((ln) => ln.trim().startsWith("!"))
     ) {
@@ -1204,7 +1569,7 @@ async function handleStartDetachedJob() {
     const res = await app.callServerTool({ name: "colab_job_start", arguments: args });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "启动后台任务失败", "error");
+      showToast(sc?.error || t("启动后台任务失败", "Failed to start detached job"), "error");
     } else {
       applySnapshotFromResult(res);
       if (sc?.job?.job_id) {
@@ -1215,7 +1580,7 @@ async function handleStartDetachedJob() {
       }
     }
   } catch (err: any) {
-    showToast(`启动后台任务失败: ${err?.message || err}`, "error");
+    showToast(`${t("启动后台任务失败", "Detached job error")}: ${err?.message || err}`, "error");
   } finally {
     state.detachedJobBusy = false;
     render();
@@ -1235,14 +1600,14 @@ async function handlePollDetachedJob(jobId: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "拉取任务日志失败", "error");
+      showToast(sc?.error || t("拉取任务日志失败", "Failed to fetch job logs"), "error");
     } else {
       state.detachedJobDetail = sc;
       state.detachedJobLogText = String(sc?.log_text || "");
       state.detachedJobLineOffset = Number(sc?.line_offset || 0);
     }
   } catch (err: any) {
-    showToast(`拉取任务日志失败: ${err?.message || err}`, "error");
+    showToast(`${t("拉取任务日志失败", "Fetch logs error")}: ${err?.message || err}`, "error");
   } finally {
     state.detachedJobBusy = false;
     render();
@@ -1260,7 +1625,7 @@ async function handleStopDetachedJob(jobId: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "终止任务失败", "error");
+      showToast(sc?.error || t("终止任务失败", "Failed to stop job"), "error");
     } else {
       applySnapshotFromResult(res);
       if (sc?.job && state.selectedDetachedJobId === jobId) {
@@ -1268,7 +1633,7 @@ async function handleStopDetachedJob(jobId: string) {
       }
     }
   } catch (err: any) {
-    showToast(`终止任务失败: ${err?.message || err}`, "error");
+    showToast(`${t("终止任务失败", "Stop job error")}: ${err?.message || err}`, "error");
   } finally {
     state.detachedJobBusy = false;
     render();
@@ -1296,14 +1661,14 @@ async function handlePortForwardStart(
     const res = await app.callServerTool({ name: "colab_port_forward", arguments: args });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "开启端口转发失败", "error");
+      showToast(sc?.error || t("开启端口转发失败", "Failed to start port forward"), "error");
     } else {
       state.sshCustomRemotePortDraft = "";
       state.sshCustomLocalPortDraft = "";
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`开启端口转发失败: ${err?.message || err}`, "error");
+    showToast(`${t("开启端口转发失败", "Port forward error")}: ${err?.message || err}`, "error");
   } finally {
     state.sshBusyEndpoint = null;
     render();
@@ -1321,12 +1686,12 @@ async function handlePortForwardStop(localPort: number, endpoint: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "关闭端口转发失败", "error");
+      showToast(sc?.error || t("关闭端口转发失败", "Failed to stop port forward"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`关闭端口转发失败: ${err?.message || err}`, "error");
+    showToast(`${t("关闭端口转发失败", "Stop forward error")}: ${err?.message || err}`, "error");
   } finally {
     state.sshBusyEndpoint = null;
     render();
@@ -1344,18 +1709,18 @@ async function handleGetSshConfig(session: string, endpoint: string, writeConfig
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "生成 SSH 配置失败", "error");
+      showToast(sc?.error || t("生成 SSH 配置失败", "Failed to generate SSH config"), "error");
     } else {
       state.sshConfigCache[endpoint] = sc;
       showToast(
         writeConfig
-          ? `已写入 ~/.ssh/config，可直接运行：${sc.ssh_command}`
-          : `已生成 SSH 命令（支持 ControlMaster 复用）`,
+          ? t(`已写入 ~/.ssh/config，可直接运行：${sc.ssh_command}`, `Written to ~/.ssh/config. Run: ${sc.ssh_command}`)
+          : t("已生成 SSH 命令（支持 ControlMaster 复用）", "SSH command generated (ControlMaster ready)"),
         "success"
       );
     }
   } catch (err: any) {
-    showToast(`SSH 配置失败: ${err?.message || err}`, "error");
+    showToast(`${t("SSH 配置失败", "SSH config error")}: ${err?.message || err}`, "error");
   } finally {
     state.sshBusyEndpoint = null;
     render();
@@ -1376,7 +1741,7 @@ async function handleStopSniper() {
       syncSniperPolling();
     }
   } catch (err: any) {
-    showToast(`停止抢卡失败: ${err?.message || err}`, "error");
+    showToast(`${t("停止抢卡失败", "Stop sniper error")}: ${err?.message || err}`, "error");
   } finally {
     state.sniperBusy = false;
     render();
@@ -1384,7 +1749,7 @@ async function handleStopSniper() {
 }
 
 async function handleWebSniperAction(
-  action: "start" | "stop" | "adopt_now" | "resume" | "rotate_token"
+  action: "start" | "stop" | "adopt_now" | "resume" | "rotate_token" | "pair_extension"
 ) {
   if (state.webSniperBusy) return;
   state.webSniperBusy = true;
@@ -1422,6 +1787,7 @@ async function handleWebSniperAction(
       args.accelerator = state.sniperHwDraft;
       args.fallback_accelerators = state.sniperFallbackDraft.trim();
       args.high_mem = Boolean(state.sniperHighMemDraft);
+      args.auto_launch_chrome = true;
     }
     const res = await app.callServerTool({
       name: "colab_web_sniper",
@@ -1435,11 +1801,11 @@ async function handleWebSniperAction(
     if (res.isError || sc?.ok === false) {
       const msg =
         sc?.error ||
-        (res.content?.[0] && "text" in res.content[0] ? res.content[0].text : "网页抢卡操作失败");
+        (res.content?.[0] && "text" in res.content[0] ? res.content[0].text : t("网页抢卡操作失败", "Web sniper action failed"));
       showToast(msg, "error");
     }
   } catch (err: any) {
-    showToast(`网页抢卡操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("网页抢卡操作失败", "Web sniper error")}: ${err?.message || err}`, "error");
   } finally {
     state.webSniperBusy = false;
     render();
@@ -1472,7 +1838,7 @@ async function handleSecretAction(
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "密钥操作失败", "error");
+      showToast(sc?.error || t("密钥操作失败", "Secret action failed"), "error");
     } else {
       if (action === "set") {
         state.secretNameDraft = "";
@@ -1482,7 +1848,7 @@ async function handleSecretAction(
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`密钥操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("密钥操作失败", "Secret error")}: ${err?.message || err}`, "error");
   } finally {
     state.secretsBusy = false;
     render();
@@ -1500,16 +1866,16 @@ async function handleDaemonAction(action: "start" | "stop" | "reload") {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "守护进程操作失败", "error");
+      showToast(sc?.error || t("守护进程操作失败", "Daemon action failed"), "error");
     } else {
       if (action === "reload") {
-        showToast(sc?.message || "已触发零重启热重载", "success");
+        showToast(sc?.message || t("已触发零重启热重载", "Zero-restart hot reload triggered"), "success");
       } else {
         applySnapshotFromResult(res);
       }
     }
   } catch (err: any) {
-    showToast(`守护进程操作失败: ${err?.message || err}`, "error");
+    showToast(`${t("守护进程操作失败", "Daemon error")}: ${err?.message || err}`, "error");
   } finally {
     state.daemonBusy = false;
     render();
@@ -1527,12 +1893,12 @@ async function handleHealDrive(session: string, endpoint: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "Drive FUSE 自愈失败", "error");
+      showToast(sc?.error || t("Drive FUSE 自愈失败", "Drive FUSE heal failed"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`Drive FUSE 自愈失败: ${err?.message || err}`, "error");
+    showToast(`${t("Drive FUSE 自愈失败", "Drive heal error")}: ${err?.message || err}`, "error");
   } finally {
     state.driveMountBusyEndpoint = null;
     render();
@@ -1556,17 +1922,26 @@ async function handleProxyDetect() {
       state.proxyUrlDraft = sc.recommended.url;
       state.proxyEnabledDraft = true;
       state.proxyTestOk = true;
-      state.proxyTestMessage = `已自动推荐可用代理：${sc.recommended.url} (${sc.recommended.latency_ms}ms)，点击「保存代理」立即生效。`;
+      state.proxyTestMessage = t(
+        `已自动推荐可用代理：${sc.recommended.url} (${sc.recommended.latency_ms}ms)，点击「保存代理」立即生效。`,
+        `Recommended proxy: ${sc.recommended.url} (${sc.recommended.latency_ms}ms). Click Save Proxy to apply.`
+      );
     } else if (cands.length > 0) {
       state.proxyTestOk = false;
-      state.proxyTestMessage = `检测到 ${cands.length} 个本地代理端口，但需要认证或暂不可达 Google Colab。`;
+      state.proxyTestMessage = t(
+        `检测到 ${cands.length} 个本地代理端口，但需要认证或暂不可达 Google Colab。`,
+        `Found ${cands.length} local proxy port(s), but auth is required or Google Colab is unreachable.`
+      );
     } else {
       state.proxyTestOk = false;
-      state.proxyTestMessage = "未探测到可用的系统代理或常见本地代理端口（7897/7890/10808/10809/1080/20171）。";
+      state.proxyTestMessage = t(
+        "未探测到可用的系统代理或常见本地代理端口（7897/7890/10808/10809/1080/20171）。",
+        "No working macOS system proxy or local proxy ports (7897/7890/10808/10809/1080/20171) found."
+      );
     }
   } catch (err: any) {
     state.proxyTestOk = false;
-    state.proxyTestMessage = `探测失败：${err?.message || err}`;
+    state.proxyTestMessage = `${t("探测失败：", "Detect error: ")}${err?.message || err}`;
   } finally {
     state.proxyDetecting = false;
     render();
@@ -1587,14 +1962,20 @@ async function handleProxyTest() {
     const routeTag = sc?.tested_route ? `[${sc.tested_route}] ` : "";
     if (sc?.ok) {
       state.proxyTestOk = true;
-      state.proxyTestMessage = `${routeTag}连通测试成功 → ${sc.target || "colaboratory.googleapis.com:443"} · 延迟 ${sc.latency_ms} ms (HTTP ${sc.status})`;
+      state.proxyTestMessage = t(
+        `${routeTag}连通测试成功 → ${sc.target || "colaboratory.googleapis.com:443"} · 延迟 ${sc.latency_ms} ms (HTTP ${sc.status})`,
+        `${routeTag}Connected → ${sc.target || "colaboratory.googleapis.com:443"} · ${sc.latency_ms} ms (HTTP ${sc.status})`
+      );
     } else {
       state.proxyTestOk = false;
-      state.proxyTestMessage = `${routeTag}连通测试失败：${sc?.error || "无法连接目标主机"} (${sc?.latency_ms ?? 0} ms)`;
+      state.proxyTestMessage = t(
+        `${routeTag}连通测试失败：${sc?.error || "无法连接目标主机"} (${sc?.latency_ms ?? 0} ms)`,
+        `${routeTag}Connection failed: ${sc?.error || "host unreachable"} (${sc?.latency_ms ?? 0} ms)`
+      );
     }
   } catch (err: any) {
     state.proxyTestOk = false;
-    state.proxyTestMessage = `连通测试失败：${err?.message || err}`;
+    state.proxyTestMessage = `${t("连通测试失败：", "Test error: ")}${err?.message || err}`;
   } finally {
     state.proxyTesting = false;
     render();
@@ -1619,14 +2000,17 @@ async function handleProxySave() {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "保存代理失败", "error");
+      showToast(sc?.error || t("保存代理失败", "Failed to save proxy"), "error");
     } else {
       applySnapshotFromResult(res);
       state.proxyTestOk = true;
-      state.proxyTestMessage = `已保存并即时生效：${sc?.proxy?.mode_label || "完成"}`;
+      state.proxyTestMessage = t(
+        `已保存并即时生效：${sc?.proxy?.mode_label || "完成"}`,
+        `Saved & active: ${sc?.proxy?.mode_label || "OK"}`
+      );
     }
   } catch (err: any) {
-    showToast(`保存代理失败: ${err?.message || err}`, "error");
+    showToast(`${t("保存代理失败", "Save proxy error")}: ${err?.message || err}`, "error");
   } finally {
     state.proxySaving = false;
     render();
@@ -1635,6 +2019,28 @@ async function handleProxySave() {
 
 function resetAccountTransientState() {
   stopConsolePolling();
+  // H-19: Close any active backend PTY, bump poll epoch, and reset all terminal/editor/ToS state
+  const oldTermId = state.terminalId;
+  terminalPollEpoch++;
+  resetTerminalWriteQueue();
+  state.showTerminal = false;
+  state.terminalId = null;
+  state.terminalSession = null;
+  state.terminalOpening = false;
+  state.terminalConnected = false;
+  state.terminalError = null;
+  if (oldTermId) {
+    void app
+      .callServerTool({
+        name: "app_terminal",
+        arguments: { action: "close", term_id: oldTermId },
+      })
+      .catch(() => {});
+  }
+  clearEditorState();
+  state.publicApiTosUrl = null;
+  state.confirmRestartEndpoint = null;
+
   state.refreshEpoch++;
   state.sniperPollEpoch++;
   state.filesLoadEpoch++;
@@ -1683,7 +2089,7 @@ async function handleBeginAuth(fromAddPanel = false) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || !sc?.ok || !sc?.auth_url) {
-      state.authError = sc?.error || "生成 Google 授权链接失败";
+      state.authError = sc?.error || t("生成 Google 授权链接失败", "Failed to generate Google OAuth link");
     } else {
       state.authUrl = sc.auth_url;
       const caps = app.getHostCapabilities();
@@ -1696,7 +2102,7 @@ async function handleBeginAuth(fromAddPanel = false) {
       }
     }
   } catch (err: any) {
-    state.authError = `启动授权失败: ${err?.message || err}`;
+    state.authError = `${t("启动授权失败", "Auth start error")}: ${err?.message || err}`;
   } finally {
     state.authBusy = false;
     render();
@@ -1710,7 +2116,7 @@ async function handleCompleteAuth(fromAddPanel = false) {
     input ? input.value : fromAddPanel ? state.addAccountCodeDraft : state.authCodeDraft
   ).trim();
   if (!code) {
-    state.authError = "请先粘贴浏览器中 Google 返回的授权码";
+    state.authError = t("请先粘贴浏览器中 Google 返回的授权码", "Paste the authorization code from Google first");
     render();
     return;
   }
@@ -1725,7 +2131,8 @@ async function handleCompleteAuth(fromAddPanel = false) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      state.authError = sc?.error || "授权码验证失败，请重新点击第一步生成链接";
+      state.authError =
+        sc?.error || t("授权码验证失败，请重新点击第一步生成链接", "Code verification failed. Regenerate the auth link in step 1.");
     } else {
       resetAccountTransientState();
       state.authUrl = null;
@@ -1738,7 +2145,7 @@ async function handleCompleteAuth(fromAddPanel = false) {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    state.authError = `提交授权码失败: ${err?.message || err}`;
+    state.authError = `${t("提交授权码失败", "Submit auth code error")}: ${err?.message || err}`;
   } finally {
     state.authBusy = false;
     render();
@@ -1756,7 +2163,7 @@ async function handleSwitchAccount(accountId: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "切换账号失败", "error");
+      showToast(sc?.error || t("切换账号失败", "Failed to switch account"), "error");
     } else {
       resetAccountTransientState();
       state.showAccountDrawer = false;
@@ -1766,7 +2173,7 @@ async function handleSwitchAccount(accountId: string) {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`切换账号失败: ${err?.message || err}`, "error");
+    showToast(`${t("切换账号失败", "Switch account error")}: ${err?.message || err}`, "error");
   } finally {
     state.switchingAccountId = null;
     render();
@@ -1783,14 +2190,14 @@ async function handleRenameAccount(accountId: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "更新备注失败", "error");
+      showToast(sc?.error || t("更新备注失败", "Failed to rename account"), "error");
     } else {
       state.renamingAccountId = null;
       state.renameAccountDraft = "";
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`更新备注失败: ${err?.message || err}`, "error");
+    showToast(`${t("更新备注失败", "Rename error")}: ${err?.message || err}`, "error");
   } finally {
     render();
   }
@@ -1806,7 +2213,7 @@ async function handleSignOut(accountId = "") {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "退出失败", "error");
+      showToast(sc?.error || t("退出失败", "Sign out failed"), "error");
     } else {
       resetAccountTransientState();
       state.confirmingRemoveAccountId = null;
@@ -1814,7 +2221,7 @@ async function handleSignOut(accountId = "") {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`退出失败: ${err?.message || err}`, "error");
+    showToast(`${t("退出失败", "Sign out error")}: ${err?.message || err}`, "error");
   } finally {
     state.removingAccountId = null;
     render();
@@ -1858,7 +2265,7 @@ async function handleCreateRuntime() {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "创建服务器失败", "error");
+      showToast(sc?.error || t("创建服务器失败", "Failed to create runtime"), "error");
     } else {
       state.showCreateForm = false;
       state.createNameDraft = "";
@@ -1869,7 +2276,7 @@ async function handleCreateRuntime() {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`创建服务器失败: ${err?.message || err}`, "error");
+    showToast(`${t("创建服务器失败", "Create runtime error")}: ${err?.message || err}`, "error");
   } finally {
     state.creatingRuntime = false;
     render();
@@ -1887,12 +2294,12 @@ async function handleInspectRuntime(endpointOrName: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "检测硬件参数失败", "error");
+      showToast(sc?.error || t("检测硬件参数失败", "Hardware probe failed"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`检测硬件参数失败: ${err?.message || err}`, "error");
+    showToast(`${t("检测硬件参数失败", "Probe error")}: ${err?.message || err}`, "error");
   } finally {
     state.probingEndpoint = null;
     render();
@@ -1910,14 +2317,17 @@ async function handleStartDriveMount(sessionKey: string, endpoint: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "启动 Google Drive 挂载失败", "error");
+      showToast(sc?.error || t("启动 Google Drive 挂载失败", "Failed to start Google Drive mount"), "error");
     } else {
       const job = sc?.drive_job;
       if (job && !job.finished) {
         state.driveMountJobs[endpoint] = job;
         if (job.status === "awaiting_auth" && job.auth_url) {
           void openExternalLink(job.auth_url, `drive_auth:${endpoint}`);
-          showToast("已打开 Google 授权页，点「Continue / 允许」后回面板点确认即可", "info");
+          showToast(
+            t("已打开 Google 授权页，点「Continue / 允许」后回面板点确认即可", "Google auth page opened. Click Continue / Allow, then Confirm in dashboard."),
+            "info"
+          );
         }
       } else {
         delete state.driveMountJobs[endpoint];
@@ -1927,7 +2337,7 @@ async function handleStartDriveMount(sessionKey: string, endpoint: string) {
       }
     }
   } catch (err: any) {
-    showToast(`启动 Google Drive 挂载失败: ${err?.message || err}`, "error");
+    showToast(`${t("启动 Google Drive 挂载失败", "Drive mount error")}: ${err?.message || err}`, "error");
   } finally {
     state.driveMountBusyEndpoint = null;
     render();
@@ -1946,14 +2356,14 @@ async function handleConfirmDriveMount(jobId: string, endpoint: string) {
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       delete state.driveMountJobs[endpoint];
-      showToast(sc?.error || "Google Drive 挂载失败", "error");
+      showToast(sc?.error || t("Google Drive 挂载失败", "Google Drive mount failed"), "error");
     } else {
       delete state.driveMountJobs[endpoint];
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
     delete state.driveMountJobs[endpoint];
-    showToast(`Google Drive 挂载失败: ${err?.message || err}`, "error");
+    showToast(`${t("Google Drive 挂载失败", "Drive confirm error")}: ${err?.message || err}`, "error");
   } finally {
     state.driveMountBusyEndpoint = null;
     render();
@@ -1973,58 +2383,102 @@ async function handleCancelDriveMount(jobId: string, endpoint: string) {
     if (!res.isError && (res.structuredContent as any)?.snapshot) {
       applySnapshotFromResult(res);
     } else {
-      showToast("已取消挂载 Google Drive", "info");
+      showToast(t("已取消挂载 Google Drive", "Google Drive mount cancelled"), "info");
     }
   } catch (err: any) {
     delete state.driveMountJobs[endpoint];
-    showToast(`取消挂载失败: ${err?.message || err}`, "error");
+    showToast(`${t("取消挂载失败", "Cancel mount error")}: ${err?.message || err}`, "error");
   } finally {
     state.driveMountBusyEndpoint = null;
     render();
   }
 }
 
+function findAssignmentByEndpointOrName(endpointOrName: string) {
+  const assignments = state.currentSnapshot?.cloud.assignments || [];
+  return (
+    assignments.find(
+      (a) => a.endpoint === endpointOrName || (a.name && a.name === endpointOrName)
+    ) || null
+  );
+}
+
 async function handleStopAssignment(endpoint: string) {
   if (state.stoppingEndpoint) return;
   state.stoppingEndpoint = endpoint;
   state.confirmingStopEndpoint = null;
+  state.confirmRestartEndpoint = null;
   render();
   try {
+    // C-8: Inspect active GPU lease and pass owner="dashboard-user" or force=true
+    const assignment = findAssignmentByEndpointOrName(endpoint);
+    const lease =
+      assignment?.lease || state.currentSnapshot?.gpu_leases?.[endpoint] || null;
+    const args: Record<string, unknown> = { endpoint_or_name: endpoint };
+    if (lease) {
+      if (lease.owner === "dashboard-user") {
+        args.owner = "dashboard-user";
+      } else {
+        args.force = true;
+      }
+    }
     const res = await app.callServerTool({
       name: "stop_colab_runtime",
-      arguments: { endpoint_or_name: endpoint },
+      arguments: args,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "停止实例失败", "error");
+      showToast(sc?.error || t("停止实例失败", "Failed to stop runtime"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`停止实例失败: ${err?.message || err}`, "error");
+    showToast(`${t("停止实例失败", "Stop runtime error")}: ${err?.message || err}`, "error");
   } finally {
     state.stoppingEndpoint = null;
     render();
   }
 }
 
-async function handleRestartKernel(endpointOrName: string) {
+async function handleRestartKernel(endpointOrName: string, confirmedForce = false) {
   if (state.restartingEndpoint) return;
+  const assignment = findAssignmentByEndpointOrName(endpointOrName);
+  const ep = assignment?.endpoint || endpointOrName;
+  const lease =
+    assignment?.lease || (ep ? state.currentSnapshot?.gpu_leases?.[ep] : null) || null;
+
+  // C-8: If leased by another owner, require inline confirmation before passing force=true
+  if (lease && lease.owner !== "dashboard-user" && !confirmedForce) {
+    state.confirmRestartEndpoint = ep;
+    state.confirmingStopEndpoint = null;
+    render();
+    return;
+  }
+
+  state.confirmRestartEndpoint = null;
   state.restartingEndpoint = endpointOrName;
   render();
   try {
+    const args: Record<string, unknown> = { session: endpointOrName };
+    if (lease) {
+      if (lease.owner === "dashboard-user") {
+        args.owner = "dashboard-user";
+      } else {
+        args.force = true;
+      }
+    }
     const res = await app.callServerTool({
       name: "restart_colab_kernel",
-      arguments: { session: endpointOrName },
+      arguments: args,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "重启内核失败", "error");
+      showToast(sc?.error || t("重启内核失败", "Failed to restart kernel"), "error");
     } else {
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`重启内核失败: ${err?.message || err}`, "error");
+    showToast(`${t("重启内核失败", "Restart kernel error")}: ${err?.message || err}`, "error");
   } finally {
     state.restartingEndpoint = null;
     render();
@@ -2059,7 +2513,7 @@ async function pollConsoleJob(jobId: string) {
       state.consoleRunning = false;
       state.consoleInterrupting = false;
       state.consoleJobStatus = "error";
-      state.lastExecError = sc?.error || "获取执行进度失败";
+      state.lastExecError = sc?.error || t("获取执行进度失败", "Failed to poll execution progress");
       showToast(state.lastExecError, "error");
       render();
       return;
@@ -2089,10 +2543,13 @@ async function pollConsoleJob(jobId: string) {
         }
       }
       if (state.consoleJobStatus === "interrupted") {
-        showToast("已中断当前执行（内核变量已保留）", "info");
+        showToast(t("已中断当前执行（内核变量已保留）", "Execution interrupted (kernel state preserved)"), "info");
       } else if (state.lastExecResult?.auto_created) {
         showToast(
-          `已自动创建并连接 ${state.lastExecResult.hardware} 实例 ${state.lastExecResult.session}`,
+          t(
+            `已自动创建并连接 ${state.lastExecResult.hardware} 实例 ${state.lastExecResult.session}`,
+            `Auto-launched and connected ${state.lastExecResult.hardware} runtime ${state.lastExecResult.session}`
+          ),
           "success"
         );
       }
@@ -2112,7 +2569,7 @@ async function pollConsoleJob(jobId: string) {
       } else {
         preEl.scrollTop = prevTop;
       }
-      metaEl.textContent = `${state.lastExecResult.session || "初始化中"} · ${state.consoleJobElapsed.toFixed(1)}s`;
+      metaEl.textContent = `${state.lastExecResult.session || t("初始化中", "Initializing")} · ${state.consoleJobElapsed.toFixed(1)}s`;
     } else {
       render();
     }
@@ -2132,7 +2589,7 @@ async function pollConsoleJob(jobId: string) {
     state.consoleRunning = false;
     state.consoleInterrupting = false;
     state.consoleJobStatus = "error";
-    state.lastExecError = `轮询执行状态失败: ${err?.message || err}`;
+    state.lastExecError = `${t("轮询执行状态失败", "Execution poll error")}: ${err?.message || err}`;
     showToast(state.lastExecError, "error");
     render();
   }
@@ -2151,7 +2608,7 @@ async function handleRunConsoleCode() {
 
   const trimmed = state.consoleCode.trim();
   if (!trimmed) {
-    showToast("请先输入 Python 代码或 !shell 命令", "error");
+    showToast(t("请先输入 Python 代码或 !shell 命令", "Enter Python code or !shell command first"), "error");
     return;
   }
 
@@ -2190,7 +2647,7 @@ async function handleRunConsoleCode() {
     if (res.isError || !sc?.job_id) {
       state.consoleRunning = false;
       state.consoleJobStatus = "error";
-      state.lastExecError = sc?.error || "启动执行失败";
+      state.lastExecError = sc?.error || t("启动执行失败", "Failed to start execution");
       showToast(state.lastExecError, "error");
       render();
       return;
@@ -2207,7 +2664,7 @@ async function handleRunConsoleCode() {
   } catch (err: any) {
     state.consoleRunning = false;
     state.consoleJobStatus = "error";
-    state.lastExecError = `执行失败: ${err?.message || err}`;
+    state.lastExecError = `${t("执行失败", "Execution error")}: ${err?.message || err}`;
     showToast(state.lastExecError, "error");
     render();
   }
@@ -2225,14 +2682,14 @@ async function handleInterruptConsole() {
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       state.consoleInterrupting = false;
-      showToast(sc?.error || "中断请求发送失败", "error");
+      showToast(sc?.error || t("中断请求发送失败", "Failed to send interrupt"), "error");
       render();
     } else {
-      showToast("已发送中断信号 (KeyboardInterrupt)，等待内核响应…", "info");
+      showToast(t("已发送中断信号 (KeyboardInterrupt)，等待内核响应…", "KeyboardInterrupt sent, waiting for kernel..."), "info");
     }
   } catch (err: any) {
     state.consoleInterrupting = false;
-    showToast(`中断失败: ${err?.message || err}`, "error");
+    showToast(`${t("中断失败", "Interrupt error")}: ${err?.message || err}`, "error");
     render();
   }
 }
@@ -2251,11 +2708,11 @@ async function handleUploadPickedFile(file: File) {
   if (state.filesUploading) return;
   const targetSession = state.filesSession || getActiveFileSession();
   if (!targetSession) {
-    showToast("当前没有运行中的云端服务器", "error");
+    showToast(t("当前没有运行中的云端服务器", "No active cloud runtime"), "error");
     return;
   }
   if (file.size > 20 * 1024 * 1024) {
-    showToast("文件超过 20 MB，请点击「大文件/目录」按本机路径上传", "error");
+    showToast(t("文件超过 20 MB，请点击「大文件/rsync」按本机路径上传", "File exceeds 20 MB; use Large / rsync path upload instead"), "error");
     state.filesShowPathUpload = true;
     render();
     return;
@@ -2277,15 +2734,15 @@ async function handleUploadPickedFile(file: File) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "上传文件失败", "error");
+      showToast(sc?.error || t("上传文件失败", "Upload failed"), "error");
     } else {
-      showToast(`已上传至 ${sc?.remote_path || file.name}`, "success");
+      showToast(`${t("已上传至", "Uploaded to")} ${sc?.remote_path || file.name}`, "success");
       state.filesUploading = false;
       await handleLoadFiles(state.filesPath || "/content", targetSession);
       return;
     }
   } catch (err: any) {
-    showToast(`上传文件失败: ${err?.message || err}`, "error");
+    showToast(`${t("上传文件失败", "Upload error")}: ${err?.message || err}`, "error");
   } finally {
     state.filesUploading = false;
     render();
@@ -2297,11 +2754,11 @@ async function handleUploadLocalPath() {
   const targetSession = state.filesSession || getActiveFileSession();
   const localPath = state.filesLocalUploadDraft.trim();
   if (!targetSession) {
-    showToast("当前没有运行中的云端服务器", "error");
+    showToast(t("当前没有运行中的云端服务器", "No active cloud runtime"), "error");
     return;
   }
   if (!localPath) {
-    showToast("请先输入本机文件或文件夹路径", "error");
+    showToast(t("请先输入本机文件或文件夹路径", "Enter a local file or directory path first"), "error");
     return;
   }
   const baseName = localPath.replace(/[\\/]+$/, "").split(/[\\/]/).pop() || "upload";
@@ -2322,16 +2779,16 @@ async function handleUploadLocalPath() {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "上传失败", "error");
+      showToast(sc?.error || t("上传失败", "Upload failed"), "error");
     } else {
       state.filesLocalUploadDraft = "";
-      showToast(`已上传至 ${sc?.remote_path || remoteTarget}`, "success");
+      showToast(`${t("已上传至", "Uploaded to")} ${sc?.remote_path || remoteTarget}`, "success");
       state.filesUploading = false;
       await handleLoadFiles(state.filesPath || "/content", targetSession);
       return;
     }
   } catch (err: any) {
-    showToast(`上传失败: ${err?.message || err}`, "error");
+    showToast(`${t("上传失败", "Upload error")}: ${err?.message || err}`, "error");
   } finally {
     state.filesUploading = false;
     render();
@@ -2355,14 +2812,14 @@ async function handleDownloadRemoteFile(remotePath: string) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "下载云端文件失败", "error");
+      showToast(sc?.error || t("下载云端文件失败", "Download failed"), "error");
     } else {
       state.filesLastDownloaded = sc?.local_path || null;
       const trTag = sc?.transport === "rsync" ? " (SSH rsync)" : "";
       showToast(`${t("已下载到", "Downloaded to")} ${sc?.local_path || "Downloads"}${trTag}`, "success");
     }
   } catch (err: any) {
-    showToast(`下载失败: ${err?.message || err}`, "error");
+    showToast(`${t("下载失败", "Download error")}: ${err?.message || err}`, "error");
   } finally {
     state.filesDownloadingPath = null;
     render();
@@ -2382,13 +2839,13 @@ async function handleSaveBillingDay(dayValue: number, monthlyGrant = 0) {
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
-      showToast(sc?.error || "保存发放日失败", "error");
+      showToast(sc?.error || t("保存发放日失败", "Failed to save billing day"), "error");
     } else {
       state.showBillingEditor = false;
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
-    showToast(`保存发放日失败: ${err?.message || err}`, "error");
+    showToast(`${t("保存发放日失败", "Save billing day error")}: ${err?.message || err}`, "error");
   } finally {
     state.savingBillingDay = false;
     render();
@@ -2405,12 +2862,12 @@ async function refreshPricingNow() {
       arguments: { refresh_pricing: true },
     });
     if (res.isError) {
-      showToast("刷新机型与费率失败，请稍后重试", "error");
+      showToast(t("刷新机型与费率失败，请稍后重试", "Failed to sync pricing rates"), "error");
     } else {
       applySnapshotFromResult(res, false);
     }
   } catch (err: any) {
-    showToast(`刷新机型与费率失败: ${err?.message || err}`, "error");
+    showToast(`${t("刷新机型与费率失败", "Pricing sync error")}: ${err?.message || err}`, "error");
   } finally {
     state.isRefreshingPricing = false;
     render();
@@ -2420,6 +2877,15 @@ async function refreshPricingNow() {
 function render() {
   const root = document.getElementById("app");
   if (!root) return;
+
+  // H-19: Save xterm focus & scrollTop before replacing root.innerHTML
+  const xtermMountBefore = document.getElementById("xterm-mount");
+  const activeElBefore = document.activeElement;
+  const xtermWasFocused = Boolean(
+    xtermMountBefore && activeElBefore && xtermMountBefore.contains(activeElBefore)
+  );
+  const prevXtermViewport = xtermMountBefore?.querySelector(".xterm-viewport") as HTMLElement | null;
+  const prevXtermScrollTop = prevXtermViewport ? prevXtermViewport.scrollTop : null;
 
   // Preserve console output scroll state across full re-renders
   const prevPre = document.getElementById("console-live-pre");
@@ -2489,7 +2955,7 @@ function render() {
     `
       : "";
 
-  let bodyHtml = `<div class="card"><div class="empty-desc">正在读取 Google Colab 云端状态...</div></div>`;
+  let bodyHtml = `<div class="card"><div class="empty-desc">${escapeHtml(t("正在读取 Google Colab 云端状态...", "Loading Google Colab cloud status..."))}</div></div>`;
   if (snap) {
     if (state.showSettings) {
       bodyHtml = renderSettingsPanel(snap);
@@ -2527,7 +2993,7 @@ function render() {
           </button>
           <button id="btn-settings" class="btn btn-secondary btn-sm btn-icon-rel ${state.showSettings ? "btn-settings-active" : ""}" title="${escapeHtml(t("插件设置与更新检查", "Settings & updates"))}">
             ${ICONS.gear}
-            ${hasVisibleUpdate ? `<span class="update-dot" aria-label="有新版本"></span>` : ""}
+            ${hasVisibleUpdate ? `<span class="update-dot" aria-label="${escapeHtml(t("有新版本", "Update available"))}"></span>` : ""}
           </button>
         </div>
       </header>
@@ -2536,6 +3002,8 @@ function render() {
 
       ${tabsHtml}
 
+      <div id="global-pending-shutdowns">${renderPendingShutdownsBanner(snap)}</div>
+
       ${renderOtherAccountsBurnBanner(snap)}
 
       ${
@@ -2543,7 +3011,10 @@ function render() {
           ? `<div class="alert-banner alert-warn restart-banner">
               <div class="alert-banner-text">
                 ${ICONS.alert}
-                <span><strong>插件已更新至 v${escapeHtml(snap.update.disk_version || snap.update.current_version)}</strong>（当前运行 v${escapeHtml(snap.update.running_version || "")}）：直接重启 Antigravity，或在「自定义」管理中<strong>禁用再重新启用</strong>该插件即可生效。</span>
+                <span>${t(
+                  `<strong>插件已更新至 v${escapeHtml(snap.update.disk_version || snap.update.current_version)}</strong>（当前运行 v${escapeHtml(snap.update.running_version || "")}）：直接重启 Antigravity，或在「自定义」管理中<strong>禁用再重新启用</strong>该插件即可生效。`,
+                  `<strong>Plugin updated to v${escapeHtml(snap.update.disk_version || snap.update.current_version)}</strong> (running v${escapeHtml(snap.update.running_version || "")}): restart Antigravity or toggle the plugin off and back on to apply.`
+                )}</span>
               </div>
             </div>`
           : ""
@@ -2560,8 +3031,27 @@ function render() {
     ${renderUpdatePopup(snap)}
   `;
 
+  // H-19: Programmatically sync inline editor textarea value so leading \n is never stripped by HTML5 parser
+  const editorTa = document.getElementById("file-editor-textarea") as HTMLTextAreaElement | null;
+  if (editorTa && editorTa.value !== state.editorContent) {
+    editorTa.value = state.editorContent;
+  }
+
   bindEvents();
   attachXtermToDom();
+
+  // H-19: Restore xterm scrollTop & focus after DOM re-attach
+  if (state.showTerminal && state.activeTab === "console" && !state.showSettings) {
+    if (prevXtermScrollTop !== null) {
+      const nextViewport = document.querySelector("#xterm-mount .xterm-viewport") as HTMLElement | null;
+      if (nextViewport) {
+        nextViewport.scrollTop = prevXtermScrollTop;
+      }
+    }
+    if (xtermWasFocused && xtermInstance) {
+      xtermInstance.focus();
+    }
+  }
 
   const nextPre = document.getElementById("console-live-pre");
   if (nextPre) {
@@ -2590,10 +3080,12 @@ function bindEvents() {
   document.getElementById("btn-open-gcp-tos")?.addEventListener("click", () => {
     if (state.publicApiTosUrl) void openExternalLink(state.publicApiTosUrl, "gcp_tos");
   });
+  // M-20: Immediately persist API backend selection via colab_public_api(action="set_backend")
   document.getElementById("set-api-backend")?.addEventListener("change", (e) => {
     const v = (e.target as HTMLSelectElement).value;
     if (v === "auto" || v === "public" || v === "tunnel") {
       state.settingsApiBackendDraft = v;
+      void handlePublicApiAction("set_backend");
     }
   });
   document.getElementById("set-quiet-enabled")?.addEventListener("change", (e) => {
@@ -2612,14 +3104,8 @@ function bindEvents() {
     state.settingsRsyncThresholdDraft = Number((e.target as HTMLInputElement).value || 16);
   });
 
-  // 60s Pre-Shutdown Cancel Buffer
-  root.querySelectorAll<HTMLButtonElement>("[data-cancel-shutdown]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const target = btn.dataset.cancelShutdown;
-      const ep = btn.dataset.cancelEp || target || "";
-      if (target) void handleCancelPendingShutdown(target, ep);
-    });
-  });
+  // 60s Pre-Shutdown Cancel Buffer (H-20)
+  bindPendingShutdownEvents(root);
 
   // Multi-Agent GPU Leases
   root.querySelectorAll<HTMLButtonElement>("[data-lease-acquire]").forEach((btn) => {
@@ -2636,7 +3122,7 @@ function bindEvents() {
     });
   });
 
-  // Embedded xterm.js SSH Terminal
+  // Embedded xterm.js SSH Terminal (C-12, C-13, H-19)
   root.querySelectorAll<HTMLButtonElement>("[data-open-terminal]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.openTerminal;
@@ -2655,17 +3141,14 @@ function bindEvents() {
   });
   document.getElementById("btn-term-clear")?.addEventListener("click", () => {
     xtermInstance?.clear();
+    xtermInstance?.focus();
   });
   document.getElementById("btn-term-ctrlc")?.addEventListener("click", () => {
-    if (state.terminalId && state.terminalConnected) {
-      void app.callServerTool({
-        name: "app_terminal",
-        arguments: { action: "write", term_id: state.terminalId, data: "\x03" },
-      });
-    }
+    enqueueTerminalWrite("\x03", true);
+    xtermInstance?.focus();
   });
 
-  // Inline Remote Text File Viewer / Editor
+  // Inline Remote Text File Viewer / Editor (H-19)
   root.querySelectorAll<HTMLButtonElement>("[data-edit-file]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const rp = btn.dataset.editFile;
@@ -2674,6 +3157,10 @@ function bindEvents() {
   });
   document.getElementById("file-editor-textarea")?.addEventListener("input", (e) => {
     state.editorContent = (e.target as HTMLTextAreaElement).value;
+    const dirtyBadge = document.getElementById("editor-dirty-badge");
+    if (dirtyBadge) {
+      dirtyBadge.hidden = state.editorContent === state.editorOriginalContent;
+    }
   });
   document.getElementById("btn-editor-reload")?.addEventListener("click", () => {
     if (state.editorPath) void handleOpenFileEditor(state.editorPath);
@@ -2685,9 +3172,27 @@ function bindEvents() {
     void handleSaveFileEditor(true);
   });
   document.getElementById("btn-editor-close")?.addEventListener("click", () => {
-    state.editorPath = null;
-    state.editorError = null;
-    state.editorConflict = false;
+    requestEditorDiscardOrRun(
+      t(
+        `文件 ${state.editorPath || ""} 有未保存修改，确认放弃并关闭？`,
+        `Unsaved changes in ${state.editorPath || ""}. Discard edits and close?`
+      ),
+      () => {
+        clearEditorState();
+        render();
+      }
+    );
+  });
+  document.getElementById("btn-editor-discard-confirm")?.addEventListener("click", () => {
+    const fn = pendingEditorDiscardAction;
+    state.editorDiscardPrompt = null;
+    pendingEditorDiscardAction = null;
+    if (fn) fn();
+    else render();
+  });
+  document.getElementById("btn-editor-discard-cancel")?.addEventListener("click", () => {
+    state.editorDiscardPrompt = null;
+    pendingEditorDiscardAction = null;
     render();
   });
 
@@ -2852,18 +3357,13 @@ function bindEvents() {
     openSettingsDrawer();
   });
   document.getElementById("btn-goto-sniper")?.addEventListener("click", () => {
-    state.activeTab = "sniper";
-    render();
+    setActiveTab("sniper");
   });
   document.getElementById("btn-sniper-goto-overview")?.addEventListener("click", () => {
-    state.activeTab = "overview";
-    render();
+    setActiveTab("overview");
   });
   document.getElementById("tab-sniper")?.addEventListener("click", () => {
-    if (state.activeTab !== "sniper") {
-      state.activeTab = "sniper";
-      render();
-    }
+    setActiveTab("sniper");
   });
   root.querySelectorAll<HTMLButtonElement>("[data-sniper-hw]").forEach((btn) => {
     btn.addEventListener("click", () => {
@@ -2930,8 +3430,18 @@ function bindEvents() {
     state.sniperMode = "cli";
     render();
   });
+  document.getElementById("btn-web-pair-chrome")?.addEventListener("click", () => {
+    void handleWebSniperAction("pair_extension");
+  });
+  document.getElementById("btn-web-pair-chrome-banner")?.addEventListener("click", () => {
+    void handleWebSniperAction("pair_extension");
+  });
+  document.getElementById("btn-web-switch-cli")?.addEventListener("click", () => {
+    state.sniperMode = "cli";
+    render();
+  });
   document.getElementById("btn-web-open-colab")?.addEventListener("click", () => {
-    void openExternalLink("https://colab.research.google.com/", "colab_web");
+    void openExternalLink("https://colab.research.google.com/#create=true", "colab_web");
   });
   document.getElementById("btn-web-sniper-start")?.addEventListener("click", () => {
     void handleWebSniperAction("start");
@@ -3139,7 +3649,7 @@ function bindEvents() {
       const rport = Number(state.sshCustomRemotePortDraft || 0);
       const lport = Number(state.sshCustomLocalPortDraft || 0) || rport;
       if (!rport || rport < 1 || rport > 65535) {
-        showToast("请输入有效的远端端口号 (1~65535)", "error");
+        showToast(t("请输入有效的远端端口号 (1~65535)", "Enter a valid remote port (1–65535)"), "error");
         return;
       }
       if (sess && ep) void handlePortForwardStart(sess, ep, rport, lport);
@@ -3341,20 +3851,13 @@ function bindEvents() {
   });
 
   document.getElementById("tab-overview")?.addEventListener("click", () => {
-    if (state.activeTab !== "overview") {
-      state.activeTab = "overview";
-      render();
-    }
+    setActiveTab("overview");
   });
   document.getElementById("tab-console")?.addEventListener("click", () => {
-    if (state.activeTab !== "console") {
-      state.activeTab = "console";
-      render();
-    }
+    setActiveTab("console");
   });
   document.getElementById("btn-goto-console")?.addEventListener("click", () => {
-    state.activeTab = "console";
-    render();
+    setActiveTab("console");
   });
 
   document.getElementById("btn-begin-auth")?.addEventListener("click", () => {
@@ -3474,7 +3977,7 @@ function bindEvents() {
     const val = Math.round(Number(state.billingDayDraft || 0));
     const grantVal = Math.round(Number(state.billingGrantDraft || 0));
     if (!Number.isFinite(grantVal) || grantVal < 1 || grantVal > 100000) {
-      showToast("每月发放额度需为 1 ~ 100000 之间的正整数", "error");
+      showToast(t("每月发放额度需为 1 ~ 100000 之间的正整数", "Monthly grant must be between 1 and 100,000 CU"), "error");
       return;
     }
     if (val >= 1 && val <= 31) void handleSaveBillingDay(val, grantVal);
@@ -3484,14 +3987,33 @@ function bindEvents() {
   });
 
   document.getElementById("console-target-select")?.addEventListener("change", (e) => {
-    state.consoleTarget = (e.target as HTMLSelectElement).value;
-    state.filesSession = null;
-    state.filesEntries = [];
-    state.filesError = null;
-    render();
-    if (state.showFileBrowser && state.consoleTarget.startsWith("session:")) {
-      void handleLoadFiles("/content", state.consoleTarget.slice("session:".length));
+    const nextTarget = (e.target as HTMLSelectElement).value;
+    const nextSession = nextTarget.startsWith("session:") ? nextTarget.slice("session:".length) : "";
+    const applySwitch = () => {
+      if (state.editorPath && state.editorSession !== nextSession) {
+        clearEditorState();
+      }
+      state.consoleTarget = nextTarget;
+      state.filesSession = null;
+      state.filesEntries = [];
+      state.filesError = null;
+      render();
+      if (state.showFileBrowser && nextTarget.startsWith("session:")) {
+        void handleLoadFiles("/content", nextSession);
+      }
+    };
+    if (state.editorPath && state.editorSession !== nextSession && isEditorDirty()) {
+      (e.target as HTMLSelectElement).value = state.consoleTarget;
+      requestEditorDiscardOrRun(
+        t(
+          `文件 ${state.editorPath} (${state.editorSession || ""}) 有未保存修改，确认放弃并切换目标实例？`,
+          `Unsaved changes in ${state.editorPath} (${state.editorSession || ""}). Discard edits and switch runtime?`
+        ),
+        applySwitch
+      );
+      return;
     }
+    applySwitch();
   });
   document.getElementById("btn-toggle-history")?.addEventListener("click", () => {
     state.showConsoleHistory = !state.showConsoleHistory;
@@ -3690,8 +4212,7 @@ function bindEvents() {
       const key = btn.dataset.useConsole;
       if (key) {
         state.consoleTarget = `session:${key}`;
-        state.activeTab = "console";
-        render();
+        setActiveTab("console");
         document.getElementById("console-code-input")?.focus();
       }
     });
@@ -3701,10 +4222,28 @@ function bindEvents() {
     btn.addEventListener("click", () => {
       const key = btn.dataset.openFiles;
       if (key) {
-        state.consoleTarget = `session:${key}`;
-        state.activeTab = "console";
-        state.showFileBrowser = true;
-        void handleLoadFiles("/content", key);
+        const openForVm = () => {
+          if (state.editorPath && state.editorSession !== key) {
+            clearEditorState();
+          }
+          state.consoleTarget = `session:${key}`;
+          state.showFileBrowser = true;
+          setActiveTab("console");
+          void handleLoadFiles("/content", key);
+        };
+        if (state.editorPath && state.editorSession !== key && isEditorDirty()) {
+          state.showFileBrowser = true;
+          setActiveTab("console");
+          requestEditorDiscardOrRun(
+            t(
+              `文件 ${state.editorPath} (${state.editorSession || ""}) 有未保存修改，确认放弃并打开 ${key} 的文件列表？`,
+              `Unsaved changes in ${state.editorPath} (${state.editorSession || ""}). Discard edits and browse ${key}?`
+            ),
+            openForVm
+          );
+          return;
+        }
+        openForVm();
       }
     });
   });
@@ -3714,10 +4253,28 @@ function bindEvents() {
       const key = btn.dataset.openDriveFiles;
       const drivePath = btn.dataset.drivePath || "/content/drive/MyDrive";
       if (key) {
-        state.consoleTarget = `session:${key}`;
-        state.activeTab = "console";
-        state.showFileBrowser = true;
-        void handleLoadFiles(drivePath, key);
+        const openDriveForVm = () => {
+          if (state.editorPath && state.editorSession !== key) {
+            clearEditorState();
+          }
+          state.consoleTarget = `session:${key}`;
+          state.showFileBrowser = true;
+          setActiveTab("console");
+          void handleLoadFiles(drivePath, key);
+        };
+        if (state.editorPath && state.editorSession !== key && isEditorDirty()) {
+          state.showFileBrowser = true;
+          setActiveTab("console");
+          requestEditorDiscardOrRun(
+            t(
+              `文件 ${state.editorPath} (${state.editorSession || ""}) 有未保存修改，确认放弃并打开 ${key} 的云盘？`,
+              `Unsaved changes in ${state.editorPath} (${state.editorSession || ""}). Discard edits and open Drive on ${key}?`
+            ),
+            openDriveForVm
+          );
+          return;
+        }
+        openDriveForVm();
       }
     });
   });
@@ -3756,7 +4313,19 @@ function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>("[data-restart-kernel]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const key = btn.dataset.restartKernel;
-      if (key) void handleRestartKernel(key);
+      if (key) void handleRestartKernel(key, false);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-confirm-restart]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.confirmRestart;
+      if (key) void handleRestartKernel(key, true);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-cancel-restart]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.confirmRestartEndpoint = null;
+      render();
     });
   });
 
@@ -3770,6 +4339,7 @@ function bindEvents() {
   root.querySelectorAll<HTMLButtonElement>("[data-ask-stop]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.confirmingStopEndpoint = btn.dataset.askStop || null;
+      state.confirmRestartEndpoint = null;
       render();
     });
   });
@@ -3793,7 +4363,8 @@ app.ontoolinput = () => {
 };
 
 app.ontoolresult = (result) => {
-  applySnapshotFromResult(result);
+  // H-19: Never clobber active #xterm-mount or #file-editor-textarea focus/undo on external tool results
+  applySnapshotFromResult(result, isEditingInTerminalOrEditor());
 };
 
 app.onhostcontextchanged = (ctx) => {
@@ -3810,8 +4381,13 @@ app.onteardown = async () => {
     window.clearInterval(state.sniperPollTimer);
     state.sniperPollTimer = null;
   }
+  if (pendingShutdownTimer !== null) {
+    window.clearInterval(pendingShutdownTimer);
+    pendingShutdownTimer = null;
+  }
   stopConsolePolling();
   terminalPollEpoch++;
+  resetTerminalWriteQueue();
   if (state.terminalId) {
     const tid = state.terminalId;
     state.terminalId = null;
@@ -3838,7 +4414,8 @@ async function init() {
   const ctx = app.getHostContext();
   if (ctx?.theme) applyDocumentTheme(ctx.theme);
   if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-  if (ctx?.locale && !state.prefsInitialized) {
+  const savedLocale = state.currentSnapshot?.preferences?.ui_locale;
+  if (ctx?.locale && savedLocale !== "zh" && savedLocale !== "en") {
     const det = setLocale(ctx.locale);
     state.uiLocale = det;
     render();

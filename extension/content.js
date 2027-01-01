@@ -210,12 +210,64 @@
     return null;
   }
 
+  function isShadowAncestor(ancestor, node) {
+    let cur = node;
+    while (cur) {
+      if (cur === ancestor) return true;
+      cur = cur.parentNode || (cur instanceof ShadowRoot ? cur.host : null);
+    }
+    return false;
+  }
+
+  function getControlMeta(el) {
+    const root = el.getRootNode ? el.getRootNode() : null;
+    const host = root instanceof ShadowRoot ? root.host : null;
+    const attrs = (node) =>
+      node
+        ? [
+            node.getAttribute("aria-label") || "",
+            node.getAttribute("title") || "",
+            node.id || "",
+            typeof node.className === "string" ? node.className : "",
+          ]
+        : [];
+    const label = [...attrs(el), ...attrs(host)].join(" ").replace(/\s+/g, " ").trim();
+    const text = getDeepText(el).trim();
+    const hasPopup =
+      el.getAttribute("aria-haspopup") ||
+      (host ? host.getAttribute("aria-haspopup") : "") ||
+      "";
+    return { label, text, hasPopup: String(hasPopup).toLowerCase() };
+  }
+
   async function tryExpandCollapsedHeader() {
+    // Never collapse an already-visible menu bar or header
+    if (findRuntimeMenuButton()) return true;
+    const menuBar = document.querySelector(
+      "#top-toolbar [role='menubar'], #header [role='menubar'], .colab-menubar, colab-menubar, [role='menubar']"
+    );
+    if (menuBar && isVisible(menuBar) && menuBar.getBoundingClientRect().height > 0) {
+      return false;
+    }
     const toggles = queryAllDeep(
       "#toggle-header-button, [id*='toggle-header'], [aria-label*='Toggle header' i], [aria-label*='切换标题'], [aria-label*='切換標題'], [title*='Toggle header' i]"
     );
     const toggle = toggles.find((el) => isVisible(el));
     if (!toggle) return false;
+    const ariaExpanded = toggle.getAttribute("aria-expanded");
+    if (ariaExpanded === "true") {
+      return false;
+    }
+    const headerEl =
+      document.querySelector("#header, colab-header, #top-menubar") || menuBar;
+    const headerCollapsed =
+      ariaExpanded === "false" ||
+      !headerEl ||
+      !isVisible(headerEl) ||
+      headerEl.getBoundingClientRect().height === 0;
+    if (!headerCollapsed) {
+      return false;
+    }
     toggle.click();
     await sleep(450);
     return Boolean(findRuntimeMenuButton());
@@ -226,27 +278,59 @@
       document.querySelector("colab-connect-button") ||
       document.querySelector("#top-toolbar colab-connect-button");
     if (!host) return null;
-    const candidates = queryAllDeep(
+    const rawCandidates = queryAllDeep(
       "button, colab-toolbar-button, md-icon-button, [role='button']",
       host
     ).filter((el) => isVisible(el));
-    const byAria = candidates.find((el) => {
-      const label = [
-        el.getAttribute("aria-label") || "",
-        el.getAttribute("title") || "",
-        el.id || "",
-      ]
-        .join(" ")
-        .trim();
-      return (
-        /connect-dropdown|additional\s+connection|其他连接选项|其他連線選項|その他の接続オプション|추가\s*연결\s*옵션|dropdown|下拉/i.test(
-          label
-        ) || el.getAttribute("aria-haspopup") === "menu"
-      );
+
+    // Deduplicate Shadow DOM host vs inner <button> elements by keeping innermost controls
+    const leafCandidates = rawCandidates.filter(
+      (el) => !rawCandidates.some((other) => other !== el && isShadowAncestor(el, other))
+    );
+
+    const forbiddenRe = /disconnect|manage|terminate|断开|中斷|管理|终止|終止/i;
+    const safeCandidates = leafCandidates.filter((el) => {
+      const meta = getControlMeta(el);
+      const combined = `${meta.label} ${meta.text}`;
+      return !forbiddenRe.test(combined);
     });
-    if (byAria) return byAria;
-    // Rightmost button inside colab-connect-button is normally the dropdown arrow when >=2 buttons exist.
-    return candidates.length >= 2 ? candidates[candidates.length - 1] : null;
+
+    const explicitDropdownRe =
+      /connect-dropdown|additional\s+connection|more\s+options|more\s+actions|dropdown|arrow|chevron|caret|menu|其他连接选项|其他連線選項|更多选项|更多選項|その他の接続オプション|추가\s*연결\s*옵션|下拉/i;
+    const byExplicit = safeCandidates.find((el) => {
+      const meta = getControlMeta(el);
+      if (["menu", "true", "listbox"].includes(meta.hasPopup)) {
+        return true;
+      }
+      return explicitDropdownRe.test(meta.label);
+    });
+    if (byExplicit) return byExplicit;
+
+    // Right-side split-button caret only when >=2 horizontally distinct buttons exist
+    // and the rightmost button is a narrow icon-only caret (never the main Connect button).
+    const withRects = safeCandidates
+      .map((el) => ({ el, rect: el.getBoundingClientRect(), meta: getControlMeta(el) }))
+      .filter((x) => x.rect.width > 0 && x.rect.height > 0)
+      .sort((a, b) => a.rect.left - b.rect.left);
+
+    const distinctCols = [];
+    for (const item of withRects) {
+      if (distinctCols.length === 0 || item.rect.left - distinctCols[distinctCols.length - 1].rect.left >= 12) {
+        distinctCols.push(item);
+      }
+    }
+    if (distinctCols.length >= 2) {
+      const rightmost = distinctCols[distinctCols.length - 1];
+      const txtLower = rightmost.meta.text.toLowerCase();
+      const isMainConnectLabel =
+        /^(connect|reconnect|连接|重新连接|連線|重新連線)\b/i.test(txtLower) ||
+        txtLower.includes("ram") ||
+        txtLower.includes("disk");
+      if (!isMainConnectLabel && rightmost.rect.width <= 44 && txtLower.length <= 2) {
+        return rightmost.el;
+      }
+    }
+    return null;
   }
 
   async function clickChangeRuntimeMenuItem() {
@@ -361,7 +445,7 @@
       if (!candidateText || !re.test(candidateText)) continue;
 
       if (radio.disabled || radio.getAttribute("aria-disabled") === "true") {
-        return { ok: false, reason: `目标规格 ${targetUpper} 当前在网页弹窗中不可选` };
+        return { ok: false, unavailable: true, reason: `目标规格 ${targetUpper} 当前在网页弹窗中不可选` };
       }
       radio.click();
       await sleep(220);
@@ -445,16 +529,24 @@
     return false;
   }
 
+  const SPECIFIC_ACCEL_TARGETS = new Set(["H100", "G4", "A100", "L4", "T4", "V5E1", "V6E1"]);
+
   function matchesTarget(conn, targetHw) {
     if (!conn.connected) return false;
     const targetUpper = String(targetHw || "A100").toUpperCase();
     if (targetUpper === "CPU") return true;
     // Never classify a plain CPU runtime as a successfully acquired GPU/TPU
     if (conn.isCpu) return false;
-    if (conn.gpuHint && conn.gpuHint !== "GPU") {
-      return conn.gpuHint.toUpperCase() === targetUpper || targetUpper.startsWith(conn.gpuHint.toUpperCase());
+    const hintUpper = String(conn.gpuHint || "").toUpperCase();
+    if (SPECIFIC_ACCEL_TARGETS.has(targetUpper)) {
+      // Do not treat generic "GPU" as matching a specific card; let backend adopt verify exact hardware
+      if (!hintUpper || hintUpper === "GPU") return false;
+      return hintUpper === targetUpper || targetUpper.startsWith(hintUpper);
     }
-    return true;
+    if (hintUpper && hintUpper !== "GPU") {
+      return hintUpper === targetUpper || targetUpper.startsWith(hintUpper);
+    }
+    return Boolean(hintUpper);
   }
 
   async function runAttempt(targetHw, highMem) {
@@ -494,6 +586,9 @@
     const sel = await selectHardwareInDialog(dlg, targetHw, highMem);
     if (!sel.ok) {
       dismissInformationalDialog(dlg);
+      if (sel.unavailable) {
+        return { status: "unavailable", outcome: "miss", message: sel.reason };
+      }
       return { status: "retry", message: sel.reason };
     }
 
@@ -524,6 +619,12 @@
         message: `已成功连上 ${afterConn.gpuHint || targetHw}`,
       };
     }
+    if (afterConn.connected && !afterConn.isCpu && (!afterConn.gpuHint || afterConn.gpuHint === "GPU")) {
+      return {
+        status: "waiting",
+        message: `网页端已连上 GPU（型号待确认），等待 ColabHub 后端核验是否为 ${targetHw}`,
+      };
+    }
 
     const errDlg = detectBackendErrorDialog();
     if (errDlg) {
@@ -531,7 +632,8 @@
         errDlg.text.includes("usage limit") || errDlg.text.includes("使用上限");
       dismissInformationalDialog(errDlg.dialog);
       return {
-        status: "retry",
+        status: "unavailable",
+        outcome: "miss",
         backoffSec: isQuota ? 180 : 45,
         message: isQuota
           ? "触发网页端配额冷却提示，自动延长退避等待"
@@ -545,19 +647,30 @@
     };
   }
 
-  function probePageState() {
+  function probePageState(attempt = 0) {
     const conn = isRuntimeConnected();
     const txt = getConnectWidgetText().toLowerCase();
+    const pageHidden = document.visibilityState === "hidden";
+    // Plain "Connect" / "连接" on a brand-new unconnected tab must NOT be treated as a false disconnect.
+    const explicitDisconnect =
+      txt.includes("reconnect") ||
+      txt.includes("重新连接") ||
+      txt.includes("重新連線") ||
+      txt.includes("disconnected") ||
+      txt.includes("已断开") ||
+      txt.includes("已中斷") ||
+      txt.includes("runtime disconnected");
     const looksDisconnected =
       !conn.connected &&
       !conn.connecting &&
-      (txt.includes("reconnect") || txt.includes("重新连接") || txt.includes("重新連線") || txt.includes("connect") || txt.includes("连接"));
+      (explicitDisconnect || (pageHidden && Number(attempt) > 0));
     return {
       connected: conn.connected,
       connecting: Boolean(conn.connecting),
       isCpu: Boolean(conn.isCpu),
       gpuHint: conn.gpuHint || "",
-      pageHidden: document.visibilityState === "hidden",
+      pageHidden,
+      explicitDisconnect,
       looksDisconnected,
     };
   }
@@ -565,7 +678,7 @@
   chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
     if (msg && msg.type === "COLABHUB_PROBE_STATE") {
       try {
-        sendResponse({ ok: true, ...probePageState() });
+        sendResponse({ ok: true, ...probePageState(msg.attempt || 0) });
       } catch (err) {
         sendResponse({ ok: false, error: err?.message || String(err) });
       }

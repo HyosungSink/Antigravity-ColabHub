@@ -26,28 +26,54 @@ function renderWebSniper(snap: Snapshot): string {
   const accounts = snap.accounts?.items || [];
 
   const statusPill = ws?.paused_human
-    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>等待人工验证</span>`
+    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(t("等待人工验证", "Human Check Needed"))}</span>`
     : isWatching
-    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>网页接管监听中 · 第 ${ws?.checks || 0} 次巡检</span>`
+    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`网页接管监听中 · 第 ${ws?.checks || 0} 次巡检`, `Watching Web · Check #${ws?.checks || 0}`))}</span>`
     : ws?.adopted_runtime
-    ? `<span class="pill pill-ok">已接管 ${escapeHtml(ws.adopted_runtime.hardware)}</span>`
-    : `<span class="pill pill-muted">待命</span>`;
+    ? `<span class="pill pill-ok">${escapeHtml(t(`已接管 ${ws.adopted_runtime.hardware}`, `Adopted ${ws.adopted_runtime.hardware}`))}</span>`
+    : `<span class="pill pill-muted">${escapeHtml(t("待命", "Standby"))}</span>`;
 
   const extPill = extConnected
-    ? `<span class="tag tag-ok">Chrome 扩展已连接 · ${escapeHtml(ws?.extension_state || "online")}</span>`
-    : `<span class="tag">独立 Webhook / 手动接管模式</span>`;
+    ? `<span class="tag tag-ok">${escapeHtml(t(`Chrome 扩展已连接 · ${ws?.extension_state || "online"}`, `Chrome Extension Connected · ${ws?.extension_state || "online"}`))}</span>`
+    : `<span class="tag">${escapeHtml(t("独立 Webhook / 手动接管模式", "Standalone Webhook / Manual Adopt"))}</span>`;
 
   const humanBanner = ws?.paused_human
     ? `
       <div class="alert-banner alert-warn">
         <div class="alert-banner-text">
           ${ICONS.alert}
-          <span>Colab 网页端触发登录确认或人机验证（${escapeHtml(ws.paused_reason || "human_check")}），已安全暂停自动操作。请在 Chrome 中手动完成后点击恢复。</span>
+          <span>${escapeHtml(
+            t(
+              `Colab 网页端触发登录确认或人机验证（${ws.paused_reason || "human_check"}），已安全暂停自动操作。请在 Chrome 中手动完成后点击恢复。`,
+              `Colab Web requires sign-in or human verification (${ws.paused_reason || "human_check"}). Automation is paused. Complete it in Chrome, then click Resume.`
+            )
+          )}</span>
         </div>
-        <button id="btn-web-sniper-resume" class="btn btn-primary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>我已完成验证，继续</button>
+        <button id="btn-web-sniper-resume" class="btn btn-primary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>${escapeHtml(t("我已完成验证，继续", "Verification Done, Resume"))}</button>
       </div>
     `
     : "";
+
+  const extGuideBanner =
+    isWatching && !extConnected && !ws?.paused_human
+      ? `
+      <div class="alert-banner alert-warn">
+        <div class="alert-banner-text">
+          ${ICONS.alert}
+          <span>${escapeHtml(
+            t(
+              "当前尚未检测到 Chrome 伴生扩展在线（监听本身不会主动点连）。如 Chrome 已打开配对页，请花 10 秒首次加载扩展后刷新该页即自动开抢；或直接切换「后台抢卡」无需浏览器。",
+              "Chrome companion extension is not online yet (watching alone waits for Chrome to connect). Complete the 10-second first-time Load Unpacked on the Chrome pairing page and refresh, or switch to Background Sniper."
+            )
+          )}</span>
+        </div>
+        <div class="controls">
+          <button type="button" id="btn-web-pair-chrome-banner" class="btn btn-primary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>${escapeHtml(t("一键配对 Chrome", "Auto-Pair Chrome"))}</button>
+          <button type="button" id="btn-web-switch-cli" class="btn btn-secondary btn-sm">${escapeHtml(t("改用后台抢卡", "Use Background Sniper"))}</button>
+        </div>
+      </div>
+    `
+      : "";
 
   const adopted = ws?.adopted_runtime;
   const adoptedHtml = adopted
@@ -55,20 +81,20 @@ function renderWebSniper(snap: Snapshot): string {
       <div class="sniper-acquired-card">
         <div class="item-top">
           <span class="hw-badge ${hardwareBadgeClass(adopted.hardware)}">${escapeHtml(adopted.hardware)}</span>
-          <strong>已无缝接管网页端算力：${escapeHtml(adopted.session)}</strong>
+          <strong>${escapeHtml(t(`已无缝接管网页端算力：${adopted.session}`, `Adopted Web Runtime: ${adopted.session}`))}</strong>
           <span class="tag">${escapeHtml(adopted.shape)}</span>
           ${adopted.vram_gb ? `<span class="tag">${adopted.vram_gb} GB VRAM</span>` : ""}
-          ${adopted.watchdog_applied ? `<span class="tag tag-ok">已挂看门狗</span>` : ""}
+          ${adopted.watchdog_applied ? `<span class="tag tag-ok">${escapeHtml(t("已挂看门狗", "Watchdog Armed"))}</span>` : ""}
         </div>
         <div class="tiny-label">
           Endpoint: <code>${escapeHtml(adopted.endpoint)}</code>
-          ${adopted.region ? ` · 机房 ${escapeHtml(adopted.region)}` : ""}
-          · 接管于 ${escapeHtml(formatLocalTime(adopted.acquired_at))}
+          ${adopted.region ? ` · ${escapeHtml(t("机房", "Region"))} ${escapeHtml(adopted.region)}` : ""}
+          · ${escapeHtml(t("接管于", "Adopted at"))} ${escapeHtml(formatLocalTime(adopted.acquired_at))}
           ${adopted.vram_warning ? ` · ${escapeHtml(adopted.vram_warning)}` : ""}
         </div>
         <div class="controls">
-          <button class="btn btn-primary btn-sm" data-use-console="${escapeHtml(adopted.session)}">${ICONS.terminal}<span>进入直连控制台</span></button>
-          <button class="btn btn-secondary btn-sm" id="btn-sniper-goto-overview">回概览查看显存与 SSH</button>
+          <button class="btn btn-primary btn-sm" data-use-console="${escapeHtml(adopted.session)}">${ICONS.terminal}<span>${escapeHtml(t("进入直连控制台", "Open Console"))}</span></button>
+          <button class="btn btn-secondary btn-sm" id="btn-sniper-goto-overview">${escapeHtml(t("回概览查看显存与 SSH", "View VRAM & SSH in Overview"))}</button>
         </div>
       </div>
     `
@@ -77,12 +103,14 @@ function renderWebSniper(snap: Snapshot): string {
   const bridgeRunning = Boolean(ws?.bridge_running);
   const rawWebhook = state.webBridgeSecrets?.webhook_url || "";
   const rawToken = state.webBridgeSecrets?.bridge_token || "";
-  const maskedWebhook = ws?.webhook_url || (ws?.bridge_url && ws?.bridge_token_masked ? `${ws.bridge_url}/webhook/${ws.bridge_token_masked}` : "");
+  const maskedWebhook =
+    ws?.webhook_url ||
+    (ws?.bridge_url && ws?.bridge_token_masked ? `${ws.bridge_url}/webhook/${ws.bridge_token_masked}` : "");
   const webhookDisplay = maskedWebhook
     ? state.webSniperShowBridgeToken && rawWebhook
       ? rawWebhook
       : maskedWebhook
-    : "启动监听或刷新后自动就绪";
+    : t("启动监听或刷新后自动就绪", "Ready after starting watch or refreshing");
   const tokenDisplay = ws?.bridge_token_masked
     ? state.webSniperShowBridgeToken && rawToken
       ? rawToken
@@ -101,71 +129,83 @@ function renderWebSniper(snap: Snapshot): string {
           </div>`
           )
           .join("")
-      : `<div class="tiny-label">暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可使用浏览器原生分配通道。</div>`;
+      : `<div class="tiny-label">${escapeHtml(
+          t(
+            "暂无网页接管日志。打开浏览器访问 colab.research.google.com 手动点连、接入 colab-gpu-grabber Webhook 或加载内置 Chrome 扩展即可使用浏览器原生分配通道。",
+            "No web handoff logs yet. Connect in Chrome at colab.research.google.com, configure a colab-gpu-grabber Webhook, or load the bundled Chrome extension."
+          )
+        )}</div>`;
 
   return `
     <section class="card">
       <div class="card-head">
         <div class="item-top">
           ${ICONS.chip}
-          <span class="card-title">网页端抢卡与自动接管（推荐）</span>
+          <span class="card-title">${escapeHtml(t("网页端抢卡与自动接管（推荐）", "Web Sniper & Auto-Handoff (Recommended)"))}</span>
         </div>
         ${statusPill}
       </div>
 
       ${humanBanner}
+      ${extGuideBanner}
       ${adoptedHtml}
 
       <div class="sniper-status-bar">
         <div class="sniper-status-main">
-          <strong>${escapeHtml(ws?.status_text || "就绪：等待浏览器抢卡或 Webhook 触发")}</strong>
+          <strong>${escapeHtml(ws?.status_text || t("就绪：等待浏览器抢卡或 Webhook 触发", "Ready: waiting for browser connect or Webhook"))}</strong>
           ${extPill}
         </div>
         <div class="tiny-label">
-          走浏览器 Colab Web 原生分配通道（规避旧 CLI 30s 503 截断），抢到后由 ColabHub 自动接管并完成显存验收、密钥内存注入、挂看门狗与初始化。
-          ${ws?.webhook_hits ? ` · 已收到 Webhook ${ws.webhook_hits} 次` : ""}
+          ${escapeHtml(
+            t(
+              "走浏览器 Colab Web 原生分配通道（规避旧 CLI 30s 503 截断），抢到后由 ColabHub 自动接管并完成显存验收、密钥内存注入、挂看门狗与初始化。",
+              "Uses Colab Web native allocation (avoiding legacy 30s 503 timeouts), then automatically hands off to ColabHub for VRAM verification, Keychain secret injection, watchdog deployment, and init script."
+            )
+          )}
+          ${ws?.webhook_hits ? ` · ${escapeHtml(t(`已收到 Webhook ${ws.webhook_hits} 次`, `Webhook hits: ${ws.webhook_hits}`))}` : ""}
         </div>
       </div>
 
       <div class="web-bridge-box">
         <div class="web-bridge-head">
-          <strong>本地回环桥接（127.0.0.1 · 零 Cookie 权限）</strong>
+          <strong>${escapeHtml(t("本地回环桥接（127.0.0.1 · 零 Cookie 权限）", "Local Loopback Bridge (127.0.0.1 · Zero Cookie Permissions)"))}</strong>
           <div class="controls">
-            <button type="button" id="btn-web-open-colab" class="btn btn-secondary btn-sm">打开 Colab 网页端</button>
+            <button type="button" id="btn-web-pair-chrome" class="btn ${extConnected ? "btn-secondary" : "btn-primary"} btn-sm" ${state.webSniperBusy ? "disabled" : ""}>${escapeHtml(extConnected ? t("重新唤醒 Chrome", "Wake Chrome") : t("一键配对 Chrome", "Auto-Pair Chrome"))}</button>
+            <button type="button" id="btn-web-open-colab" class="btn btn-secondary btn-sm">${escapeHtml(t("打开 Colab 网页端", "Open Colab Web"))}</button>
             <button type="button" id="btn-web-adopt-now" class="btn btn-secondary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>
-              ${state.webSniperBusy ? "扫描中..." : "立即接管当前网页实例"}
+              ${escapeHtml(state.webSniperBusy ? t("扫描中...", "Scanning...") : t("立即接管当前网页实例", "Adopt Active Web Runtime"))}
             </button>
           </div>
         </div>
 
         <div class="web-bridge-row">
           <span class="web-bridge-label">Webhook URL</span>
-          <code class="web-bridge-code" title="可直接填入 colab-gpu-grabber 自定义 Webhook 推送地址">${escapeHtml(webhookDisplay)}</code>
+          <code class="web-bridge-code" title="${escapeHtml(t("可直接填入 colab-gpu-grabber 自定义 Webhook 推送地址", "Paste into colab-gpu-grabber custom Webhook URL"))}">${escapeHtml(webhookDisplay)}</code>
           <div class="controls">
             <button type="button" id="btn-copy-webhook" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
-              ${state.copiedKey === "web_webhook" ? "已复制" : "复制 Webhook"}
+              ${escapeHtml(state.copiedKey === "web_webhook" ? t("已复制", "Copied") : t("复制 Webhook", "Copy Webhook"))}
             </button>
             <button type="button" id="btn-toggle-bridge-token" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
-              ${state.webSniperShowBridgeToken ? "隐藏" : "明文"}
+              ${escapeHtml(state.webSniperShowBridgeToken ? t("隐藏", "Hide") : t("明文", "Reveal"))}
             </button>
             <button type="button" id="btn-rotate-bridge-token" class="btn btn-secondary btn-xs" ${state.webSniperBusy ? "disabled" : ""}>
-              轮换 Token
+              ${escapeHtml(t("轮换 Token", "Rotate Token"))}
             </button>
           </div>
         </div>
 
         <div class="web-bridge-row">
-          <span class="web-bridge-label">Chrome 伴生扩展</span>
-          <code class="web-bridge-code" title="Chrome -> chrome://extensions -> 开发者模式 -> 加载已解压的扩展程序">${escapeHtml(ws?.extension_dir || "~/.gemini/config/plugins/colabhub/extension")}</code>
+          <span class="web-bridge-label">${escapeHtml(t("Chrome 伴生扩展", "Chrome Extension"))}</span>
+          <code class="web-bridge-code" title="${escapeHtml(t("Chrome -> chrome://extensions -> 开发者模式 -> 加载已解压的扩展程序", "Chrome -> chrome://extensions -> Developer mode -> Load unpacked"))}">${escapeHtml(ws?.extension_dir || "~/.gemini/config/plugins/colabhub/extension")}</code>
           <div class="controls">
             <button type="button" id="btn-copy-ext-dir" class="btn btn-secondary btn-xs">
-              ${state.copiedKey === "web_ext_dir" ? "已复制" : "复制路径"}
+              ${escapeHtml(state.copiedKey === "web_ext_dir" ? t("已复制", "Copied") : t("复制路径", "Copy Path"))}
             </button>
             <button type="button" id="btn-copy-bridge-url" class="btn btn-secondary btn-xs" ${!ws?.bridge_url ? "disabled" : ""}>
-              ${state.copiedKey === "web_bridge_url" ? "已复制" : "复制地址"}
+              ${escapeHtml(state.copiedKey === "web_bridge_url" ? t("已复制", "Copied") : t("复制地址", "Copy URL"))}
             </button>
             <button type="button" id="btn-copy-bridge-token" class="btn btn-secondary btn-xs" ${!bridgeRunning ? "disabled" : ""}>
-              ${state.copiedKey === "web_bridge_token" ? "已复制" : `Token: ${escapeHtml(tokenDisplay)}`}
+              ${escapeHtml(state.copiedKey === "web_bridge_token" ? t("已复制", "Copied") : `Token: ${tokenDisplay}`)}
             </button>
           </div>
         </div>
@@ -195,9 +235,9 @@ function renderWebSniper(snap: Snapshot): string {
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="sniper-account-select">接管账号（需与浏览器一致）</label>
+          <label class="field-label" for="sniper-account-select">${escapeHtml(t("接管账号（需与浏览器一致）", "Target Account (match browser)"))}</label>
           <select id="sniper-account-select" class="select-input" ${isWatching || state.webSniperBusy ? "disabled" : ""}>
-            <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>当前激活账号</option>
+            <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>${escapeHtml(t("当前激活账号", "Current Active Account"))}</option>
             ${accounts
               .map(
                 (a) =>
@@ -208,13 +248,13 @@ function renderWebSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-fallback-input">伴生扩展顺位回退队列（可选）</label>
+          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("伴生扩展顺位回退队列（可选）", "Extension Fallback Queue (Optional)"))}</label>
           <div class="input-with-presets">
             <input
               id="sniper-fallback-input"
               class="code-input"
               type="text"
-              placeholder="如 G4,A100,L4"
+              placeholder="${escapeHtml(t("如 G4,A100,L4", "e.g. G4,A100,L4"))}"
               value="${escapeHtml(state.sniperFallbackDraft)}"
               ${isWatching || state.webSniperBusy ? "disabled" : ""}
             />
@@ -226,20 +266,20 @@ function renderWebSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-min-vram-select">最低显存验收</label>
+          <label class="field-label" for="sniper-min-vram-select">${escapeHtml(t("最低显存验收", "Min VRAM Guard"))}</label>
           <select id="sniper-min-vram-select" class="select-input" ${isWatching || state.webSniperBusy ? "disabled" : ""}>
-            <option value="0" ${state.sniperMinVramDraft === 0 ? "selected" : ""}>不限（直接保留）</option>
+            <option value="0" ${state.sniperMinVramDraft === 0 ? "selected" : ""}>${escapeHtml(t("不限（直接保留）", "No minimum (keep any)"))}</option>
             <option value="16" ${state.sniperMinVramDraft === 16 ? "selected" : ""}>≥ 16 GB</option>
             <option value="24" ${state.sniperMinVramDraft === 24 ? "selected" : ""}>≥ 24 GB (L4/A100+)</option>
             <option value="40" ${state.sniperMinVramDraft === 40 ? "selected" : ""}>≥ 40 GB (A100+)</option>
-            <option value="80" ${state.sniperMinVramDraft === 80 ? "selected" : ""}>≥ 80 GB (防 A100 40G 降级)</option>
+            <option value="80" ${state.sniperMinVramDraft === 80 ? "selected" : ""}>${escapeHtml(t("≥ 80 GB (防 A100 40G 降级)", "≥ 80 GB (reject A100 40GB)"))}</option>
           </select>
         </div>
       </div>
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="web-sniper-wd-max">接管后定时自停 (分钟，0=不限)</label>
+          <label class="field-label" for="web-sniper-wd-max">${escapeHtml(t("接管后定时自停 (分钟，0=不限)", "Auto-Stop After (min, 0=off)"))}</label>
           <input
             id="web-sniper-wd-max"
             class="code-input"
@@ -252,7 +292,7 @@ function renderWebSniper(snap: Snapshot): string {
           />
         </div>
         <div class="field-col">
-          <label class="field-label" for="web-sniper-wd-idle">接管后闲置自停 (分钟，0=不限)</label>
+          <label class="field-label" for="web-sniper-wd-idle">${escapeHtml(t("接管后闲置自停 (分钟，0=不限)", "Idle Auto-Stop (min, 0=off)"))}</label>
           <input
             id="web-sniper-wd-idle"
             class="code-input"
@@ -265,7 +305,7 @@ function renderWebSniper(snap: Snapshot): string {
           />
         </div>
         <div class="field-col">
-          <label class="field-label">显存拒收与内存选项</label>
+          <label class="field-label">${escapeHtml(t("显存拒收与内存选项", "VRAM Guard & Memory"))}</label>
           <label class="checkbox-label">
             <input
               id="web-sniper-auto-reject"
@@ -273,7 +313,7 @@ function renderWebSniper(snap: Snapshot): string {
               ${state.webSniperAutoRejectDraft ? "checked" : ""}
               ${isWatching || state.webSniperBusy ? "disabled" : ""}
             />
-            <span>显存不达标自动释放重抽</span>
+            <span>${escapeHtml(t("显存不达标自动释放重抽", "Auto-release if below Min VRAM"))}</span>
           </label>
           <label class="checkbox-label ${!ref.supports_high_mem ? "label-disabled" : ""}">
             <input
@@ -289,7 +329,7 @@ function renderWebSniper(snap: Snapshot): string {
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="web-sniper-wd-spend">接管后消费上限 (CU，0=不限)</label>
+          <label class="field-label" for="web-sniper-wd-spend">${escapeHtml(t("接管后消费上限 (CU，0=不限)", "Spend Cap (CU, 0=unlimited)"))}</label>
           <input
             id="web-sniper-wd-spend"
             class="code-input"
@@ -302,23 +342,23 @@ function renderWebSniper(snap: Snapshot): string {
           />
         </div>
         <div class="field-col">
-          <label class="field-label" for="web-sniper-keep-paths">停前备份路径（逗号分隔，可选）</label>
+          <label class="field-label" for="web-sniper-keep-paths">${escapeHtml(t("停前备份路径（逗号分隔，可选）", "Keep Paths Before Stop (Optional)"))}</label>
           <input
             id="web-sniper-keep-paths"
             class="code-input"
             type="text"
-            placeholder="如 /content/checkpoints"
+            placeholder="${escapeHtml(t("如 /content/checkpoints", "e.g. /content/checkpoints"))}"
             value="${escapeHtml(state.webSniperKeepPathsDraft)}"
             ${isWatching || state.webSniperBusy ? "disabled" : ""}
           />
         </div>
         <div class="field-col">
-          <label class="field-label" for="web-sniper-keep-local">停前拉回本机目录（可选）</label>
+          <label class="field-label" for="web-sniper-keep-local">${escapeHtml(t("停前拉回本机目录（可选）", "Local Keep Dir (Optional)"))}</label>
           <input
             id="web-sniper-keep-local"
             class="code-input"
             type="text"
-            placeholder="如 ~/Downloads/colabhub_keep"
+            placeholder="${escapeHtml(t("如 ~/Downloads/colabhub_keep", "e.g. ~/Downloads/colabhub_keep"))}"
             value="${escapeHtml(state.webSniperKeepLocalDraft)}"
             ${isWatching || state.webSniperBusy ? "disabled" : ""}
           />
@@ -326,12 +366,12 @@ function renderWebSniper(snap: Snapshot): string {
       </div>
 
       <div class="field-col sniper-init-col">
-        <label class="field-label" for="sniper-init-script-input">接管并验收通过后自动执行初始化脚本（可选，后台运行）</label>
+        <label class="field-label" for="sniper-init-script-input">${escapeHtml(t("接管并验收通过后自动执行初始化脚本（可选，后台运行）", "Post-Adopt Init Script (Optional, Detached)"))}</label>
         <input
           id="sniper-init-script-input"
           class="code-input"
           type="text"
-          placeholder="如 pip install -q vllm && nvidia-smi"
+          placeholder="${escapeHtml(t("如 pip install -q vllm && nvidia-smi", "e.g. pip install -q vllm && nvidia-smi"))}"
           value="${escapeHtml(state.sniperInitScriptDraft)}"
           ${isWatching || state.webSniperBusy ? "disabled" : ""}
         />
@@ -339,15 +379,22 @@ function renderWebSniper(snap: Snapshot): string {
 
       <div class="create-row create-footer">
         <span class="tiny-label">
-          ${ws?.last_error ? `最近提示：${escapeHtml(ws.last_error)}` : "Webhook 触发 <100ms 瞬时响应 + 8s 兜底巡检，即使不装扩展手动在浏览器点连也能自动接管"}
+          ${escapeHtml(
+            ws?.last_error
+              ? t(`最近提示：${ws.last_error}`, `Last notice: ${ws.last_error}`)
+              : t(
+                  "点击启动将自动唤醒并免复制配对 Chrome 扩展、自动新开 Colab 笔记页开抢；未装扩展时会自动弹出 10 秒首次加载引导页",
+                  "Starting automatically wakes and pairs the Chrome extension, opens a Colab notebook tab if needed, and begins sniping; shows a 10s setup guide if not yet loaded"
+                )
+          )}
         </span>
         ${
           isWatching
             ? `<button id="btn-web-sniper-stop" class="btn btn-danger btn-sm" ${state.webSniperBusy ? "disabled" : ""}>
-                ${ICONS.stop}<span>${state.webSniperBusy ? "停止中..." : "停止网页监听"}</span>
+                ${ICONS.stop}<span>${escapeHtml(state.webSniperBusy ? t("停止中...", "Stopping...") : t("停止网页抢卡", "Stop Web Snipe"))}</span>
               </button>`
             : `<button id="btn-web-sniper-start" class="btn btn-primary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>
-                <span>${state.webSniperBusy ? "启动中..." : `开启网页接管监听 (${escapeHtml(state.sniperHwDraft)})`}</span>
+                <span>${escapeHtml(state.webSniperBusy ? t("启动中...", "Starting...") : t(`一键网页抢卡 (${state.sniperHwDraft})`, `One-Click Web Snipe (${state.sniperHwDraft})`))}</span>
               </button>`
         }
       </div>
@@ -355,8 +402,8 @@ function renderWebSniper(snap: Snapshot): string {
 
     <section class="card">
       <div class="card-head">
-        <span class="card-title">网页抢卡与自动接管日志</span>
-        <span class="tiny-label">巡检 ${ws?.checks || 0} 次 · Webhook ${ws?.webhook_hits || 0} 次</span>
+        <span class="card-title">${escapeHtml(t("网页抢卡与自动接管日志", "Web Sniper & Handoff Logs"))}</span>
+        <span class="tiny-label">${escapeHtml(t(`巡检 ${ws?.checks || 0} 次 · Webhook ${ws?.webhook_hits || 0} 次`, `Checks: ${ws?.checks || 0} · Webhooks: ${ws?.webhook_hits || 0}`))}</span>
       </div>
       <div class="sniper-log-box">${logsHtml}</div>
     </section>
@@ -377,31 +424,35 @@ function renderCliSniper(snap: Snapshot): string {
   const accounts = snap.accounts?.items || [];
 
   const statusPill = isRunning
-    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${
-        sniper?.scheduled_start_at ? "预约等待中" : `排队中 · 第 ${sniper?.attempts || 0} 轮`
-      }</span>`
+    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${escapeHtml(
+        sniper?.scheduled_start_at
+          ? t("预约等待中", "Scheduled")
+          : t(`排队中 · 第 ${sniper?.attempts || 0} 轮`, `Queued · Attempt #${sniper?.attempts || 0}`)
+      )}</span>`
     : sniper?.acquired_runtime
-    ? `<span class="pill pill-ok">已抢到 ${escapeHtml(sniper.acquired_runtime.hardware)}</span>`
-    : `<span class="pill pill-muted">空闲</span>`;
+    ? `<span class="pill pill-ok">${escapeHtml(t(`已抢到 ${sniper.acquired_runtime.hardware}`, `Acquired ${sniper.acquired_runtime.hardware}`))}</span>`
+    : `<span class="pill pill-muted">${escapeHtml(t("空闲", "Idle"))}</span>`;
 
   const guardBadges: string[] = [];
   if (sniper?.targets_queue && sniper.targets_queue.length > 1) {
     guardBadges.push(
-      `回退队列: ${sniper.targets_queue.map((t) => t.accelerator).join(" → ")}`
+      `${t("回退队列", "Fallback")}: ${sniper.targets_queue.map((x) => x.accelerator).join(" → ")}`
     );
   }
   if (sniper?.min_vram_gb && sniper.min_vram_gb > 0) {
     guardBadges.push(
-      `显存验收 ≥${sniper.min_vram_gb}GB${
-        sniper.vram_rejections ? `（已拦截降级 ${sniper.vram_rejections} 次）` : ""
+      `${t("显存验收", "Min VRAM")} ≥${sniper.min_vram_gb}GB${
+        sniper.vram_rejections
+          ? t(`（已拦截降级 ${sniper.vram_rejections} 次）`, ` (${sniper.vram_rejections} rejected)`)
+          : ""
       }`
     );
   }
   if (sniper?.anti_dup_recoveries && sniper.anti_dup_recoveries > 0) {
-    guardBadges.push(`防重复开卡接管 ${sniper.anti_dup_recoveries} 次`);
+    guardBadges.push(t(`防重复开卡接管 ${sniper.anti_dup_recoveries} 次`, `Anti-dup recoveries: ${sniper.anti_dup_recoveries}`));
   }
   if (sniper?.accounts_count && sniper.accounts_count > 1) {
-    guardBadges.push(`${sniper.accounts_count} 账号轮询`);
+    guardBadges.push(t(`${sniper.accounts_count} 账号轮询`, `${sniper.accounts_count} accounts rotation`));
   }
 
   const backoffHtml =
@@ -409,7 +460,10 @@ function renderCliSniper(snap: Snapshot): string {
       ? `<div class="alert-banner alert-warn">
           <div class="alert-banner-text">
             ${ICONS.alert}
-            <span>已触发 HTTP 429 自动退避（当前冷却 <strong>${sniper.backoff_seconds}s</strong>，下次尝试：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}）</span>
+            <span>${t(
+              `已触发 HTTP 429 自动退避（当前冷却 <strong>${sniper.backoff_seconds}s</strong>，下次尝试：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}）`,
+              `HTTP 429 backoff active (cooldown <strong>${sniper.backoff_seconds}s</strong>, next retry: ${escapeHtml(formatLocalTime(sniper.next_attempt_at))})`
+            )}</span>
           </div>
         </div>`
       : "";
@@ -419,13 +473,13 @@ function renderCliSniper(snap: Snapshot): string {
       <div class="sniper-acquired-card">
         <div class="item-top">
           <span class="hw-badge ${hardwareBadgeClass(sniper.acquired_runtime.hardware)}">${escapeHtml(sniper.acquired_runtime.hardware)}</span>
-          <strong>已成功抢到云端算力：${escapeHtml(sniper.acquired_runtime.session)}</strong>
+          <strong>${escapeHtml(t(`已成功抢到云端算力：${sniper.acquired_runtime.session}`, `Acquired Cloud Runtime: ${sniper.acquired_runtime.session}`))}</strong>
           <span class="tag">${escapeHtml(sniper.acquired_runtime.shape)}</span>
         </div>
-        <div class="tiny-label">Endpoint: <code>${escapeHtml(sniper.acquired_runtime.endpoint)}</code> · 分配于 ${escapeHtml(formatLocalTime(sniper.acquired_runtime.acquired_at))}</div>
+        <div class="tiny-label">Endpoint: <code>${escapeHtml(sniper.acquired_runtime.endpoint)}</code> · ${escapeHtml(t("分配于", "Allocated at"))} ${escapeHtml(formatLocalTime(sniper.acquired_runtime.acquired_at))}</div>
         <div class="controls">
-          <button class="btn btn-primary btn-sm" data-use-console="${escapeHtml(sniper.acquired_runtime.session)}">${ICONS.terminal}<span>进入直连控制台</span></button>
-          <button class="btn btn-secondary btn-sm" id="btn-sniper-goto-overview">回概览查看显存与机房</button>
+          <button class="btn btn-primary btn-sm" data-use-console="${escapeHtml(sniper.acquired_runtime.session)}">${ICONS.terminal}<span>${escapeHtml(t("进入直连控制台", "Open Console"))}</span></button>
+          <button class="btn btn-secondary btn-sm" id="btn-sniper-goto-overview">${escapeHtml(t("回概览查看显存与机房", "View VRAM & Region in Overview"))}</button>
         </div>
       </div>
     `
@@ -443,14 +497,14 @@ function renderCliSniper(snap: Snapshot): string {
           </div>`
           )
           .join("")
-      : `<div class="tiny-label">暂无排队日志。后台无浏览器纯 CLI 模式，支持多账号轮询、显存验收与预约定时。</div>`;
+      : `<div class="tiny-label">${escapeHtml(t("暂无排队日志。后台无浏览器纯 API 模式，支持多账号轮询、显存验收与预约定时。", "No queue logs yet. Headless API mode supports multi-account rotation, Min-VRAM checks, and scheduled starts."))}</div>`;
 
   return `
     <section class="card">
       <div class="card-head">
         <div class="item-top">
           ${ICONS.chip}
-          <span class="card-title">后台 CLI 抢算力（无浏览器模式）</span>
+          <span class="card-title">${escapeHtml(t("后台 API 抢算力（无浏览器模式）", "Headless API Sniper (No Browser)"))}</span>
         </div>
         ${statusPill}
       </div>
@@ -460,20 +514,23 @@ function renderCliSniper(snap: Snapshot): string {
 
       <div class="sniper-status-bar">
         <div class="sniper-status-main">
-          <strong>${escapeHtml(sniper?.status_text || "空闲")}</strong>
+          <strong>${escapeHtml(sniper?.status_text || t("空闲", "Idle"))}</strong>
           ${
             isRunning && sniper?.next_attempt_at
-              ? `<span class="tiny-label">${
-                  sniper.scheduled_start_at ? "预约开抢：" : "下次轮询："
-                }${escapeHtml(formatLocalTime(sniper.next_attempt_at))}</span>`
+              ? `<span class="tiny-label">${escapeHtml(
+                  sniper.scheduled_start_at ? t("预约开抢：", "Starts at: ") : t("下次轮询：", "Next poll: ")
+                )}${escapeHtml(formatLocalTime(sniper.next_attempt_at))}</span>`
               : ""
           }
         </div>
-        <div class="tiny-label">${
+        <div class="tiny-label">${escapeHtml(
           guardBadges.length > 0
-            ? escapeHtml(guardBadges.join(" · "))
-            : "内置防重复开卡对账 · 遇 429 自动退避 · 关窗不中断（高峰期稀缺卡建议切换「网页抢卡」）"
-        }</div>
+            ? guardBadges.join(" · ")
+            : t(
+                "内置防重复开卡对账 · 遇 429 自动退避 · 关窗不中断（高峰期稀缺卡建议切换「网页抢卡」）",
+                "Anti-duplicate check · auto 429 backoff · runs in background (Web Sniper recommended for peak hours)"
+              )
+        )}</div>
       </div>
 
       <div class="hw-picker">
@@ -500,12 +557,12 @@ function renderCliSniper(snap: Snapshot): string {
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="sniper-account-select">目标账号</label>
+          <label class="field-label" for="sniper-account-select">${escapeHtml(t("目标账号", "Target Account"))}</label>
           <select id="sniper-account-select" class="select-input" ${isRunning || state.sniperBusy ? "disabled" : ""}>
-            <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>当前激活账号</option>
+            <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>${escapeHtml(t("当前激活账号", "Current Active Account"))}</option>
             ${
               accounts.length > 1
-                ? `<option value="all" ${state.sniperAccountDraft === "all" ? "selected" : ""}>全部 ${accounts.length} 个已登录账号轮询</option>`
+                ? `<option value="all" ${state.sniperAccountDraft === "all" ? "selected" : ""}>${escapeHtml(t(`全部 ${accounts.length} 个已登录账号轮询`, `Rotate all ${accounts.length} accounts`))}</option>`
                 : ""
             }
             ${accounts
@@ -518,7 +575,7 @@ function renderCliSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-interval-input">轮询间隔 (15~300 秒)</label>
+          <label class="field-label" for="sniper-interval-input">${escapeHtml(t("轮询间隔 (15~300 秒)", "Poll Interval (15–300s)"))}</label>
           <div class="input-with-presets">
             <input
               id="sniper-interval-input"
@@ -539,26 +596,26 @@ function renderCliSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-min-vram-select">最低显存验收 (防降级)</label>
+          <label class="field-label" for="sniper-min-vram-select">${escapeHtml(t("最低显存验收 (防降级)", "Min VRAM Guard"))}</label>
           <select id="sniper-min-vram-select" class="select-input" ${isRunning || state.sniperBusy ? "disabled" : ""}>
-            <option value="0" ${state.sniperMinVramDraft === 0 ? "selected" : ""}>不限（直接保留）</option>
+            <option value="0" ${state.sniperMinVramDraft === 0 ? "selected" : ""}>${escapeHtml(t("不限（直接保留）", "No minimum (keep any)"))}</option>
             <option value="16" ${state.sniperMinVramDraft === 16 ? "selected" : ""}>≥ 16 GB</option>
             <option value="24" ${state.sniperMinVramDraft === 24 ? "selected" : ""}>≥ 24 GB (L4/A100+)</option>
             <option value="40" ${state.sniperMinVramDraft === 40 ? "selected" : ""}>≥ 40 GB (A100+)</option>
-            <option value="80" ${state.sniperMinVramDraft === 80 ? "selected" : ""}>≥ 80 GB (防 A100 40G 降级)</option>
+            <option value="80" ${state.sniperMinVramDraft === 80 ? "selected" : ""}>${escapeHtml(t("≥ 80 GB (防 A100 40G 降级)", "≥ 80 GB (reject A100 40GB)"))}</option>
           </select>
         </div>
       </div>
 
       <div class="settings-grid settings-grid-3 sniper-form-grid">
         <div class="field-col">
-          <label class="field-label" for="sniper-fallback-input">优先级回退队列（可选）</label>
+          <label class="field-label" for="sniper-fallback-input">${escapeHtml(t("优先级回退队列（可选）", "Fallback Priority Queue (Optional)"))}</label>
           <div class="input-with-presets">
             <input
               id="sniper-fallback-input"
               class="code-input"
               type="text"
-              placeholder="如 A100,L4,T4"
+              placeholder="${escapeHtml(t("如 A100,L4,T4", "e.g. A100,L4,T4"))}"
               value="${escapeHtml(state.sniperFallbackDraft)}"
               ${isRunning || state.sniperBusy ? "disabled" : ""}
             />
@@ -570,19 +627,19 @@ function renderCliSniper(snap: Snapshot): string {
         </div>
 
         <div class="field-col">
-          <label class="field-label" for="sniper-start-at-input">预约开抢时间（可选）</label>
+          <label class="field-label" for="sniper-start-at-input">${escapeHtml(t("预约开抢时间（可选）", "Scheduled Start (Optional)"))}</label>
           <input
             id="sniper-start-at-input"
             class="code-input"
             type="text"
-            placeholder="留空立即开抢，或填 02:30"
+            placeholder="${escapeHtml(t("留空立即开抢，或填 02:30", "Blank for immediate, or HH:MM"))}"
             value="${escapeHtml(state.sniperStartAtDraft)}"
             ${isRunning || state.sniperBusy ? "disabled" : ""}
           />
         </div>
 
         <div class="field-col">
-          <label class="field-label">内存规格与参考费率</label>
+          <label class="field-label">${escapeHtml(t("内存规格与参考费率", "Memory & Rate"))}</label>
           <label class="checkbox-label ${!ref.supports_high_mem ? "label-disabled" : ""}">
             <input
               id="sniper-hm-check"
@@ -596,12 +653,12 @@ function renderCliSniper(snap: Snapshot): string {
       </div>
 
       <div class="field-col sniper-init-col">
-        <label class="field-label" for="sniper-init-script-input">抢到并验收通过后自动执行初始化脚本（可选，后台脱钩运行）</label>
+        <label class="field-label" for="sniper-init-script-input">${escapeHtml(t("抢到并验收通过后自动执行初始化脚本（可选，后台脱钩运行）", "Post-Acquire Init Script (Optional, Detached)"))}</label>
         <input
           id="sniper-init-script-input"
           class="code-input"
           type="text"
-          placeholder="如 pip install -q vllm && nvidia-smi"
+          placeholder="${escapeHtml(t("如 pip install -q vllm && nvidia-smi", "e.g. pip install -q vllm && nvidia-smi"))}"
           value="${escapeHtml(state.sniperInitScriptDraft)}"
           ${isRunning || state.sniperBusy ? "disabled" : ""}
         />
@@ -609,15 +666,29 @@ function renderCliSniper(snap: Snapshot): string {
 
       <div class="create-row create-footer">
         <span class="tiny-label">
-          ${sniper?.last_error ? `最近返回：${escapeHtml(sniper.last_error)}` : "抢到后自动探测显存/机房，不达标自动释放重抽，超时自动对账防重复开卡"}
+          ${escapeHtml(
+            sniper?.last_error
+              ? t(`最近返回：${sniper.last_error}`, `Last response: ${sniper.last_error}`)
+              : t(
+                  "抢到后自动探测显存/机房，不达标自动释放重抽，超时自动对账防重复开卡",
+                  "Auto-probes VRAM/region on acquire, releases if below Min VRAM, and reconciles timeouts to prevent duplicates"
+                )
+          )}
         </span>
         ${
           isRunning
             ? `<button id="btn-sniper-stop" class="btn btn-danger btn-sm" ${state.sniperBusy ? "disabled" : ""}>
-                ${ICONS.stop}<span>${state.sniperBusy ? "停止中..." : "停止抢卡"}</span>
+                ${ICONS.stop}<span>${escapeHtml(state.sniperBusy ? t("停止中...", "Stopping...") : t("停止抢卡", "Stop Sniper"))}</span>
               </button>`
             : `<button id="btn-sniper-start" class="btn btn-primary btn-sm" ${state.sniperBusy ? "disabled" : ""}>
-                <span>${state.sniperBusy ? "启动中..." : `开始抢 ${escapeHtml(state.sniperHwDraft)}${state.sniperFallbackDraft.trim() ? ` (含回退)` : ""}`}</span>
+                <span>${escapeHtml(
+                  state.sniperBusy
+                    ? t("启动中...", "Starting...")
+                    : t(
+                        `开始抢 ${state.sniperHwDraft}${state.sniperFallbackDraft.trim() ? " (含回退)" : ""}`,
+                        `Start Sniping ${state.sniperHwDraft}${state.sniperFallbackDraft.trim() ? " (+fallback)" : ""}`
+                      )
+                )}</span>
               </button>`
         }
       </div>
@@ -625,8 +696,8 @@ function renderCliSniper(snap: Snapshot): string {
 
     <section class="card">
       <div class="card-head">
-        <span class="card-title">排队实时日志</span>
-        <span class="tiny-label">已尝试 ${sniper?.attempts || 0} 轮 · 保留最近 60 条</span>
+        <span class="card-title">${escapeHtml(t("排队实时日志", "Live Queue Logs"))}</span>
+        <span class="tiny-label">${escapeHtml(t(`已尝试 ${sniper?.attempts || 0} 轮 · 保留最近 60 条`, `Attempts: ${sniper?.attempts || 0} · Last 60 entries`))}</span>
       </div>
       <div class="sniper-log-box">${logsHtml}</div>
     </section>
@@ -636,6 +707,8 @@ function renderCliSniper(snap: Snapshot): string {
 function renderStockHeatmapCard(snap: Snapshot): string {
   const hm = snap.heatmap || snap.sniper?.heatmap;
   const hws = hm?.hardwares || [];
+  const totalAttempts = hm?.total_attempts ?? 0;
+  const totalHits = hm?.total_hits ?? 0;
   const throttled = snap.sniper?.throttled_cards || [];
   const hotPoolOn = snap.preferences?.hot_pool_focus !== false;
 
@@ -643,28 +716,42 @@ function renderStockHeatmapCard(snap: Snapshot): string {
     h % 4 === 0 ? `<span>${String(h).padStart(2, "0")}</span>` : `<span></span>`
   ).join("");
 
+  const legendHtml = `
+    <div class="heatmap-legend" aria-label="${escapeHtml(t("命中率图例", "Hit rate legend"))}">
+      <span class="heatmap-legend-item"><span class="heatmap-cell heatmap-swatch"></span>${escapeHtml(t("无数据", "No data"))}</span>
+      <span class="heatmap-legend-item"><span class="heatmap-cell hm-lv0-tried heatmap-swatch"></span>0%</span>
+      <span class="heatmap-legend-item"><span class="heatmap-cell hm-lv1 heatmap-swatch"></span>&lt;20%</span>
+      <span class="heatmap-legend-item"><span class="heatmap-cell hm-lv2 heatmap-swatch"></span>20–50%</span>
+      <span class="heatmap-legend-item"><span class="heatmap-cell hm-lv3 heatmap-swatch"></span>&gt;50%</span>
+    </div>
+  `;
+
   const rowsHtml =
     hws.length === 0
       ? `<div class="tiny-label">${escapeHtml(t("暂无近 7 天抢卡放货样本。启动网页或后台抢卡后，将自动统计各卡型在 0–23 时的放货命中热力图。", "No 7-day sniping samples yet. Attempts and hits will automatically build the Hardware × 24h release heatmap."))}</div>`
       : `
         <div class="heatmap-wrap">
-          <div class="heatmap-hours-axis"><span></span>${axisHours}</div>
-          ${hws
-            .map((hw) => {
-              const cells = hm?.matrix?.[hw] || [];
-              const cellsHtml = Array.from({ length: 24 }, (_, hr) => {
-                const c = cells[hr] || { hour: hr, attempts: 0, hits: 0, rate: 0 };
-                let cls = "";
-                if (c.hits > 0 && c.rate >= 0.35) cls = "hm-lv3";
-                else if (c.hits > 0) cls = "hm-lv2";
-                else if (c.attempts > 0) cls = "hm-lv1";
-                const tip = `${hw} ${String(hr).padStart(2, "0")}:00 · ${c.hits}/${c.attempts} (${Math.round(c.rate * 100)}%)`;
-                return `<div class="heatmap-cell ${cls}" title="${escapeHtml(tip)}"></div>`;
-              }).join("");
-              return `<div class="heatmap-row"><span class="heatmap-hw">${escapeHtml(hw)}</span>${cellsHtml}</div>`;
-            })
-            .join("")}
+          <div class="heatmap-grid">
+            <div class="heatmap-hours-axis"><span></span>${axisHours}</div>
+            ${hws
+              .map((hw) => {
+                const cells = hm?.matrix?.[hw] || [];
+                const cellsHtml = Array.from({ length: 24 }, (_, hr) => {
+                  const c = cells[hr] || { hour: hr, attempts: 0, hits: 0, rate: 0 };
+                  let cls = "";
+                  if (c.hits > 0 && c.rate >= 0.5) cls = "hm-lv3";
+                  else if (c.hits > 0 && c.rate >= 0.2) cls = "hm-lv2";
+                  else if (c.hits > 0) cls = "hm-lv1";
+                  else if (c.attempts > 0) cls = "hm-lv0-tried";
+                  const tip = `${hw} ${String(hr).padStart(2, "0")}:00 · ${c.hits}/${c.attempts} (${Math.round(c.rate * 100)}%)`;
+                  return `<div class="heatmap-cell ${cls}" title="${escapeHtml(tip)}"></div>`;
+                }).join("");
+                return `<div class="heatmap-row"><span class="heatmap-hw">${escapeHtml(hw)}</span>${cellsHtml}</div>`;
+              })
+              .join("")}
+          </div>
         </div>
+        ${legendHtml}
       `;
 
   const bestWindows = hm?.best_windows || [];
@@ -682,6 +769,11 @@ function renderStockHeatmapCard(snap: Snapshot): string {
         </div>`
       : "";
 
+  const statsSummary =
+    totalAttempts === 0
+      ? t("暂无采样", "No samples")
+      : `${totalHits}/${totalAttempts} (${Math.round((hm?.overall_hit_rate ?? 0) * 100)}%)`;
+
   return `
     <section class="card">
       <div class="card-head">
@@ -689,7 +781,7 @@ function renderStockHeatmapCard(snap: Snapshot): string {
           <span class="card-title">${escapeHtml(t("近 7 天放货热力统计（卡型 × 24h）", "7-Day Stock Release Heatmap (GPU × 24h)"))}</span>
           <span class="pill ${hotPoolOn ? "pill-ok" : "pill-muted"}">${escapeHtml(hotPoolOn ? t("动态热池已开", "Hot-Pool ON") : t("热池已关", "Hot-Pool OFF"))}</span>
         </div>
-        <span class="tiny-label">${hm?.total_hits ?? 0}/${hm?.total_attempts ?? 0} (${Math.round((hm?.overall_hit_rate ?? 0) * 100)}%)</span>
+        <span class="tiny-label">${escapeHtml(statsSummary)}</span>
       </div>
       ${
         throttled.length > 0

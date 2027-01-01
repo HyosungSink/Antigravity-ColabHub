@@ -27,10 +27,12 @@ This module decouples browser-side GPU acquisition from ColabHub execution & gov
 from __future__ import annotations
 
 import hmac
+import html
 import json
 import logging
 import re
 import secrets
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -81,6 +83,96 @@ _ALLOWED_ORIGIN_RE = re.compile(
     r")$",
     flags=re.I,
 )
+
+
+_ALLOWED_PAIR_ORIGIN_RE = re.compile(
+    r"^(?:"
+    r"chrome-extension://[a-z]{32}|"
+    r"http://127\.0\.0\.1(?::\d{1,5})?"
+    r")$",
+    flags=re.I,
+)
+PAIR_NONCE_TTL_SEC = 300.0
+MAX_PENDING_PAIR_NONCES = 16
+
+
+def _default_open_chrome_url(url: str, background: bool = False) -> bool:
+    """Open a local pairing URL in Google Chrome on macOS (optionally in background with -g)."""
+    cmd = ["open"]
+    if background:
+        cmd.append("-g")
+    cmd.extend(["-a", "Google Chrome", url])
+    try:
+        res = subprocess.run(cmd, capture_output=True, text=True, timeout=5, check=False)
+        if res.returncode == 0:
+            return True
+    except Exception:
+        pass
+    try:
+        fb = ["open", *(["-g"] if background else []), url]
+        res2 = subprocess.run(fb, capture_output=True, text=True, timeout=5, check=False)
+        return res2.returncode == 0
+    except Exception:
+        return False
+
+
+def _render_pair_page_html(ext_dir: str, bridge_url: str) -> bytes:
+    esc_dir = html.escape(ext_dir)
+    esc_url = html.escape(bridge_url)
+    doc = f"""<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Antigravity-ColabHub · Chrome 一键配对</title>
+<style>
+  :root {{ color-scheme: light dark; }}
+  body {{ font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; margin: 0; padding: 36px 20px; background: #f8fafc; color: #0f172a; }}
+  @media (prefers-color-scheme: dark) {{ body {{ background: #0f172a; color: #e2e8f0; }} .card {{ background: #1e293b; border-color: #334155; }} code {{ background: #0f172a; color: #fbbf24; }} }}
+  .card {{ max-width: 640px; margin: 0 auto; background: #fff; border: 1px solid #cbd5e1; border-radius: 14px; padding: 24px 26px; box-shadow: 0 8px 28px rgba(15,23,42,.08); }}
+  h1 {{ margin: 0 0 8px; font-size: 20px; }}
+  .status {{ padding: 10px 14px; border-radius: 10px; background: rgba(249,171,0,.14); border: 1px solid rgba(249,171,0,.45); font-weight: 600; margin: 14px 0 18px; }}
+  .status.ok {{ background: rgba(22,163,74,.14); border-color: rgba(22,163,74,.45); }}
+  .step {{ margin: 12px 0; line-height: 1.65; font-size: 14px; }}
+  .path-row {{ display: flex; gap: 8px; align-items: center; margin-top: 8px; }}
+  code {{ flex: 1; display: block; padding: 8px 10px; border-radius: 8px; background: #f1f5f9; font-size: 12px; word-break: break-all; }}
+  button {{ cursor: pointer; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; font-size: 13px; background: #e37400; color: #fff; }}
+  button:hover {{ filter: brightness(1.06); }}
+  .muted {{ opacity: .75; font-size: 12.5px; margin-top: 14px; }}
+</style>
+</head>
+<body>
+  <div class="card">
+    <h1>Antigravity-ColabHub · Chrome 伴生扩展一键配对</h1>
+    <div id="colabhub-pair-status" class="status">正在检测 Chrome 伴生扩展... 如果已安装，本页会在 1 秒内自动完成配对并关闭。</div>
+    <div class="step"><strong>首次使用（仅需 10 秒，之后永久一键）：</strong></div>
+    <div class="step">1. 复制下方扩展目录路径：
+      <div class="path-row">
+        <code id="ext-path">{esc_dir}</code>
+        <button id="btn-copy" type="button">复制路径</button>
+      </div>
+    </div>
+    <div class="step">2. 在 Chrome 新标签页打开 <code>chrome://extensions/</code>，打开右上角「开发者模式」，点击「加载已解压的扩展程序」，按 <strong>⌘⇧G</strong> 粘贴路径并选择。</div>
+    <div class="step">3. 加载完成后<strong>刷新本页（⌘R）</strong>，扩展将自动同步本地桥接（<code>{esc_url}</code>）与 Token 并立即开始抢卡。</div>
+    <div class="muted">本页仅运行于本机回环地址 127.0.0.1，一次性配对凭证 60 秒自动失效，零 Cookie 权限。</div>
+  </div>
+  <script>
+    document.getElementById('btn-copy').addEventListener('click', async function () {{
+      var txt = document.getElementById('ext-path').textContent || '';
+      try {{ await navigator.clipboard.writeText(txt); this.textContent = '已复制'; }} catch (e) {{
+        window.prompt('请手动复制扩展目录路径：', txt);
+      }}
+    }});
+    setTimeout(function () {{
+      var el = document.getElementById('colabhub-pair-status');
+      if (el && !el.dataset.paired) {{
+        el.textContent = '未检测到 ColabHub Chrome 扩展：请按下方 3 步花 10 秒完成首次加载，然后按 ⌘R 刷新本页即可自动配对开抢。';
+      }}
+    }}, 1400);
+  </script>
+</body>
+</html>"""
+    return doc.encode("utf-8")
 
 
 def mask_token(token: str) -> str:
@@ -149,6 +241,7 @@ class LocalWebBridgeServer:
         self._manager = manager
         self._token_lock = threading.RLock()
         self._token = token
+        self._pair_nonces: dict[str, tuple[float, bool]] = {}
         self._preferred_port = preferred_port
         self._server: Optional[_BridgeHTTPServer] = None
         self._thread: Optional[threading.Thread] = None
@@ -183,6 +276,48 @@ class LocalWebBridgeServer:
             expected = self._token
         return bool(expected) and hmac.compare_digest(cand, expected)
 
+    def issue_pair_nonce(self, *, autostart: bool = True, ttl_sec: float = PAIR_NONCE_TTL_SEC) -> str:
+        nonce = secrets.token_urlsafe(24)
+        now = time.monotonic()
+        exp = now + max(10.0, min(300.0, float(ttl_sec)))
+        with self._token_lock:
+            # Prune expired nonces and cap pending count
+            self._pair_nonces = {
+                k: v for k, v in self._pair_nonces.items() if v[0] > now
+            }
+            if len(self._pair_nonces) >= MAX_PENDING_PAIR_NONCES:
+                oldest = min(self._pair_nonces.items(), key=lambda kv: kv[1][0])[0]
+                self._pair_nonces.pop(oldest, None)
+            self._pair_nonces[nonce] = (exp, bool(autostart))
+        return nonce
+
+    def redeem_pair_nonce(self, candidate: str) -> Optional[dict[str, Any]]:
+        cand = (candidate or "").strip()
+        if not cand:
+            return None
+        now = time.monotonic()
+        with self._token_lock:
+            matched_key = None
+            matched_val: Optional[tuple[float, bool]] = None
+            for k, v in list(self._pair_nonces.items()):
+                if v[0] <= now:
+                    self._pair_nonces.pop(k, None)
+                    continue
+                if hmac.compare_digest(k, cand):
+                    matched_key = k
+                    matched_val = v
+            if matched_key is None or matched_val is None:
+                return None
+            self._pair_nonces.pop(matched_key, None)
+            tok = self._token
+            base = self.base_url
+        return {
+            "ok": True,
+            "bridge_url": base,
+            "bridge_token": tok,
+            "autostart": bool(matched_val[1]),
+        }
+
     def start(self) -> int:
         if self.running:
             return self._port
@@ -203,7 +338,7 @@ class LocalWebBridgeServer:
                     self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
                     self.send_header(
                         "Access-Control-Allow-Headers",
-                        "Content-Type, Authorization, X-ColabHub-Token",
+                        "Content-Type, Authorization, X-ColabHub-Token, X-ColabHub-Extension",
                     )
                     self.send_header("Access-Control-Allow-Private-Network", "true")
                     self.send_header("Access-Control-Max-Age", "600")
@@ -264,8 +399,18 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.3.0"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.3.1"},
                     )
+                    return
+                if route == "/pair":
+                    body = _render_pair_page_html(str(EXTENSION_DIR), bridge.base_url)
+                    self.send_response(200)
+                    self.send_header("Content-Type", "text/html; charset=utf-8")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.send_header("Cache-Control", "no-store")
+                    self.send_header("X-Frame-Options", "DENY")
+                    self.end_headers()
+                    self.wfile.write(body)
                     return
                 if not bridge.verify_token(tok):
                     self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
@@ -278,6 +423,29 @@ class LocalWebBridgeServer:
             def do_POST(self) -> None:  # noqa: N802
                 parsed = urlparse(self.path)
                 route, tok = self._extract_token(parsed.path)
+                if route == "/api/pair":
+                    origin = (self.headers.get("Origin") or "").strip()
+                    if origin and not _ALLOWED_PAIR_ORIGIN_RE.match(origin):
+                        self._send_json(403, {"ok": False, "error": "Forbidden origin for pairing"})
+                        return
+                    if (self.headers.get("X-ColabHub-Extension") or "").strip() != "1":
+                        self._send_json(403, {"ok": False, "error": "Missing extension pairing header"})
+                        return
+                    payload = self._read_body_dict()
+                    if payload is None:
+                        self._send_json(413, {"ok": False, "error": "Payload too large or invalid"})
+                        return
+                    redeemed = bridge.redeem_pair_nonce(str(payload.get("nonce") or ""))
+                    if redeemed is None:
+                        self._send_json(
+                            401,
+                            {"ok": False, "error": "配对凭证无效或已过期，请在 ColabHub 面板重新点击一键连接"},
+                        )
+                        return
+                    redeemed["state"] = bridge._manager.get_extension_state()
+                    bridge._manager.on_extension_paired(payload)
+                    self._send_json(200, redeemed)
+                    return
                 if not bridge.verify_token(tok):
                     self._send_json(401, {"ok": False, "error": "Invalid or missing bridge token"})
                     return
@@ -348,6 +516,7 @@ class WebSniperManager:
         on_acquired: Optional[Callable[[dict[str, Any]], None]] = None,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
         list_assignments_fn: Callable[[str], Optional[list[Any]]] = _default_list_assignments,
+        open_url_fn: Optional[Callable[[str, bool], bool]] = None,
         preferred_port: Optional[int] = None,
         auto_start_bridge: bool = True,
     ) -> None:
@@ -357,6 +526,9 @@ class WebSniperManager:
         self._on_acquired = on_acquired
         self._notify_fn = notify_fn
         self._list_assignments_fn = list_assignments_fn
+        self._open_url_fn: Callable[[str, bool], bool] = (
+            open_url_fn if open_url_fn is not None else _default_open_chrome_url
+        )
 
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
@@ -399,10 +571,12 @@ class WebSniperManager:
         self._ext_target: str = ""
         self._ext_tab_url: str = ""
         self._ext_version: str = ""
+        self._last_recorded_miss_key: Optional[tuple[str, int]] = None
         # Cached backend active runtimes snapshot for background-tab WS false-disconnect detection
         self._backend_cache_mono: float = 0.0
         self._backend_active_endpoints: list[str] = []
         self._backend_active_hardwares: list[str] = []
+        self._backend_new_hardwares: list[str] = []
         self._backend_has_new_gpu: bool = False
 
         token, port = ensure_bridge_credentials(preferred_port=preferred_port)
@@ -461,6 +635,7 @@ class WebSniperManager:
         with self._lock:
             self._baseline_endpoints.discard(ep)
             self._rejected_endpoints.discard(ep)
+            self._backend_cache_mono = 0.0
             if self._adopted_runtime and self._adopted_runtime.get("endpoint") == ep:
                 self._adopted_runtime = None
                 self._acquired_in_watch = False
@@ -488,6 +663,61 @@ class WebSniperManager:
         self._push_log("已轮换本地 Web 桥接鉴权 Token，旧 Webhook URL 已立即失效", "warn")
         return {"ok": True, **self.get_status(include_secrets=include_secrets)}
 
+    def is_watching(self) -> bool:
+        with self._lock:
+            return self._watching
+
+    def is_extension_connected(self) -> bool:
+        with self._lock:
+            return (
+                self._ext_last_seen_mono > 0
+                and (time.monotonic() - self._ext_last_seen_mono) <= EXTENSION_HEARTBEAT_TTL_SEC
+            )
+
+    def on_extension_paired(self, payload: dict[str, Any]) -> None:
+        ver = str(payload.get("extension_version") or "").strip()[:24]
+        now_iso = datetime.now(timezone.utc).isoformat()
+        with self._lock:
+            self._ext_last_seen_mono = time.monotonic()
+            self._ext_last_seen_at = now_iso
+            self._ext_state = "sniping" if self._watching else "idle"
+            self._ext_message = "Chrome 伴生扩展已完成自动配对"
+            if ver:
+                self._ext_version = ver
+        self._push_log("Chrome 伴生扩展已完成一次性免复制配对并上线", "info")
+
+    def launch_chrome_auto_pair(
+        self,
+        *,
+        autostart: bool = True,
+        background: Optional[bool] = None,
+    ) -> dict[str, Any]:
+        """Issue a short-lived loopback pairing nonce and open Chrome to wake/pair the extension."""
+        self.ensure_bridge_running()
+        nonce = self._bridge.issue_pair_nonce(autostart=autostart)
+        pair_url = f"{self._bridge.base_url}/pair#nonce={nonce}&autostart={'1' if autostart else '0'}"
+        ext_online = self.is_extension_connected()
+        bg = ext_online if background is None else bool(background)
+        launched = False
+        try:
+            launched = bool(self._open_url_fn(pair_url, bg))
+        except Exception as exc:
+            logger.debug("launch_chrome_auto_pair open failed: %s", exc)
+        if launched:
+            self._push_log(
+                "已静默唤醒 Chrome 伴生扩展开始抢卡"
+                if bg
+                else "已在 Chrome 打开一键自动配对页（已装扩展将自动同步 Token 并开抢；未装则显示 10 秒加载指引）",
+                "info",
+            )
+        return {
+            "ok": True,
+            "launched": launched,
+            "background": bg,
+            "extension_connected": ext_online,
+            "pair_page": f"{self._bridge.base_url}/pair",
+        }
+
     def start_watch(
         self,
         *,
@@ -508,6 +738,7 @@ class WebSniperManager:
         keep_paths: str = "",
         keep_dest_dir: str = "",
         keep_local_dir: str = "",
+        auto_launch_chrome: bool = False,
     ) -> dict[str, Any]:
         self.ensure_bridge_running()
         targets = parse_target_chain(
@@ -572,6 +803,12 @@ class WebSniperManager:
             self._paused_reason = ""
             self._last_error = ""
             self._adopted_runtime = None
+            self._last_recorded_miss_key = None
+            self._backend_cache_mono = 0.0
+            self._backend_active_endpoints = []
+            self._backend_active_hardwares = []
+            self._backend_new_hardwares = []
+            self._backend_has_new_gpu = False
             self._status_text = (
                 f"已预约网页抢卡接管（{sched_dt.astimezone().strftime('%H:%M:%S')} 开始 · {chain_label}）"
                 if sched_dt
@@ -597,7 +834,13 @@ class WebSniperManager:
             name=f"colabhub-web-adopt-{my_run_id}",
             daemon=True,
         ).start()
-        return {"ok": True, **self.get_status()}
+        chrome_launch = None
+        if auto_launch_chrome:
+            chrome_launch = self.launch_chrome_auto_pair(
+                autostart=True,
+                background=self.is_extension_connected(),
+            )
+        return {"ok": True, "chrome_launch": chrome_launch, **self.get_status()}
 
     def stop_watch(self) -> dict[str, Any]:
         with self._lock:
@@ -610,6 +853,12 @@ class WebSniperManager:
             self._scheduled_start_at = ""
             self._paused_human = False
             self._paused_reason = ""
+            self._last_recorded_miss_key = None
+            self._backend_cache_mono = 0.0
+            self._backend_active_endpoints = []
+            self._backend_active_hardwares = []
+            self._backend_new_hardwares = []
+            self._backend_has_new_gpu = False
             if was:
                 self._status_text = "已手动停止网页抢卡监听"
         if was:
@@ -860,6 +1109,12 @@ class WebSniperManager:
             alabel = self._account_label
             baseline = set(self._baseline_endpoints)
             rejected = set(self._rejected_endpoints)
+            target_order = [
+                str(t.get("accelerator") or "").upper()
+                for t in self._targets_queue
+                if t.get("accelerator")
+            ]
+            target_hws = set(target_order)
             session_name = self._session_name
             min_vram_gb = self._min_vram_gb
             auto_reject = self._auto_reject_low_vram
@@ -879,24 +1134,31 @@ class WebSniperManager:
         with self._lock:
             self._baseline_endpoints &= live_eps
 
-        new_assignments = [
-            a
-            for a in assignments
-            if str(getattr(a, "endpoint", ""))
-            and str(a.endpoint) not in baseline
-            and str(a.endpoint) not in rejected
-        ]
+        new_assignments = []
+        for a in assignments:
+            ep = str(getattr(a, "endpoint", "") or "")
+            if not ep or ep in baseline or ep in rejected:
+                continue
+            acc_obj = getattr(a, "accelerator", None)
+            acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
+            hw = hardware_label(acc_val).upper()
+            if target_hws and hw not in target_hws:
+                continue
+            new_assignments.append(a)
         if not new_assignments:
             return False
 
-        # Prefer GPU/TPU over plain CPU if multiple appear simultaneously.
-        new_assignments.sort(
-            key=lambda a: (
-                0
-                if hardware_label(getattr(getattr(a, "accelerator", None), "value", "CPU")) != "CPU"
-                else 1
-            )
-        )
+        # Prefer queued target priority (or GPU/TPU over plain CPU when no target filter is active).
+        def _rank_assignment(a: Any) -> tuple[int, int]:
+            acc_obj = getattr(a, "accelerator", None)
+            acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
+            hw = hardware_label(acc_val).upper()
+            if target_order:
+                idx = target_order.index(hw) if hw in target_order else len(target_order)
+                return (idx, 0 if hw != "CPU" else 1)
+            return (0 if hw != "CPU" else 1, 0)
+
+        new_assignments.sort(key=_rank_assignment)
 
         for candidate in new_assignments:
             try:
@@ -1039,22 +1301,28 @@ class WebSniperManager:
             "adopting_async": adopting_async,
         }
 
-    def _refresh_backend_runtime_hint(self) -> tuple[list[str], list[str], bool]:
+    def _refresh_backend_runtime_hint(self) -> tuple[list[str], list[str], list[str], bool]:
         """Short-cached backend runtime check so Chrome extension detects background-tab WS false disconnects."""
         now = time.monotonic()
         with self._lock:
-            if (now - self._backend_cache_mono) < 8.0:
+            if self._backend_cache_mono > 0.0 and (now - self._backend_cache_mono) < 8.0:
                 return (
                     list(self._backend_active_endpoints),
                     list(self._backend_active_hardwares),
+                    list(self._backend_new_hardwares),
                     self._backend_has_new_gpu,
                 )
             aid = self._account_id or get_active_account_id(load_settings()) or ""
             baseline = set(self._baseline_endpoints)
             rejected = set(self._rejected_endpoints)
             watching = self._watching
+            target_hws = {
+                str(t.get("accelerator") or "").upper()
+                for t in self._targets_queue
+                if t.get("accelerator")
+            }
         if not aid:
-            return [], [], False
+            return [], [], [], False
         try:
             assignments = self._list_assignments_fn(aid)
         except Exception:
@@ -1064,10 +1332,12 @@ class WebSniperManager:
                 return (
                     list(self._backend_active_endpoints),
                     list(self._backend_active_hardwares),
+                    list(self._backend_new_hardwares),
                     self._backend_has_new_gpu,
                 )
         eps: list[str] = []
         hws: list[str] = []
+        new_hws: list[str] = []
         has_new_gpu = False
         for a in assignments:
             ep = str(getattr(a, "endpoint", "") or "")
@@ -1078,17 +1348,25 @@ class WebSniperManager:
             hw = hardware_label(acc_val)
             eps.append(ep)
             hws.append(hw)
-            if hw != "CPU" and ep not in rejected and (not watching or ep not in baseline):
+            if (
+                watching
+                and hw != "CPU"
+                and ep not in baseline
+                and ep not in rejected
+                and (not target_hws or hw.upper() in target_hws)
+            ):
                 has_new_gpu = True
+                new_hws.append(hw)
         with self._lock:
             self._backend_cache_mono = now
             self._backend_active_endpoints = eps
             self._backend_active_hardwares = hws
+            self._backend_new_hardwares = new_hws
             self._backend_has_new_gpu = has_new_gpu
-        return eps, hws, has_new_gpu
+        return eps, hws, new_hws, has_new_gpu
 
     def get_extension_state(self) -> dict[str, Any]:
-        eps, hws, has_new_gpu = self._refresh_backend_runtime_hint()
+        eps, hws, new_hws, has_new_gpu = self._refresh_backend_runtime_hint()
         with self._lock:
             return {
                 "ok": True,
@@ -1104,36 +1382,65 @@ class WebSniperManager:
                 "acquired": bool(self._acquired_in_watch and self._adopted_runtime is not None),
                 "backend_active_count": len(eps),
                 "backend_active_hardwares": hws,
+                "backend_new_hardwares": new_hws,
                 "backend_has_new_gpu": has_new_gpu,
             }
 
     def on_extension_heartbeat(self, payload: dict[str, Any]) -> dict[str, Any]:
         now_iso = datetime.now(timezone.utc).isoformat()
         st = str(payload.get("state") or "idle").strip()[:40]
+        st_lower = st.lower()
         msg = str(payload.get("message") or "").strip()[:200]
         tab_url = str(payload.get("tab_url") or "").strip()[:200]
         target = str(payload.get("current_target") or "").strip()[:32]
+        outcome = str(payload.get("outcome") or "").strip().lower()
         ver = str(payload.get("extension_version") or "").strip()[:24]
         try:
             attempt = int(payload.get("attempt") or 0)
         except (TypeError, ValueError):
             attempt = 0
 
+        should_record_miss = False
+        miss_target = ""
         with self._lock:
             self._ext_last_seen_mono = time.monotonic()
             self._ext_last_seen_at = now_iso
             self._ext_state = st
-            self._ext_message = msg
-            self._ext_attempt = attempt
-            self._ext_target = target
-            self._ext_tab_url = tab_url
+            if msg or st_lower == "idle":
+                self._ext_message = msg
+            if attempt > 0 or st_lower == "idle":
+                self._ext_attempt = attempt
+            if st_lower == "idle":
+                self._ext_target = target
+                self._ext_tab_url = tab_url
+                self._last_recorded_miss_key = None
+            else:
+                if target:
+                    self._ext_target = target
+                if tab_url:
+                    self._ext_tab_url = tab_url
             if ver:
                 self._ext_version = ver
             if self._watching and msg and not self._paused_human:
                 self._status_text = f"Chrome 扩展运行中（{st}）：{msg}"
-        if st == "sniping" and target and attempt > 0:
+
+            is_explicit_miss = outcome == "miss" or st_lower in (
+                "miss",
+                "failed",
+                "unavailable",
+                "no_gpu",
+            )
+            eff_target = target or self._ext_target
+            if is_explicit_miss and eff_target and attempt > 0:
+                miss_key = (eff_target.upper(), attempt)
+                if miss_key != self._last_recorded_miss_key:
+                    self._last_recorded_miss_key = miss_key
+                    should_record_miss = True
+                    miss_target = eff_target
+
+        if should_record_miss and miss_target:
             try:
-                record_sniper_outcome(target, hit=False, source="web")
+                record_sniper_outcome(miss_target, hit=False, source="web")
             except Exception:
                 pass
         return self.get_extension_state()

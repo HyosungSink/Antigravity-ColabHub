@@ -6,6 +6,7 @@
   --text-secondary: var(--color-text-secondary, #5c6470);
   --text-tertiary: var(--color-text-tertiary, #88919e);
   --border-primary: var(--color-border-primary, rgba(120, 130, 145, 0.22));
+  --border-strong: var(--color-border-strong, #cbd5e1);
   --border-subtle: rgba(120, 130, 145, 0.14);
   --accent: #f9ab00;
   --accent-strong: #e37400;
@@ -30,6 +31,7 @@
     --text-secondary: var(--color-text-secondary, #9aa3b2);
     --text-tertiary: var(--color-text-tertiary, #6d7686);
     --border-primary: var(--color-border-primary, rgba(160, 175, 195, 0.18));
+    --border-strong: var(--color-border-strong, #3f4654);
     --border-subtle: rgba(160, 175, 195, 0.1);
     --ok: var(--color-text-success, #4ade80);
     --ok-bg: var(--color-background-success, rgba(74, 222, 128, 0.14));
@@ -48,6 +50,7 @@
   --text-secondary: var(--color-text-secondary, #9aa3b2);
   --text-tertiary: var(--color-text-tertiary, #6d7686);
   --border-primary: var(--color-border-primary, rgba(160, 175, 195, 0.18));
+  --border-strong: var(--color-border-strong, #3f4654);
   --border-subtle: rgba(160, 175, 195, 0.1);
   --ok: var(--color-text-success, #4ade80);
   --ok-bg: var(--color-background-success, rgba(74, 222, 128, 0.14));
@@ -2530,9 +2533,23 @@ html, body {
   border-radius: 999px;
   font-size: 11px;
   font-weight: 600;
+  background: var(--warn-bg);
+  color: var(--warn);
+  border: 1px solid color-mix(in srgb, var(--warn) 38%, transparent);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root:not([data-theme="light"]) .lease-chip {
+    background: color-mix(in srgb, var(--accent) 16%, transparent);
+    color: var(--accent);
+    border-color: color-mix(in srgb, var(--accent) 40%, transparent);
+  }
+}
+
+:root[data-theme="dark"] .lease-chip {
   background: color-mix(in srgb, var(--accent) 16%, transparent);
   color: var(--accent);
-  border: 1px solid color-mix(in srgb, var(--accent) 40%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 40%, transparent);
 }
 
 .terminal-card {
@@ -2565,6 +2582,28 @@ html, body {
   gap: 8px;
 }
 
+.file-editor-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.file-editor-discard-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 7px 9px;
+  border-radius: 7px;
+  background: var(--warn-bg);
+  border: 1px solid color-mix(in srgb, var(--warn) 40%, transparent);
+  color: var(--warn);
+  font-size: 12px;
+}
+
 .file-editor-textarea {
   width: 100%;
   min-height: 220px;
@@ -2582,15 +2621,22 @@ html, body {
 }
 
 .heatmap-wrap {
+  overflow-x: auto;
+  max-width: 100%;
+  margin-top: 6px;
+  padding-bottom: 2px;
+}
+
+.heatmap-grid {
+  min-width: 312px;
   display: flex;
   flex-direction: column;
   gap: 6px;
-  margin-top: 6px;
 }
 
 .heatmap-row {
   display: grid;
-  grid-template-columns: 48px repeat(24, minmax(8px, 1fr));
+  grid-template-columns: 48px repeat(24, minmax(9px, 1fr));
   gap: 2px;
   align-items: center;
 }
@@ -2609,12 +2655,17 @@ html, body {
   border: 1px solid color-mix(in srgb, var(--border-subtle) 65%, transparent);
 }
 
+.heatmap-cell.hm-lv0-tried {
+  background: rgba(100, 116, 139, 0.34);
+  border-color: rgba(100, 116, 139, 0.45);
+}
+
 .heatmap-cell.hm-lv1 {
-  background: color-mix(in srgb, var(--accent) 28%, var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent) 30%, var(--bg-tertiary));
 }
 
 .heatmap-cell.hm-lv2 {
-  background: color-mix(in srgb, var(--accent) 58%, var(--bg-tertiary));
+  background: color-mix(in srgb, var(--accent) 60%, var(--bg-tertiary));
 }
 
 .heatmap-cell.hm-lv3 {
@@ -2623,11 +2674,34 @@ html, body {
 
 .heatmap-hours-axis {
   display: grid;
-  grid-template-columns: 48px repeat(24, minmax(8px, 1fr));
+  grid-template-columns: 48px repeat(24, minmax(9px, 1fr));
   gap: 2px;
   font-size: 9.5px;
   color: var(--text-tertiary);
   font-family: var(--mono);
+}
+
+.heatmap-legend {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-top: 8px;
+  font-size: 11px;
+  color: var(--text-secondary);
+}
+
+.heatmap-legend-item {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.heatmap-swatch {
+  width: 11px;
+  height: 11px;
+  display: inline-block;
+  flex-shrink: 0;
 }
 
 .public-api-card {

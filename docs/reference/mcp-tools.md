@@ -41,25 +41,44 @@
 ### `colab_public_api` <span class="api-badge api-badge-agent">Agent + App</span>
 <div class="api-sig">colab_public_api(action="status", backend="auto", project_id="", account="")</div>
 
-管理官方 Colab Public API (`v1beta/runtimes`) 与免费 GCP 配额项目：`action` 支持 `"status"`、`"init_quota_project"`（免 `gcloud` 自动发现/创建免费配额项目并启用 `colaboratory.googleapis.com`）、`"check_specs"`（预检 `/v1beta/runtimespecs`）、`"set_backend"`（切换 `"auto" | "public" | "tunnel"`）与 `"reset_quota_project"`。
+管理官方 Colab Public API (`v1beta/runtimes`) 与免 `gcloud` 免费 GCP 配额项目：
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `action` | `"status" \| "init_quota_project" \| "check_specs" \| "set_backend" \| "reset_quota_project"` | `"status"` | 查看状态、自动发现/创建免费配额项目并启用 `colaboratory.googleapis.com`、预检 `/v1beta/runtimespecs`、切换分配引擎或重置配额项目 |
+| `backend` | `"auto" \| "public" \| "tunnel"` | `"auto"` | `action="set_backend"` 时生效 |
+| `project_id` | `str` | `""` | 可选，显式指定已有的 GCP 项目 ID |
+| `account` | `str` | `""` | 指定目标账号，留空使用当前账号 |
 
 ### `colab_gpu_lease` <span class="api-badge api-badge-agent">Agent + App</span>
 <div class="api-sig">colab_gpu_lease(action="list", endpoint_or_name="", owner="", shard_index=1, shard_total=1, preferred_hardware="", note="", ttl_minutes=120, force=False, account="")</div>
 
-多 Agent 共享卡池租约管理（`action`: `"list" | "acquire" | "renew" | "release" | "claim_shard"`），支持 1–4 卡分片分配与跨 Agent 停机/重启防误杀锁。
+多 Agent 共享卡池租约协调与 1–4 卡分片锁，防止并发子 Agent 误停或重启正在使用的 GPU：
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `action` | `"list" \| "acquire" \| "renew" \| "release" \| "claim_shard"` | `"list"` | 查看租约、加锁、续期、释放或按分片领取可用卡 |
+| `endpoint_or_name` | `str` | `""` | 目标实例名或 Endpoint ID |
+| `owner` | `str` | `""` | 租约持有者标识（如子 Agent ID 或 `"dashboard-user"`） |
+| `shard_index` / `shard_total` | `int` | `1` / `1` | 分片编号与总分片数（支持 `1–4` 卡分片） |
+| `preferred_hardware` | `str` | `""` | `claim_shard` 时优先匹配的硬件机型 |
+| `ttl_minutes` | `int` | `120` | 租约有效期（分钟），超时自动过期释放 |
+| `force` | `bool` | `False` | 强制抢占或释放他人持有的租约 |
 
 ## 自动关机、保活与守护进程
 
 ### `colab_watchdog` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">colab_watchdog(action="status", session="", account="", max_runtime_minutes=None, idle_stop_minutes=None, extend_hours=2.0, spending_cap_cu=None, balance_floor_cu=None, keep_paths=None, keep_dest_dir=None, keep_local_dir=None)</div>
+<div class="api-sig">colab_watchdog(action="status", session="", account="", max_runtime_minutes=None, idle_stop_minutes=None, extend_hours=2.0, snooze_minutes=30, spending_cap_cu=None, balance_floor_cu=None, keep_paths=None, keep_dest_dir=None, keep_local_dir=None)</div>
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `action` | `"status" \| "configure" \| "extend" \| "cancel_shutdown" \| "disable"` | `"status"` | 查看、配置、延长、取消即将执行的关机（+30m 缓冲）或关闭 |
+| `action` | `"status" \| "configure" \| "extend" \| "cancel_shutdown" \| "disable"` | `"status"` | 查看、配置、延长、取消即将执行的关机（缓冲顺延）或关闭 |
 | `session` | `str` | `""` | 目标实例名或 Endpoint ID |
+| `account` | `str` | `""` | 目标账号邮箱或备注名，跨账号取消 60 秒关机预警时可显式传入 |
 | `max_runtime_minutes` | `int \| None` | `None` | 最长运行时长（分钟，`0` 表示不限） |
 | `idle_stop_minutes` | `int \| None` | `None` | 闲置自动停机时长（分钟） |
 | `extend_hours` | `float` | `2.0` | `action="extend"` 时顺延的小时数 |
+| `snooze_minutes` | `int` | `30` | `action="cancel_shutdown"` 时取消关机并顺延的分钟数（`5–240`） |
 | `spending_cap_cu` | `float \| None` | `None` | 单次会话消费上限（CU，`0` 表示不限） |
 | `balance_floor_cu` | `float \| None` | `None` | 账户余额下限（CU，触及后停止付费卡） |
 | `keep_paths` | `str \| None` | `None` | 停机前需要备份的远端路径（逗号分隔） |

@@ -11,6 +11,9 @@ export function getLocale(): UiLocale {
 export function setLocale(loc: string | undefined | null): UiLocale {
   const norm = String(loc || "").trim().toLowerCase();
   currentLocale = norm.startsWith("en") ? "en" : "zh";
+  if (typeof document !== "undefined" && document.documentElement) {
+    document.documentElement.lang = currentLocale === "en" ? "en" : "zh-CN";
+  }
   return currentLocale;
 }
 

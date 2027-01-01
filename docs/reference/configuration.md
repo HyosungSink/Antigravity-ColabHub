@@ -9,6 +9,9 @@
 | `settings.json` | 偏好设置、费率缓存、代理配置、关机默认值、密钥掩码元信息 | 原子写盘（`os.replace`） |
 | `cu_ledger.json` | 历史 CU 消耗记录 | 最多保留 500 条会话 |
 | `detached_jobs.json` | 后台任务元信息与最近解析结果 | 不含密钥明文 |
+| `gpu_leases.json` | 多 Agent GPU 租约锁与 1–4 卡分片状态 | 支持 TTL 自动过期与防误杀校验 |
+| `sniper_heatmap.json` | 近 7 天卡型 × 24h 放货命中热力统计 | 自动按滑动窗口清理旧样本 |
+| `watchdog_runtime.json` | 跨进程共享的 60 秒关机预警与顺延状态 | 供主进程与独立守护进程同步 |
 | `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话缓存（Endpoint / Kernel ID） | 仅含短期代理令牌 |
 | `ssh/id_ed25519` (+ `.pub`) | 自动生成的 SSH 密钥 | `0600` 权限，仅本机用户可读 |
 | `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` Socket | 路径过长时自动回退到 `/tmp/ch-ssh-<uid>/` |
@@ -16,7 +19,7 @@
 | `reload.trigger` | `supervisor.py` 热重载触发文件 | 写入后自动消费 |
 | `logs/colabhub.log` / `logs/daemon.log` | 运行日志 | 已过滤密钥明文 |
 
-### 系统钥匙串条目
+### macOS Keychain 条目
 
 | Service 名称 | 存储内容 |
 | :--- | :--- |
@@ -31,6 +34,13 @@
 | `poll_interval_seconds` | `int` | `15` | 面板自动刷新间隔（`0 / 15 / 30 / 60` 秒） |
 | `default_accelerator` | `str` | `"CPU"` | 新建实例时的默认机型 |
 | `auto_check_updates` | `bool` | `true` | 启动时检查 GitHub Release |
+| `api_backend` | `str` | `"auto"` | 无浏览器 API 分配引擎（`"auto"` / `"public"` / `"tunnel"`） |
+| `ui_locale` | `str` | `""` | 面板界面语言（`"zh"` / `"en"`，留空时跟随 Antigravity 宿主语言） |
+| `quiet_hours_enabled` | `bool` | `false` | 是否启用静默时段自动清场 |
+| `quiet_hours_start` | `str` | `"02:00"` | 静默时段开始时间（24 小时制 `HH:MM`） |
+| `quiet_hours_end` | `str` | `"07:00"` | 静默时段结束时间（24 小时制 `HH:MM`） |
+| `hot_pool_focus` | `bool` | `true` | 抢卡动态热池开关（冷卡连空 12 轮自动降频为 1/3 轮） |
+| `rsync_threshold_mb` | `int` | `16` | 上传/下载大文件自动切换 ControlMaster SSH `rsync` 的体积阈值（`1–1024` MB） |
 | `balance_floor_cu` | `float` | `0.0` | 余额下限（`0` 为关闭） |
 | `default_spending_cap_cu` | `float` | `0.0` | 默认单次会话消费上限（`0` 为不限） |
 | `default_keep_paths` | `str` | `""` | 停机前默认备份的远端路径（逗号分隔） |

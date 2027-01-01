@@ -29,9 +29,9 @@ mount_colab_drive(action="heal", session="<实例名>")
 
 直接通过工具参数把 `WANDB_API_KEY`、`OPENAI_API_KEY` 这类密钥传给 `create_colab_runtime(env=...)`，明文会留在对话记录和工具日志里。
 
-[server/secrets_vault.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/secrets_vault.py) 提供了基于系统钥匙串的管理方式：
+[server/secrets_vault.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/secrets_vault.py) 提供了基于 macOS Keychain 的管理方式：
 
-- **存储位置**：明文值存在系统凭据库（macOS Keychain 的 `colabhub-secrets` 服务下），`settings.json` 里只保留变量名、掩码（如 `sk-••••4321`）和启用开关。
+- **存储位置**：明文值加密存在 macOS Keychain（`colabhub-secrets` 服务下），`settings.json` 里只保留变量名、掩码（如 `sk-••••4321`）和启用开关。
 - **权限限制**：操作密钥的 `app_secrets` 工具标记了 `visibility: ["app"]`，只能由面板前端调用，模型看不到也无法调用。
 - **变量名检查**：禁止覆盖 `PATH`、`HOME`、`CUDA_VISIBLE_DEVICES`、`HTTPS_PROXY` 等系统变量。
 - **自动注入**：新建实例（`create_colab_runtime`）、接管浏览器实例、执行代码（`run_colab_code`）和启动后台任务（`colab_job_start`）时，会把已启用的密钥直接注入远端进程环境变量，不写进虚拟机磁盘文件。

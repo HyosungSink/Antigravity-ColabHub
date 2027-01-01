@@ -1,4 +1,5 @@
-import { FALLBACK_CATALOG } from "./constants.js";
+import { FALLBACK_CATALOG, localizeHardwareSpec } from "./constants.js";
+import { t } from "./i18n.js";
 import type {
   AppState,
   ExecResult,
@@ -126,6 +127,7 @@ export const state: AppState = {
   toastTimer: null,
 
   confirmingStopEndpoint: null,
+  confirmRestartEndpoint: null,
   stoppingEndpoint: null,
   restartingEndpoint: null,
   probingEndpoint: null,
@@ -200,6 +202,7 @@ export const state: AppState = {
   editorSaving: false,
   editorError: null,
   editorConflict: false,
+  editorDiscardPrompt: null,
 
   showTerminal: false,
   terminalId: null,
@@ -223,13 +226,14 @@ export function escapeHtml(value: unknown): string {
 export function isUserTyping(): boolean {
   const el = document.activeElement;
   if (!el) return false;
+  if (el.closest("#xterm-mount")) return true;
   const tag = el.tagName.toUpperCase();
   if (tag === "TEXTAREA" || tag === "SELECT") return true;
   if (tag === "INPUT") {
     const inp = el as HTMLInputElement;
     if (inp.readOnly || inp.disabled) return false;
-    const t = (inp.type || "text").toLowerCase();
-    return !["checkbox", "radio", "button", "submit", "reset", "file", "range"].includes(t);
+    const tp = (inp.type || "text").toLowerCase();
+    return !["checkbox", "radio", "button", "submit", "reset", "file", "range"].includes(tp);
   }
   return false;
 }
@@ -250,7 +254,7 @@ export function formatLocalTime(iso: string | undefined | null): string {
 }
 
 export function formatTtl(sec: number): string {
-  if (!Number.isFinite(sec) || sec <= 0) return "即将刷新";
+  if (!Number.isFinite(sec) || sec <= 0) return t("即将刷新", "Refreshing");
   const mins = Math.floor(sec / 60);
   if (mins < 60) return `${mins}m`;
   const hrs = Math.floor(mins / 60);
@@ -272,16 +276,16 @@ export function getUpdateCommand(): string {
 
 export function getHardwareRef(snap: Snapshot | null, hw: string): HardwareSpecRef {
   const key = (hw || "CPU").toUpperCase();
-  return (
+  const base =
     snap?.cloud.hardware_catalog?.[key] ||
     FALLBACK_CATALOG[key] || {
-      vram: "以实时检测为准",
+      vram: t("以实时检测为准", "Live probe"),
       ram_standard: "Standard",
       ram_high_mem: "High-RAM",
       supports_high_mem: true,
-      note: "Google Colab 云端加速实例",
-    }
-  );
+      note: t("Google Colab 云端加速实例", "Google Colab accelerator"),
+    };
+  return localizeHardwareSpec(key, base);
 }
 
 export function hardwareTier(hw: string): "cpu" | "t4" | "mid" | "high" | "tpu" {
@@ -323,7 +327,7 @@ export function formatModelRate(
   const src = useHm ? ref.rate_high_mem_source : ref.rate_standard_source;
   const isLive = src === "live";
   if (rate === null || rate === undefined) {
-    return { text: "待实测", rate: null, isLive: false };
+    return { text: t("待实测", "TBD"), rate: null, isLive: false };
   }
   const prefix = isLive ? "" : "~";
   return { text: `${prefix}${rate.toFixed(2)} CU/hr`, rate, isLive };
@@ -368,7 +372,7 @@ export function buildCombinedOutput(r: ExecResult): string {
       parts.push(err.traceback || `${err.ename}: ${err.evalue}`);
     }
   }
-  return parts.join("\n").trim() || "(无文本输出)";
+  return parts.join("\n").trim() || t("(无文本输出)", "(no text output)");
 }
 
 export function parseEnvDraft(
@@ -382,12 +386,21 @@ export function parseEnvDraft(
     if (!l || l.startsWith("#")) continue;
     const eq = l.indexOf("=");
     if (eq <= 0) {
-      return { env: null, error: `环境变量格式错误（应为 KEY=VALUE）：${l}` };
+      return {
+        env: null,
+        error: t(
+          `环境变量格式错误（应为 KEY=VALUE）：${l}`,
+          `Invalid env var format (expected KEY=VALUE): ${l}`
+        ),
+      };
     }
     const k = l.slice(0, eq).trim();
     const v = l.slice(eq + 1).trim();
     if (!/^[A-Za-z_][A-Za-z0-9_]*$/.test(k)) {
-      return { env: null, error: `无效的环境变量名：${k}` };
+      return {
+        env: null,
+        error: t(`无效的环境变量名：${k}`, `Invalid env var name: ${k}`),
+      };
     }
     result[k] = v;
   }

@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.3.1
+
+### 新增
+- **网页抢卡一键免复制配对与面板遥控启停**：新增 `GET /pair` 与 `POST /api/pair` 本地一次性回环配对接口（`#nonce` 一次性凭证、校验 `X-ColabHub-Extension: 1` 与 Origin），扩展新增 `extension/pair.js`；点击面板「一键网页抢卡」自动唤醒 Chrome、免复制同步本地端口与 Token、自动新开 Colab 笔记本页并开抢，面板点停止时同步停止。
+- **零扩展 `chrome-devtools` 网页抢卡流程**：在 `skills/colabhub/SKILL.md` 与 `rules/AGENTS.md` 中固化结合 `chrome-devtools` MCP 驱动当前 Chrome 选卡并由 ColabHub 自动接管的零扩展方案。
+
+### 修复与安全加固（第二轮全面审查 66 项）
+- **SSH / `rsync` / 在线文件编辑 / 密钥安全**：修复 `ssh_tunnel.py` 缺少 `import time` 导致的 `rsync` 崩溃、`_ensure_master(force=True)` 自死锁、冷启动 30 秒 `stderr` 管道超时、`rsync` 参数注入与 GNU `rsync >= 3.2.4` 路径引号兼容、`~/.ssh/config` 换行注入、`download_file`/`upload_file` 提前拉取全量 Base64、`..` 路径越过根目录护栏；在线编辑器（仅面板可见）默认不脱敏避免写坏远端密钥并增加 `[REDACTED]` 写保护；`execute_no_history()` 禁止回退到 `store_history=True`；修复脱敏缓存未热放行与普通 `env` 污染脱敏表；`ssh_bridge.py` 切换为单线程 `selectors` 桥接避免并发 `SSL_read`/`SSL_write`。
+- **Public API `v1beta` / 鉴权 / 守护进程与 macOS 锁**：补齐 ProtoJSON 省略字段归一化与空 `op.response`/HTTP `409` 恢复、`unassign()` 捕获 `QuotaProjectError` 回退、修复 `list_assignments_with_retry()` 死代码超时与 `AuthorizedSession` 刷新通道绕过免 TUN 代理、Session 池改 LRU、修复配额项目 Single-Flight 竞态与幽灵账号注入；清理 Windows/Linux 死代码，实现 macOS 可重入 `file_lock()` 与 `0o600` 原子写；`daemon.py` 增加 `ps` 进程校验、按卡型加权算费与真实 `/api/kernels` 状态。
+- **看门狗 / GPU 租约 / 抢卡 / 长任务 / 扩展**：看门狗预警与静默顺延持久化至跨进程 `watchdog_runtime.json` 消除 `daemon.py` 与主进程脑裂，补充 VM 端 Quiet Hours 与 15s 紧急唤醒周期；修复多账号快照清空他账号 GPU 租约及 4 条租约绕过路径、`claim_shard()` 排除 CPU 并按卡池隔离；修复扩展首轮误判假断连、下拉箭头盲连、顶栏误折叠、热力图重复计失败与 MV3 停启竞态；修复长任务 128 KiB 分页截断。
+- **内嵌终端 / 全量双语 / 打包与文档**：修复内嵌终端切机轮询死锁与并发读写/关闭竞态（接入 `selectors`、`TIOCSCTTY`、后台回收线程与复用回放）、切账号/切机清理终端与编辑器状态、全局顶栏展示 60s 预警倒计时、面板停机/重启支持租约强操；英文界面覆盖率从 14.8% 补齐至 100% 并修复语言切换竞态；发布 ZIP 排除 438 KB 截图（瘦身约 40%），发版脚本与 CI 增加全量版本号、Tag、锁文件与 `ui/dist/dashboard.html` 一致性校验，文档站全量同步。
+
 ## v1.3.0
 
 ### 新增

@@ -29,27 +29,32 @@ ColabHub 提供两种抢卡方式：
 4. 如果配置了自动关机参数，自动部署云端关机脚本；
 5. 如果填了 `init_script`，自动作为后台任务执行，并发送 macOS 通知。
 
-### 隐私与人工验证处理
+### 隐私、扩展加固与人工验证处理
 
-- 伴生扩展不申请 `cookies` 权限，也不请求任何外部域名，只和本地 `127.0.0.1` 以及 `colab.research.google.com` 通信。
-- 每次点击前都会检查登录状态和 reCAPTCHA / 人机验证弹窗。如果出现验证，扩展会立刻停止操作并通知 ColabHub 暂停，等你自己在浏览器里处理完再点继续。
+- 伴生扩展（v1.3.1）不申请 `cookies` 权限，也不请求任何外部域名，只和本地 `127.0.0.1` 以及 `colab.research.google.com` 通信；消息通道、本地 `/api/pair` 一次性配对与回环桥接均做来源校验与状态机防重入保护。
+- 每次点击前都会检查登录状态和 reCAPTCHA / 人机验证弹窗。如果出现验证，扩展会立刻停止操作并通知 ColabHub 暂停，等你自己在浏览器里处理完再点「我已完成验证，继续」（调用 `POST /api/resume`）。
 
 ### 本地桥接接口（`http://127.0.0.1:19731`）
 
 | 路径 | 认证方式 | 用途 |
 | :--- | :--- | :--- |
 | `GET /health` | 无 | 健康检查 |
+| `GET /pair` | 仅限 127.0.0.1 | 本地一次性自动配对与首次 10 秒扩展加载引导页 |
+| `POST /api/pair` | 一次性 Nonce + `X-ColabHub-Extension: 1` | 伴生扩展自动免复制换取最新本地桥接地址与 Token |
 | `POST /webhook/<token>` | URL 中的 Token | 接收 `colab-gpu-grabber` 或自定义 Webhook 触发接管 |
 | `GET /api/state` | Bearer Token | 扩展读取当前监听状态和目标卡型 |
 | `POST /api/heartbeat` | Bearer Token | 扩展上报当前轮次和页面状态 |
 | `POST /api/acquired` | Bearer Token | 扩展通知网页已连接，触发接管 |
 | `POST /api/pause_human` | Bearer Token | 遇到登录过期或人机验证时上报暂停 |
+| `POST /api/resume` | Bearer Token | 人工验证完成后恢复扩展与桥接监听 |
 
-### 安装自带 Chrome 扩展
+### 一键自动配对 Chrome 扩展（首次 10 秒，之后永久一键）
 
-1. 在 Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启「开发者模式」。
-2. 点击「加载已解压的扩展程序」，选择 `~/.gemini/config/plugins/colabhub/extension`。
-3. 点击扩展图标，填入 ColabHub 抢卡页显示的 Bridge 地址和 Token，点「保存并测试连接」。
+1. 在 ColabHub 抢卡页选择目标卡型（如 `H100`），点击 **「一键网页抢卡」** 或 **「一键配对 Chrome」**，Chrome 会自动打开本地 `/pair` 引导页。
+2. 首次使用时按页面提示打开 `chrome://extensions`，开启「开发者模式」，点击「加载已解压的扩展程序」并选择 `~/.gemini/config/plugins/colabhub/extension`。
+3. 回到 `/pair` 页面刷新一下（`⌘R`），扩展会自动同步本地桥接地址与 Token、关闭引导页、在未开笔记本时自动新建 Colab 笔记页并开始抢卡；之后每次在面板点开始/停止都会自动遥控 Chrome 启停，不再需要手动复制 Token 或点扩展弹窗。
+
+> 若本机同时启用了 `chrome-devtools` MCP 插件且不想加载任何 Chrome 扩展，也可直接在对话中让 Agent 结合 `chrome-devtools` 与 `colab_web_sniper(action="start", auto_launch_chrome=False)` + `adopt_now` 完成零扩展网页抢卡。
 
 ### 工具示例
 
@@ -70,11 +75,19 @@ colab_web_sniper(
 colab_web_sniper(action="adopt_now", max_runtime_minutes=120)
 ```
 
-## 方式二：后台轮询抢卡
+## 方式二：后台 API 抢卡与官方 Public API (`v1beta`)
 
-不方便开浏览器时，可以用 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端后台轮询：
+不方便开浏览器时，可以用 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端后台轮询。当通过 `colab_public_api(action="init_quota_project")` 完成免 `gcloud` 免费配额项目初始化后（`api_backend="auto"` 或 `"public"`），后台抢卡会自动改走官方 **Colab Public API (`v1beta/runtimes`)** 的异步 `:wait` 长轮询接口：
+
+- 告别旧 `/tun/m/assign` 接口 30 秒超时返回 503 的假失败；
+- 支持 `/v1beta/runtimespecs` 规格预检，自动跳过当前套餐不可用的机型；
+- 仅消耗个人 Colab Compute Units，无需绑定 GCP 计费卡。
 
 ```text
+# 可选：首次初始化免费 GCP 配额项目（无需安装 gcloud）
+colab_public_api(action="init_quota_project")
+
+# 启动后台抢卡
 colab_sniper_start(
   accelerator="A100",
   fallback_accelerators="L4,T4:highmem",
@@ -87,6 +100,8 @@ colab_sniper_start(
 
 主要行为说明：
 
+- **动态热池聚焦（`hot_pool_focus`）**：在多卡顺位队列中，如果某张稀缺冷卡连续 12 轮未命中，系统会自动将其降频为每 3 轮探测 1 次，把主要配额留给更容易放货的卡型（可在设置中关闭）。
+- **近 7 天放货热力图（`sniper_heatmap.json`）**：网页接管与后台抢卡的所有尝试和命中都会按「卡型 × 本地 0–23 时」记录在 `<data_dir>/sniper_heatmap.json`，并在抢卡页底部展示热力图与高峰放货窗口。
 - **显存检查（`min_vram_gb`）**：分配成功后读取真实 `nvidia-smi` 显存（>= 20GB 时留 2GB 容差，避免把实测 79.3GB 的 80GB A100 误拒）。不达标则自动释放并重试。
 - **多卡顺位（`fallback_accelerators`）**：按顺序依次尝试，单项支持 `:highmem` 或 `:std` 后缀。
 - **超时对账**：如果申请请求抛出超时或 502/503/504 等不确定错误，下一轮重试前会先查 `list_assignments()` 对比前后差异；如果后台其实已经分出了新卡，直接接管，避免重复开卡。

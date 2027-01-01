@@ -85,9 +85,11 @@ from proxy_tunnel import (  # noqa: E402
     resolve_effective_proxy,
     sync_process_proxy_env,
 )
+from public_api import clear_specs_mem_cache  # noqa: E402
 from quota_project import (  # noqa: E402
     QuotaProjectError,
     ensure_quota_project,
+    get_cached_quota_project,
     get_quota_project_status,
     invalidate_quota_project,
 )
@@ -98,6 +100,7 @@ from secrets_vault import (  # noqa: E402
     scrub_secrets,
     set_secret,
     toggle_secret,
+    warm_secrets_cache,
 )
 from renewal import (  # noqa: E402
     compute_expiring_info,
@@ -131,6 +134,7 @@ from settings import (  # noqa: E402
     list_registered_accounts,
     load_settings,
     lookup_runtime_name,
+    normalize_hhmm,
     resolve_account_id,
     save_settings,
     set_data_dir,
@@ -185,11 +189,12 @@ drive_mount_manager = DriveMountManager(
 
 keepalive_manager = KeepAliveManager()
 detached_job_manager = DetachedJobManager(engine=engine)
-watchdog_manager = WatchdogManager(engine=engine)
+gpu_lease_manager = GpuLeaseManager()
+engine._gpu_lease_manager = gpu_lease_manager  # type: ignore[attr-defined]
+watchdog_manager = WatchdogManager(engine=engine, lease_manager=gpu_lease_manager)
 ssh_tunnel_manager = SshTunnelManager(engine=engine)
 engine.set_ssh_tunnel_manager(ssh_tunnel_manager)
 terminal_pty_manager = TerminalPtyManager(engine=engine, ssh_mgr=ssh_tunnel_manager)
-gpu_lease_manager = GpuLeaseManager()
 ledger_manager = CuLedgerManager()
 
 OTHER_ACCOUNTS_CACHE_TTL_SEC = 45.0
@@ -205,22 +210,25 @@ def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
             _other_accounts_cache.clear()
 
 
-def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list[Any]) -> None:
-    """Enforce Spending Cap / Balance Floor / Deadlines during 4-min background sweeps."""
+def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list[Any]) -> dict[str, Any]:
+    """Enforce Spending Cap / Balance Floor / Deadlines / Quiet Hours during background sweeps."""
     try:
-        sess, _client = create_colab_client(creds, account_id=account_id)
-        raw_ccu = fetch_raw_ccu_info(
-            sess, timeout=6.0, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
-        )
-        usage_dict = {
-            "balance": raw_ccu.get("currentBalance"),
-            "rate_hourly": raw_ccu.get("consumptionRateHourly"),
-        }
-        total_rate = (
-            float(raw_ccu.get("consumptionRateHourly"))
-            if isinstance(raw_ccu.get("consumptionRateHourly"), (int, float))
-            else None
-        )
+        usage_dict: dict[str, Any] = {}
+        total_rate: Optional[float] = None
+        try:
+            sess, _client = create_colab_client(creds, account_id=account_id)
+            raw_ccu = fetch_raw_ccu_info(
+                sess, timeout=6.0, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
+            )
+            usage_dict = {
+                "balance": raw_ccu.get("currentBalance"),
+                "rate_hourly": raw_ccu.get("consumptionRateHourly"),
+            }
+            if isinstance(raw_ccu.get("consumptionRateHourly"), (int, float)):
+                total_rate = float(raw_ccu.get("consumptionRateHourly"))
+        except Exception as ccu_exc:
+            logger.debug("Background CCU fetch failed for %s (continuing watchdog/ledger): %s", account_id, ccu_exc)
+
         # Weight per-VM hourly rates by hardware catalog instead of flat-splitting onto CPU VMs
         base_cat, _ = load_pricing_catalog(force_remote=False)
         models = base_cat.get("models") or {}
@@ -251,6 +259,7 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                     "hardware": hw_labels[idx],
                     "shape": shapes[idx],
                     "rate_hourly": rate_hr,
+                    "kernel_status": telem.get("kernel_status"),
                     "specs": specs,
                 }
             )
@@ -260,23 +269,27 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
             if j.get("status") == "running"
         }
         ledger_manager.record_heartbeat(
-            items, usage_dict, account_id=account_id, active_job_endpoints=active_job_eps
+            items, usage_dict or None, account_id=account_id, active_job_endpoints=active_job_eps
         )
         res = watchdog_manager.evaluate_cost_breakers(
-            items, usage_dict, account_id=account_id
+            items, usage_dict or None, account_id=account_id
         )
         for trig in res.get("triggered") or []:
             if trig.get("stopped"):
                 ep = str(trig.get("endpoint") or "")
+                terminal_pty_manager.close_for_endpoint(ep)
                 ssh_tunnel_manager.stop_endpoint(ep)
                 drive_mount_manager.clear_endpoint(ep)
                 web_sniper_manager.clear_endpoint(ep)
+                gpu_lease_manager.clear_endpoint(ep)
                 ledger_manager.close_runtime(
                     ep, stop_reason="cost_breaker", balance_val=usage_dict.get("balance")
                 )
                 _invalidate_accounts_cache(account_id)
+        return {"urgent_pending": bool(watchdog_manager.has_urgent_pending())}
     except Exception as exc:
         logger.debug("Background cost breaker sweep skipped for %s: %s", account_id, exc)
+        return {"urgent_pending": False}
 
 
 keepalive_manager.set_cost_breaker_hook(_background_cost_breaker_hook)
@@ -292,6 +305,7 @@ web_sniper_manager = WebSniperManager(
     watchdog_manager=watchdog_manager,
     detached_jobs=detached_job_manager,
     on_acquired=lambda _acq: _invalidate_accounts_cache(),
+    open_url_fn=None,
     auto_start_bridge=False,
 )
 
@@ -300,12 +314,43 @@ def _handle_auto_stopped_endpoint(endpoint: str, account: str = "") -> None:
     ep = (endpoint or "").strip()
     if not ep:
         return
+    terminal_pty_manager.close_for_endpoint(ep)
     watchdog_manager.clear_endpoint(ep)
     ssh_tunnel_manager.stop_endpoint(ep)
     drive_mount_manager.clear_endpoint(ep)
     web_sniper_manager.clear_endpoint(ep)
+    gpu_lease_manager.clear_endpoint(ep)
     ledger_manager.close_runtime(ep, stop_reason="auto_stop")
     _invalidate_accounts_cache(account or None)
+
+
+def _check_lease_for_session(
+    session_or_ep: str = "",
+    *,
+    account: str = "",
+    owner: str = "",
+    force: bool = False,
+    action_label: str = "操作实例",
+) -> str:
+    """Resolve target endpoint (even when session is empty) and enforce multi-agent GPU lease lock."""
+    target = (session_or_ep or "").strip()
+    ep = ""
+    if target:
+        ep = engine.resolve_endpoint_id(target, account=account) or target
+    else:
+        try:
+            s, _ = engine.resolve_or_create_session(session="", auto_create=False, account=account)
+            ep = str(getattr(s, "endpoint", "") or "")
+        except Exception:
+            ep = ""
+    if ep:
+        gpu_lease_manager.check_mutation_allowed(
+            ep,
+            caller_owner=owner,
+            force=force,
+            action_label=action_label,
+        )
+    return ep
 
 
 engine._on_auto_stop = _handle_auto_stopped_endpoint  # type: ignore[attr-defined]
@@ -847,7 +892,7 @@ def _collect_snapshot(
     )
     settings = load_settings()
     update_info = check_for_updates(manual=force_update_check)
-    prefs = collect_preferences(settings)
+    prefs = collect_preferences(settings, account_id=viewed_aid or "")
     active_jobs_list = detached_job_manager.list_jobs(account=viewed_aid or "", limit=15)
     active_job_eps = {
         str(j.get("endpoint") or "")
@@ -893,12 +938,19 @@ def _collect_snapshot(
                 wd_notice = f"看门狗/成本熔断已自动停机：{', '.join(stopped_eps)}"
 
         active_eps_set = {str(a.get("endpoint") or "") for a in (cloud.get("assignments") or [])}
-        live_leases = gpu_lease_manager.list_leases(active_endpoints=active_eps_set)
+        live_leases = gpu_lease_manager.list_leases(
+            active_endpoints=active_eps_set,
+            account_id=viewed_aid or "",
+            filter_by_account=bool(viewed_aid),
+        )
         for a in cloud.get("assignments") or []:
             ep = str(a.get("endpoint") or "")
             a["lease"] = live_leases.get(ep)
     else:
-        live_leases = gpu_lease_manager.list_leases()
+        live_leases = gpu_lease_manager.list_leases(
+            account_id=viewed_aid or "",
+            filter_by_account=bool(viewed_aid),
+        )
         alerts = {
             "low_balance": {
                 "active": False,
@@ -1157,7 +1209,9 @@ async def stop_colab_runtime(
             force=force,
             action_label="停止实例",
         )
-        label = await asyncio.to_thread(engine.stop_runtime, endpoint_or_name, account=account)
+        label = await asyncio.to_thread(
+            engine.stop_runtime, canonical_ep or endpoint_or_name, account=account
+        )
         for target_id in {canonical_ep, (endpoint_or_name or "").strip()}:
             if not target_id:
                 continue
@@ -1190,14 +1244,14 @@ async def restart_colab_kernel(
     force: bool = False,
 ) -> types.CallToolResult:
     try:
-        if session:
-            ep_chk = await asyncio.to_thread(engine.resolve_endpoint_id, session, account=account)
-            gpu_lease_manager.check_mutation_allowed(
-                ep_chk or session,
-                caller_owner=owner,
-                force=force,
-                action_label="重启内核",
-            )
+        await asyncio.to_thread(
+            _check_lease_for_session,
+            session,
+            account=account,
+            owner=owner,
+            force=force,
+            action_label="重启内核",
+        )
         s = await asyncio.to_thread(engine.restart_kernel, session=session, account=account)
         mark_endpoint_active(s.endpoint)
         snap = await asyncio.to_thread(
@@ -1211,11 +1265,24 @@ async def restart_colab_kernel(
 @mcp.tool(
     name="interrupt_colab_kernel",
     title="Interrupt Colab Kernel Execution",
-    description="Send KeyboardInterrupt (SIGINT) to interrupt running code without losing loaded variables or stopping the VM.",
+    description="Send KeyboardInterrupt (SIGINT) to interrupt running code without losing loaded variables or stopping the VM. Respects multi-agent GPU leases.",
     meta=MODEL_AND_APP_META,
 )
-async def interrupt_colab_kernel(session: str = "", account: str = "") -> types.CallToolResult:
+async def interrupt_colab_kernel(
+    session: str = "",
+    account: str = "",
+    owner: str = "",
+    force: bool = False,
+) -> types.CallToolResult:
     try:
+        await asyncio.to_thread(
+            _check_lease_for_session,
+            session,
+            account=account,
+            owner=owner,
+            force=force,
+            action_label="中断内核执行",
+        )
         res = await asyncio.to_thread(engine.interrupt_kernel, session=session, account=account)
         return types.CallToolResult(
             content=[
@@ -1357,11 +1424,11 @@ async def colab_sniper_stop() -> types.CallToolResult:
 @mcp.tool(
     name="colab_web_sniper",
     title="Browser Web Sniper & Auto-Adopt Bridge",
-    description="Manage browser-side GPU sniping (native Colab Web allocation) with ColabHub's local 127.0.0.1 authenticated Webhook & Chrome MV3 companion extension bridge. Supports starting/stopping Web Adopt watch, immediately adopting any running browser Colab VM (adopt_now), resuming after human browser verification (resume), and rotating the local bridge token (rotate_token). Automatically probes real VRAM, injects OS Keychain secrets in-memory, attaches Cloud VM Watchdog, and runs init_script.",
+    description="Manage browser-side GPU sniping (native Colab Web allocation) with ColabHub's local 127.0.0.1 authenticated Webhook & Chrome MV3 companion extension bridge. Supports one-click Chrome auto-pairing (pair_extension) and starting/stopping Web Adopt watch (with auto_launch_chrome=True to wake/pair Chrome automatically), adopting any running browser Colab VM (adopt_now), resuming after human verification (resume), and rotating the local bridge token (rotate_token).",
     meta=MODEL_AND_APP_META,
 )
 async def colab_web_sniper(
-    action: Literal["status", "start", "stop", "adopt_now", "resume", "rotate_token"] = "status",
+    action: Literal["status", "start", "stop", "adopt_now", "resume", "rotate_token", "pair_extension"] = "status",
     accelerator: str = "A100",
     fallback_accelerators: str = "",
     high_mem: bool = False,
@@ -1379,6 +1446,7 @@ async def colab_web_sniper(
     keep_paths: str = "",
     keep_dest_dir: str = "",
     keep_local_dir: str = "",
+    auto_launch_chrome: bool = True,
 ) -> types.CallToolResult:
     act = (action or "status").strip().lower()
     try:
@@ -1392,6 +1460,22 @@ async def colab_web_sniper(
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=txt)],
                 structuredContent={"ok": True, "web_sniper": st},
+            )
+        if act == "pair_extension":
+            pair_res = await asyncio.to_thread(
+                web_sniper_manager.launch_chrome_auto_pair,
+                autostart=web_sniper_manager.is_watching(),
+                background=False,
+            )
+            notice = (
+                "已在 Chrome 打开一键自动配对页（已加载扩展将自动同步 Token 并关闭该页；未加载则按页面指引花 10 秒首次加载后刷新）"
+                if pair_res.get("launched")
+                else f"请在 Chrome 手动访问 {pair_res.get('pair_page')} 完成扩展配对"
+            )
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "pair": pair_res, "web_sniper": snap["web_sniper"], "snapshot": snap},
             )
         if act == "start":
             res = await asyncio.to_thread(
@@ -1413,6 +1497,7 @@ async def colab_web_sniper(
                 keep_paths=keep_paths,
                 keep_dest_dir=keep_dest_dir,
                 keep_local_dir=keep_local_dir,
+                auto_launch_chrome=auto_launch_chrome,
             )
             snap = await asyncio.to_thread(
                 _collect_snapshot, res["status_text"], False, False, account
@@ -1510,11 +1595,13 @@ async def colab_watchdog(
     keep_paths: Optional[str] = None,
     keep_dest_dir: Optional[str] = None,
     keep_local_dir: Optional[str] = None,
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     act = (action or "status").strip().lower()
     try:
         if act == "status":
-            st = watchdog_manager.get_status()
+            st = watchdog_manager.get_status(account_id=account)
             txt = (
                 f"Watchdog: {len(st['policies'])} active runtime policy(s) | "
                 f"balance_floor={st['balance_floor_cu']} CU | default_spending_cap={st['default_spending_cap_cu']} CU"
@@ -1524,6 +1611,19 @@ async def colab_watchdog(
                 structuredContent={"ok": True, "watchdog": st},
             )
         if act == "configure":
+            if session or any(
+                v is not None
+                for v in (max_runtime_minutes, idle_stop_minutes, spending_cap_cu, keep_paths, keep_dest_dir, keep_local_dir)
+            ):
+                if session:
+                    await asyncio.to_thread(
+                        _check_lease_for_session,
+                        session,
+                        account=account,
+                        owner=owner,
+                        force=force,
+                        action_label="修改看门狗策略",
+                    )
             res = await asyncio.to_thread(
                 watchdog_manager.configure,
                 session=session,
@@ -1563,19 +1663,30 @@ async def colab_watchdog(
                 account=account,
                 snooze_minutes=snooze_minutes,
             )
-            notice = f"[{res['session']}] 已取消本次关机并缓冲顺延 +{res['snooze_minutes']} 分钟"
+            warn_suffix = f"（注意：{res['warning']}）" if res.get("vm_synced") is False and res.get("warning") else ""
+            notice = f"[{res['session']}] 已取消本次关机并缓冲顺延 +{res['snooze_minutes']} 分钟{warn_suffix}"
             snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=notice)],
                 structuredContent={"ok": True, "result": res, "snapshot": snap},
             )
         if act == "disable":
+            if session:
+                await asyncio.to_thread(
+                    _check_lease_for_session,
+                    session,
+                    account=account,
+                    owner=owner,
+                    force=force,
+                    action_label="关闭看门狗",
+                )
             res = await asyncio.to_thread(
                 watchdog_manager.disable,
                 session=session,
                 account=account,
             )
-            notice = f"[{res['session']}] 已关闭云端自动停机看门狗"
+            warn_suffix = f"（注意：{res['warning']}）" if res.get("vm_synced") is False and res.get("warning") else ""
+            notice = f"[{res['session']}] 已关闭云端自动停机看门狗{warn_suffix}"
             snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
             return types.CallToolResult(
                 content=[types.TextContent(type="text", text=notice)],
@@ -1603,8 +1714,19 @@ async def colab_job_start(
     auto_create: bool = True,
     auto_stop_on_complete: bool = False,
     account: str = "",
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
+        if auto_stop_on_complete:
+            await asyncio.to_thread(
+                _check_lease_for_session,
+                session,
+                account=account,
+                owner=owner,
+                force=force,
+                action_label="任务完成后自动停机",
+            )
         res = await asyncio.to_thread(
             detached_job_manager.start_job,
             code=code,
@@ -1700,8 +1822,24 @@ async def colab_job_logs(
     description="Terminate a detached background job process group (SIGTERM -> SIGKILL) on the Colab VM without stopping the VM itself.",
     meta=MODEL_AND_APP_META,
 )
-async def colab_job_stop(job_id: str, account: str = "") -> types.CallToolResult:
+async def colab_job_stop(
+    job_id: str,
+    account: str = "",
+    owner: str = "",
+    force: bool = False,
+) -> types.CallToolResult:
     try:
+        job_meta = next(
+            (j for j in detached_job_manager.list_jobs(account=account, limit=100) if j.get("job_id") == job_id),
+            None,
+        )
+        if job_meta and job_meta.get("endpoint"):
+            gpu_lease_manager.check_mutation_allowed(
+                str(job_meta["endpoint"]),
+                caller_owner=owner,
+                force=force,
+                action_label="停止后台任务",
+            )
         res = await asyncio.to_thread(
             detached_job_manager.stop_job, job_id=job_id, account=account
         )
@@ -1849,6 +1987,8 @@ async def run_colab_code(
     save_images_dir: str = "",
     env: Optional[dict[str, str]] = None,
     account: str = "",
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
         res = await asyncio.to_thread(
@@ -1865,6 +2005,8 @@ async def run_colab_code(
             env=env,
             include_image_preview=False,
             account=account,
+            owner=owner,
+            force=force,
         )
         _record_console_history(code or f"# file: {file_path}", res, account=account)
         if res.get("auto_created") or res.get("auto_stopped"):
@@ -1894,6 +2036,8 @@ async def run_colab_shell(
     timeout: int = 180,
     cwd: str = "",
     account: str = "",
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
         res = await asyncio.to_thread(
@@ -1907,6 +2051,8 @@ async def run_colab_shell(
             timeout=float(timeout),
             cwd=cwd,
             account=account,
+            owner=owner,
+            force=force,
         )
         if res.get("endpoint"):
             mark_endpoint_active(res["endpoint"], account_id=account or None)
@@ -1941,6 +2087,8 @@ async def run_colab_notebook(
     timeout: int = 300,
     save_images_dir: str = "",
     account: str = "",
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
         res = await asyncio.to_thread(
@@ -1958,6 +2106,8 @@ async def run_colab_notebook(
             timeout=float(timeout),
             save_images_dir=save_images_dir,
             account=account,
+            owner=owner,
+            force=force,
         )
         if res.get("endpoint"):
             mark_endpoint_active(res["endpoint"], account_id=account or None)
@@ -2050,8 +2200,18 @@ async def colab_upload_file(
     auto_create: bool = True,
     account: str = "",
     use_rsync: Optional[bool] = None,
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
+        await asyncio.to_thread(
+            _check_lease_for_session,
+            session,
+            account=account,
+            owner=owner,
+            force=force,
+            action_label="上传文件到实例",
+        )
         res = await asyncio.to_thread(
             engine.upload_file,
             local_path=local_path,
@@ -2122,9 +2282,21 @@ async def colab_download_file(
     meta=MODEL_AND_APP_META,
 )
 async def colab_delete_file(
-    remote_path: str, session: str = "", account: str = ""
+    remote_path: str,
+    session: str = "",
+    account: str = "",
+    owner: str = "",
+    force: bool = False,
 ) -> types.CallToolResult:
     try:
+        await asyncio.to_thread(
+            _check_lease_for_session,
+            session,
+            account=account,
+            owner=owner,
+            force=force,
+            action_label="删除远程文件",
+        )
         res = await asyncio.to_thread(
             engine.delete_file, remote_path=remote_path, session=session, account=account
         )
@@ -2586,14 +2758,22 @@ async def app_settings(
                     s["console_history"] = s["console_history"][:lim]
             if api_backend is not None and api_backend.strip().lower() in ALLOWED_API_BACKENDS:
                 s["api_backend"] = api_backend.strip().lower()
-            if ui_locale is not None and ui_locale.strip().lower() in ALLOWED_UI_LOCALES:
-                s["ui_locale"] = ui_locale.strip().lower()
+            if ui_locale is not None:
+                clean_loc = ui_locale.strip().lower()
+                if clean_loc == "" or clean_loc in ALLOWED_UI_LOCALES:
+                    s["ui_locale"] = clean_loc
             if quiet_hours_enabled is not None:
                 s["quiet_hours_enabled"] = bool(quiet_hours_enabled)
             if quiet_hours_start is not None and quiet_hours_start.strip():
-                s["quiet_hours_start"] = quiet_hours_start.strip()
+                norm_qs = normalize_hhmm(quiet_hours_start)
+                if norm_qs is None:
+                    raise ValueError(f"静默开始时间格式无效（应为 HH:MM，如 02:00）：{quiet_hours_start}")
+                s["quiet_hours_start"] = norm_qs
             if quiet_hours_end is not None and quiet_hours_end.strip():
-                s["quiet_hours_end"] = quiet_hours_end.strip()
+                norm_qe = normalize_hhmm(quiet_hours_end)
+                if norm_qe is None:
+                    raise ValueError(f"静默结束时间格式无效（应为 HH:MM，如 07:00）：{quiet_hours_end}")
+                s["quiet_hours_end"] = norm_qe
             if hot_pool_focus is not None:
                 s["hot_pool_focus"] = bool(hot_pool_focus)
             if rsync_threshold_mb is not None:
@@ -2611,7 +2791,10 @@ async def app_settings(
                 if monthly_grant_units is not None and MIN_MONTHLY_GRANT_UNITS <= int(monthly_grant_units) <= MAX_MONTHLY_GRANT_UNITS:
                     bucket["monthly_grant_units"] = int(monthly_grant_units)
 
-        await asyncio.to_thread(update_settings, _mut)
+        try:
+            await asyncio.to_thread(update_settings, _mut)
+        except ValueError as exc:
+            return _error_result(str(exc))
         snap = await asyncio.to_thread(_collect_snapshot, "设置已保存")
         return _tool_result(snap)
     return _error_result(f"不支持的设置操作：{action}")
@@ -2866,7 +3049,13 @@ async def colab_public_api(
                 structuredContent={"ok": True, "public_api": snap["public_api"], "snapshot": snap},
             )
         if act == "reset_quota_project":
-            await asyncio.to_thread(invalidate_quota_project, aid or account, clear_project=True)
+            resolved_reset_aid = aid or resolve_account_id(load_settings(), account, strict=False)
+            if account.strip() and not resolved_reset_aid:
+                return _error_result(cerr or f"未找到指定账号：{account}")
+            await asyncio.to_thread(
+                invalidate_quota_project, resolved_reset_aid or "", clear_project=True
+            )
+            clear_specs_mem_cache(resolved_reset_aid or None)
             notice = "已重置当前账号的 GCP 配额项目缓存"
             snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
             return types.CallToolResult(
@@ -2911,8 +3100,38 @@ async def colab_public_api(
                 structuredContent={"ok": True, "quota_project_id": pid, "public_api": snap["public_api"], "snapshot": snap},
             )
         if act == "check_specs":
-            _, pub_client = create_colab_client(creds, account_id=aid, api_backend="public")
-            specs = await asyncio.to_thread(pub_client.list_runtime_specs, force_refresh=True)
+            cached_pid, cached_enabled = get_cached_quota_project(aid)
+            if not cached_pid or not cached_enabled:
+                return types.CallToolResult(
+                    content=[
+                        types.TextContent(
+                            type="text",
+                            text="当前账号尚未初始化免费 GCP 配额项目，请先执行 init_quota_project（只读规格预检不会自动新建云项目）。",
+                        )
+                    ],
+                    structuredContent={
+                        "ok": False,
+                        "code": "QUOTA_PROJECT_NOT_INITIALIZED",
+                        "error": "当前账号尚未初始化免费 GCP 配额项目，请先执行「自动初始化配额项目」。",
+                        "public_api": get_quota_project_status(aid),
+                    },
+                    isError=True,
+                )
+            try:
+                _, pub_client = create_colab_client(creds, account_id=aid, api_backend="public")
+                specs = await asyncio.to_thread(pub_client.list_runtime_specs, force_refresh=True)
+            except QuotaProjectError as qerr:
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text=str(qerr))],
+                    structuredContent={
+                        "ok": False,
+                        "code": qerr.code,
+                        "tos_url": qerr.tos_url,
+                        "error": str(qerr),
+                        "public_api": get_quota_project_status(aid),
+                    },
+                    isError=True,
+                )
             elig = [f"{sp['accelerator']}({sp['shape']})" for sp in specs if sp.get("eligible")]
             notice = f"Public API 规格预检完成：可用 {len(elig)} 项（{', '.join(elig[:10]) or '无'}）"
             snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
@@ -2945,8 +3164,12 @@ async def colab_gpu_lease(
 ) -> types.CallToolResult:
     act = (action or "list").strip().lower()
     try:
+        resolved_aid = resolve_account_id(load_settings(), account, strict=False) or ""
         if act == "list":
-            leases = gpu_lease_manager.list_leases()
+            leases = gpu_lease_manager.list_leases(
+                account_id=resolved_aid,
+                filter_by_account=bool(account.strip() and resolved_aid),
+            )
             lines = [f"Active GPU Leases ({len(leases)}):"]
             for ep, l in leases.items():
                 lines.append(
@@ -2963,8 +3186,8 @@ async def colab_gpu_lease(
                 ep or endpoint_or_name,
                 owner=owner,
                 session=endpoint_or_name,
-                account_id=account,
-                runtime_name=lookup_runtime_name(ep or endpoint_or_name, account_id=account or None) or "",
+                account_id=resolved_aid,
+                runtime_name=lookup_runtime_name(ep or endpoint_or_name, account_id=resolved_aid or None) or "",
                 note=note,
                 ttl_minutes=ttl_minutes,
                 shard_index=shard_index,
@@ -3000,21 +3223,24 @@ async def colab_gpu_lease(
             )
         if act == "claim_shard":
             cloud, _, viewed_aid = await asyncio.to_thread(_collect_colab_cloud, False, account)
+            want_cpu = (preferred_hardware or "").strip().upper() == "CPU"
             avail = [
                 {
                     "endpoint": a["endpoint"],
                     "name": a.get("name") or a["endpoint"],
                     "hardware": a.get("hardware") or "GPU",
                     "runtime_name": a.get("runtime_name") or "",
-                    "account_id": viewed_aid or "",
+                    "account_id": viewed_aid or resolved_aid or "",
                 }
                 for a in (cloud.get("assignments") or [])
+                if want_cpu or str(a.get("hardware") or "CPU").strip().upper() not in ("CPU", "NONE", "")
             ]
             res = gpu_lease_manager.claim_shard(
                 owner=owner,
                 available_runtimes=avail,
                 shard_total=max(1, min(4, int(shard_total or 2))),
                 preferred_hardware=preferred_hardware,
+                account_id=viewed_aid or resolved_aid or "",
                 note=note,
                 ttl_minutes=ttl_minutes,
             )
@@ -3194,10 +3420,24 @@ def main() -> None:
     # Reload bridge credentials AFTER set_data_dir() so custom --data-dir is honored
     web_sniper_manager.reload_credentials_from_settings()
     sync_process_proxy_env()
+    try:
+        warm_secrets_cache()
+    except Exception:
+        pass
+
+    _shutdown_done = False
 
     def _graceful_shutdown(*_args: Any) -> None:
+        nonlocal _shutdown_done
+        if _shutdown_done:
+            return
+        _shutdown_done = True
         try:
             terminal_pty_manager.shutdown_all()
+        except Exception:
+            pass
+        try:
+            ssh_tunnel_manager.stop_all()
         except Exception:
             pass
         try:
@@ -3212,7 +3452,8 @@ def main() -> None:
     atexit.register(_graceful_shutdown)
 
     def _on_sigterm(_signum: int, _frame: Any) -> None:
-        _graceful_shutdown()
+        # Never acquire threading locks directly inside a POSIX signal handler;
+        # raise SystemExit so atexit runs _graceful_shutdown() safely once.
         raise SystemExit(0)
 
     try:

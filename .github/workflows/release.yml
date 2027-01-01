@@ -26,14 +26,14 @@ jobs:
       - name: Build UI bundle & check extension
         run: |
           cd ui
-          npm install
+          npm ci
           npm run build
           cd ..
           node --check extension/background.js
           node --check extension/content.js
           node --check extension/popup.js
       - name: Package release ZIP and SHA256SUMS
-        run: python3 scripts/package_release.py
+        run: python3 scripts/package_release.py --expect-tag "${GITHUB_REF_NAME}"
       - name: Create GitHub Release
         uses: softprops/action-gh-release@v2
         with:

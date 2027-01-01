@@ -14,7 +14,14 @@
 | `/tmp/colabhub_watchdog/state.json` | 当前策略（截止时间戳、闲置阈值、备份路径等），支持热更新 |
 | `/tmp/colabhub_watchdog/pid` | 守护进程 PID |
 | `/tmp/colabhub_watchdog/watchdog.log` | 运行日志 |
+| `/tmp/colabhub_watchdog/warning.json` | 关机前 60 秒预警状态，面板据此前置展示取消按钮 |
 | `/tmp/colabhub_watchdog/triggered.json` | 触发关机后的原因与备份结果 |
+
+## 60 秒关机前取消缓冲与静默时段
+
+- **60 秒关机前预警**：无论是云端定时/闲置触发，还是本地费用熔断/静默时段触发，在真正停止实例前都会先进入 60 秒缓冲窗口（同步写入 `<data_dir>/watchdog_runtime.json` 以便守护进程与主进程共享状态），并在面板所有标签页顶部显示倒计时红条。
+- **一键取消并顺延**：点击「取消本次关机 (+30m)」或调用 `colab_watchdog(action="cancel_shutdown", session="<实例名>", snooze_minutes=30)` 会立即取消本次关机、更新云端 `cancel_seq` 并顺延 30 分钟（支持自定义 `5–240` 分钟）。
+- **静默时段清场（Quiet Hours）**：在设置中启用 `quiet_hours_enabled` 并配置本机 24 小时制窗口（如 `02:00`–`07:00`，支持跨午夜窗口如 `23:00`–`06:00`）后，进入静默时段时会自动对付费运行实例发起 60 秒预警并在缓冲结束后释放，避免通宵忘关机器。
 
 ### 触发条件与延长
 

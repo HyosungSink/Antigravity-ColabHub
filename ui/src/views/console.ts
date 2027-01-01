@@ -19,7 +19,12 @@ function renderConsoleOutput(): string {
   if (!state.lastExecResult && !state.consoleRunning) {
     return `
       <div class="terminal-empty">
-        运行结果、实时流式日志与 Matplotlib 图表将显示在这里。长任务运行中可随时点击「中断执行」，同一会话内的变量与导入会持续保留。
+        ${escapeHtml(
+          t(
+            "运行结果、实时流式日志与 Matplotlib 图表将显示在这里。长任务运行中可随时点击「中断执行」，同一会话内的变量与导入会持续保留。",
+            "Execution output, live logs, and inline Matplotlib plots appear here. You can interrupt long runs anytime while keeping kernel variables intact."
+          )
+        )}
       </div>
     `;
   }
@@ -28,8 +33,8 @@ function renderConsoleOutput(): string {
   const combined = r
     ? buildCombinedOutput(r)
     : state.consoleJobStatus === "starting"
-    ? "正在连接/预热云端内核，准备实时流式输出…"
-    : "等待云端输出…";
+    ? t("正在连接/预热云端内核，准备实时流式输出…", "Connecting to cloud kernel and preparing live stream...")
+    : t("等待云端输出…", "Waiting for cloud output...");
 
   const isRunning = state.consoleRunning;
   const isInterrupted = !isRunning && state.consoleJobStatus === "interrupted";
@@ -42,18 +47,18 @@ function renderConsoleOutput(): string {
     : "pill-danger";
   const pillLabel = isRunning
     ? state.consoleInterrupting
-      ? "正在中断…"
+      ? t("正在中断…", "Interrupting...")
       : state.consoleJobStatus === "starting"
-      ? "连接内核中…"
-      : "实时输出中"
+      ? t("连接内核中…", "Connecting...")
+      : t("实时输出中", "Streaming")
     : isInterrupted
-    ? "已中断执行"
+    ? t("已中断执行", "Interrupted")
     : r?.ok
-    ? "执行成功"
-    : "执行出错";
+    ? t("执行成功", "Success")
+    : t("执行出错", "Error");
 
   const hw = r?.hardware || "CPU";
-  const sess = r?.session || "初始化中";
+  const sess = r?.session || t("初始化中", "Initializing");
   const elapsed = isRunning ? state.consoleJobElapsed : r?.elapsed_seconds ?? 0;
 
   const imgsHtml =
@@ -75,7 +80,7 @@ function renderConsoleOutput(): string {
           </span>
           <span class="hw-badge ${hardwareBadgeClass(hw)}">${escapeHtml(hw)}</span>
           <span id="console-live-meta" class="tiny-label">${escapeHtml(sess)} · ${elapsed.toFixed(1)}s</span>
-          ${r?.auto_created ? `<span class="tag">已自动建机</span>` : ""}
+          ${r?.auto_created ? `<span class="tag">${escapeHtml(t("已自动建机", "Auto-Launched"))}</span>` : ""}
         </div>
         <div class="controls">
           <button
@@ -83,12 +88,12 @@ function renderConsoleOutput(): string {
             type="button"
             class="link-btn"
             ${state.consolePinBottom ? "hidden" : ""}
-            title="滚动到最新输出并恢复自动跟随底部"
-          >回到底部</button>
+            title="${escapeHtml(t("滚动到最新输出并恢复自动跟随底部", "Scroll to latest output and resume auto-follow"))}"
+          >${escapeHtml(t("回到底部", "Jump to Bottom"))}</button>
           ${
             !isRunning && r
-              ? `<button id="btn-copy-output" class="link-btn">${state.copiedKey === "console_out" ? "已复制" : "复制"}</button>
-                 <button id="btn-clear-output" class="link-btn">清空</button>`
+              ? `<button id="btn-copy-output" class="link-btn">${escapeHtml(state.copiedKey === "console_out" ? t("已复制", "Copied") : t("复制", "Copy"))}</button>
+                 <button id="btn-clear-output" class="link-btn">${escapeHtml(t("清空", "Clear"))}</button>`
               : ""
           }
         </div>
@@ -108,22 +113,22 @@ function renderConsoleHistory(snap: Snapshot): string {
       <div class="history-head">
         <button id="btn-toggle-history" class="advanced-toggle history-toggle" type="button">
           ${ICONS.history}
-          <span>执行历史 (${history.length}/${limit})</span>
-          <span class="tiny-label">${state.showConsoleHistory ? "收起" : "展开"}</span>
+          <span>${escapeHtml(t(`执行历史 (${history.length}/${limit})`, `History (${history.length}/${limit})`))}</span>
+          <span class="tiny-label">${escapeHtml(state.showConsoleHistory ? t("收起", "Hide") : t("展开", "Show"))}</span>
         </button>
         <div class="controls">
           ${
             history.length > 0
-              ? `<button id="btn-clear-history" class="link-btn" type="button">清空历史</button>`
+              ? `<button id="btn-clear-history" class="link-btn" type="button">${escapeHtml(t("清空历史", "Clear History"))}</button>`
               : ""
           }
-          <button id="btn-history-settings" class="link-btn" type="button">修改条数</button>
+          <button id="btn-history-settings" class="link-btn" type="button">${escapeHtml(t("修改条数", "Limit"))}</button>
         </div>
       </div>
       ${
         state.showConsoleHistory
           ? history.length === 0
-            ? `<div class="tiny-label history-empty">暂无执行记录。每次在控制台运行代码后会自动保存在这里，点击可一键回填。</div>`
+            ? `<div class="tiny-label history-empty">${escapeHtml(t("暂无执行记录。每次在控制台运行代码后会自动保存在这里，点击可一键回填。", "No history yet. Code executed in the console is saved here for quick reuse."))}</div>`
             : `<div class="history-list">
                 ${history
                   .map((h, idx) => {
@@ -135,7 +140,7 @@ function renderConsoleHistory(snap: Snapshot): string {
                         type="button"
                         class="history-item"
                         data-load-history="${idx}"
-                        title="点击回填此段代码到编辑器"
+                        title="${escapeHtml(t("点击回填此段代码到编辑器", "Load snippet into editor"))}"
                       >
                         <div class="history-item-top">
                           <span class="history-dot ${h.ok ? "dot-ok" : "dot-danger"}"></span>
@@ -173,12 +178,27 @@ function renderFileBrowserCard(snap: Snapshot): string {
   const canGoUp = curPath !== "/" && curPath !== "/content" && curPath.includes("/");
   const isLoadedForCurrent =
     activeSession && state.filesSession === activeSession && !state.filesError;
+  const isEditorDirty = Boolean(
+    state.editorPath && state.editorContent !== state.editorOriginalContent
+  );
+  const editorMatchesSession =
+    !activeSession ||
+    !state.editorSession ||
+    state.editorSession === activeSession ||
+    isEditorDirty ||
+    Boolean(state.editorDiscardPrompt);
 
   let bodyHtml = "";
   if (!activeSession) {
-    bodyHtml = `<div class="tiny-label files-empty">当前没有运行中的云端服务器。先在上方运行代码或在概览页新建实例后，即可浏览、上传与下载服务器 <code>/content</code> 目录文件。</div>`;
+    bodyHtml = `<div class="tiny-label files-empty">${t(
+      "当前没有运行中的云端服务器。先在上方运行代码或在概览页新建实例后，即可浏览、上传与下载服务器 <code>/content</code> 目录文件。",
+      "No active cloud runtime. Run code above or launch an instance in Overview to browse, edit, upload, and download files under <code>/content</code>."
+    )}</div>`;
   } else if (!state.showFileBrowser) {
-    bodyHtml = `<div class="tiny-label files-empty">点击右侧「浏览文件」实时查看实例 <code>${escapeHtml(activeSession)}</code> 上的目录文件，支持上传文件、下载权重/日志与删除。</div>`;
+    bodyHtml = `<div class="tiny-label files-empty">${t(
+      `点击右侧「浏览文件」实时查看实例 <code>${escapeHtml(activeSession)}</code> 上的目录文件，支持在线编辑、上传文件、下载权重/日志与删除。`,
+      `Click Browse Files to inspect <code>${escapeHtml(activeSession)}</code> — supports inline editing, uploads, SSH rsync downloads, and deletion.`
+    )}</div>`;
   } else {
     const entries = [...(state.filesEntries || [])].sort((a, b) => {
       if (a.type === "directory" && b.type !== "directory") return -1;
@@ -187,13 +207,13 @@ function renderFileBrowserCard(snap: Snapshot): string {
     });
 
     const listHtml = state.filesLoading
-      ? `<div class="tiny-label files-empty">正在读取 <code>${escapeHtml(curPath)}</code>...</div>`
+      ? `<div class="tiny-label files-empty">${t(`正在读取 <code>${escapeHtml(curPath)}</code>...`, `Loading <code>${escapeHtml(curPath)}</code>...`)}</div>`
       : state.filesError
       ? `<div class="inline-error">${escapeHtml(state.filesError)}</div>`
       : !isLoadedForCurrent && entries.length === 0
-      ? `<div class="tiny-label files-empty">点击「刷新」加载服务器目录。</div>`
+      ? `<div class="tiny-label files-empty">${escapeHtml(t("点击「刷新」加载服务器目录。", "Click Refresh to load directory contents."))}</div>`
       : entries.length === 0
-      ? `<div class="tiny-label files-empty">当前目录 <code>${escapeHtml(curPath)}</code> 为空。</div>`
+      ? `<div class="tiny-label files-empty">${t(`当前目录 <code>${escapeHtml(curPath)}</code> 为空。`, `Directory <code>${escapeHtml(curPath)}</code> is empty.`)}</div>`
       : `<div class="files-list">
           ${entries
             .map((e) => {
@@ -239,19 +259,19 @@ function renderFileBrowserCard(snap: Snapshot): string {
                     >
                       ${isDownloading ? `<span class="tiny-label">${escapeHtml(t("下载中…", "Downloading..."))}</span>` : ICONS.download}
                     </button>
-                    <button type="button" class="icon-inline-btn" data-copy-path="${escapeHtml(fullPath)}" title="复制远程路径">
+                    <button type="button" class="icon-inline-btn" data-copy-path="${escapeHtml(fullPath)}" title="${escapeHtml(t("复制远程路径", "Copy remote path"))}">
                       ${isCopied ? ICONS.check : ICONS.copy}
                     </button>
                     ${
                       !isDir
                         ? isDeleting
-                          ? `<span class="tiny-label">删除中...</span>`
+                          ? `<span class="tiny-label">${escapeHtml(t("删除中...", "Deleting..."))}</span>`
                           : isConfirming
                           ? `
-                            <button type="button" class="btn btn-danger btn-sm" data-confirm-del-file="${escapeHtml(fullPath)}">确认</button>
-                            <button type="button" class="btn btn-ghost btn-sm" data-cancel-del-file="1">取消</button>
+                            <button type="button" class="btn btn-danger btn-sm" data-confirm-del-file="${escapeHtml(fullPath)}">${escapeHtml(t("确认", "Confirm"))}</button>
+                            <button type="button" class="btn btn-ghost btn-sm" data-cancel-del-file="1">${escapeHtml(t("取消", "Cancel"))}</button>
                           `
-                          : `<button type="button" class="icon-inline-btn icon-danger-btn" data-ask-del-file="${escapeHtml(fullPath)}" title="删除云端文件">${ICONS.trash}</button>`
+                          : `<button type="button" class="icon-inline-btn icon-danger-btn" data-ask-del-file="${escapeHtml(fullPath)}" title="${escapeHtml(t("删除云端文件", "Delete remote file"))}">${ICONS.trash}</button>`
                         : ""
                     }
                   </div>
@@ -264,18 +284,18 @@ function renderFileBrowserCard(snap: Snapshot): string {
     const pathUploadHtml = state.filesShowPathUpload
       ? `
         <div class="files-transfer-box">
-          <div class="tiny-label">按本机路径上传（适合 >20MB 大文件或整个文件夹）：</div>
+          <div class="tiny-label">${escapeHtml(t("按本机路径上传（适合 >20MB 大文件或整个文件夹，大文件自动走 SSH rsync）：", "Upload by local path (for >20MB files or directories; auto SSH rsync):"))}</div>
           <div class="auth-row">
             <input
               id="files-local-path-input"
               class="code-input"
               type="text"
-              placeholder="输入本机文件或文件夹绝对路径，如 /Users/you/data/train.csv"
+              placeholder="${escapeHtml(t("输入本机文件或文件夹绝对路径，如 /Users/you/data/train.csv", "Absolute local file or directory path, e.g. /Users/you/data/train.csv"))}"
               value="${escapeHtml(state.filesLocalUploadDraft)}"
               ${state.filesUploading ? "disabled" : ""}
             />
             <button id="btn-files-submit-path-upload" class="btn btn-primary btn-sm" type="button" ${state.filesUploading ? "disabled" : ""}>
-              ${state.filesUploading ? "上传中…" : "上传到此目录"}
+              ${escapeHtml(state.filesUploading ? t("上传中…", "Uploading...") : t("上传到此目录", "Upload Here"))}
             </button>
           </div>
         </div>
@@ -285,37 +305,55 @@ function renderFileBrowserCard(snap: Snapshot): string {
     const downloadedBannerHtml = state.filesLastDownloaded
       ? `
         <div class="files-downloaded-bar">
-          <span class="tiny-label">已保存到：<code>${escapeHtml(state.filesLastDownloaded)}</code></span>
+          <span class="tiny-label">${escapeHtml(t("已保存到：", "Saved to:"))} <code>${escapeHtml(state.filesLastDownloaded)}</code></span>
           <button id="btn-copy-downloaded-path" class="link-btn" type="button">
-            ${state.copiedKey === "dl_path" ? "已复制" : "复制路径"}
+            ${escapeHtml(state.copiedKey === "dl_path" ? t("已复制", "Copied") : t("复制路径", "Copy Path"))}
           </button>
         </div>
       `
       : "";
 
-    const editorBoxHtml = state.editorPath
-      ? `
+    // Prepend extra leading \n for HTML5 textarea parsing safety (also synced programmatically in app.ts:render)
+    const safeTextareaHtml = state.editorContent.startsWith("\n")
+      ? `\n${escapeHtml(state.editorContent)}`
+      : escapeHtml(state.editorContent);
+
+    const editorBoxHtml =
+      state.editorPath && editorMatchesSession
+        ? `
         <div class="file-editor-box">
-          <div class="card-head">
+          <div class="file-editor-header">
             <div class="item-top">
               <strong>${escapeHtml(state.editorPath)}</strong>
+              ${
+                state.editorSession
+                  ? `<span class="tag" title="${escapeHtml(t("所属云端实例", "Target runtime session"))}">${escapeHtml(state.editorSession)}</span>`
+                  : ""
+              }
               ${
                 state.editorSha256
                   ? `<span class="tag" title="SHA-256">${escapeHtml(state.editorSha256.slice(0, 10))}</span>`
                   : ""
               }
-              ${
-                state.editorContent !== state.editorOriginalContent
-                  ? `<span class="pill pill-warn">${escapeHtml(t("未保存", "Modified"))}</span>`
-                  : ""
-              }
+              <span id="editor-dirty-badge" class="pill pill-warn" ${isEditorDirty ? "" : "hidden"}>${escapeHtml(t("未保存", "Modified"))}</span>
             </div>
             <div class="controls">
               <button id="btn-editor-reload" type="button" class="btn btn-ghost btn-sm" ${state.editorLoading || state.editorSaving ? "disabled" : ""}>${escapeHtml(t("重新加载", "Reload"))}</button>
-              <button id="btn-editor-save" type="button" class="btn btn-primary btn-sm" ${state.editorLoading || state.editorSaving ? "disabled" : ""}>${state.editorSaving ? t("保存中...", "Saving...") : t("保存", "Save")}</button>
+              <button id="btn-editor-save" type="button" class="btn btn-primary btn-sm" ${state.editorLoading || state.editorSaving ? "disabled" : ""}>${escapeHtml(state.editorSaving ? t("保存中...", "Saving...") : t("保存", "Save"))}</button>
               <button id="btn-editor-close" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("关闭", "Close"))}</button>
             </div>
           </div>
+          ${
+            state.editorDiscardPrompt
+              ? `<div class="file-editor-discard-bar">
+                  <span>${escapeHtml(state.editorDiscardPrompt)}</span>
+                  <div class="controls">
+                    <button id="btn-editor-discard-confirm" type="button" class="btn btn-danger btn-sm">${escapeHtml(t("放弃修改并继续", "Discard & Continue"))}</button>
+                    <button id="btn-editor-discard-cancel" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("取消", "Cancel"))}</button>
+                  </div>
+                </div>`
+              : ""
+          }
           ${
             state.editorError
               ? `<div class="inline-error">
@@ -333,10 +371,10 @@ function renderFileBrowserCard(snap: Snapshot): string {
             class="file-editor-textarea"
             spellcheck="false"
             ${state.editorLoading || state.editorSaving ? "disabled" : ""}
-          >${escapeHtml(state.editorContent)}</textarea>
+          >${safeTextareaHtml}</textarea>
         </div>
       `
-      : "";
+        : "";
 
     bodyHtml = `
       <div class="files-toolbar">
@@ -356,10 +394,10 @@ function renderFileBrowserCard(snap: Snapshot): string {
         <div class="controls">
           <input id="files-upload-input" type="file" hidden />
           <button id="btn-files-pick-upload" class="btn btn-secondary btn-sm" type="button" ${state.filesUploading ? "disabled" : ""} title="${escapeHtml(t("选择本机文件上传到当前目录（≤20MB）", "Upload local file (<=20MB)"))}">
-            ${ICONS.upload}<span>${state.filesUploading ? t("上传中…", "Uploading...") : t("上传文件", "Upload")}</span>
+            ${ICONS.upload}<span>${escapeHtml(state.filesUploading ? t("上传中…", "Uploading...") : t("上传文件", "Upload"))}</span>
           </button>
           <button id="btn-files-toggle-path-upload" class="btn btn-ghost btn-sm" type="button" title="${escapeHtml(t("按本机路径上传大文件/目录（≥阈值自动走 SSH rsync 断点续传）", "Upload by local path (auto SSH rsync for large files/dirs)"))}">
-            <span>${state.filesShowPathUpload ? t("收起路径上传", "Hide Path Upload") : t("大文件/rsync", "Large / rsync")}</span>
+            <span>${escapeHtml(state.filesShowPathUpload ? t("收起路径上传", "Hide Path Upload") : t("大文件/rsync", "Large / rsync"))}</span>
           </button>
           <button id="btn-files-refresh" class="btn btn-ghost btn-sm ${state.filesLoading ? "is-spinning" : ""}" ${state.filesLoading ? "disabled" : ""} type="button">
             ${ICONS.refresh}<span>${escapeHtml(t("刷新", "Refresh"))}</span>
@@ -388,13 +426,13 @@ function renderFileBrowserCard(snap: Snapshot): string {
       <div class="card-head">
         <div class="item-top">
           ${ICONS.folder}
-          <span class="card-title">云端文件浏览器</span>
+          <span class="card-title">${escapeHtml(t("云端文件浏览器", "Cloud File Browser"))}</span>
           ${activeSession ? `<span class="tag">${escapeHtml(activeSession)}</span>` : ""}
         </div>
         ${
           activeSession
             ? `<button id="btn-toggle-files" class="btn btn-secondary btn-sm" type="button">
-                ${state.showFileBrowser ? "收起文件" : "浏览文件"}
+                ${escapeHtml(state.showFileBrowser ? t("收起文件", "Hide Files") : t("浏览文件", "Browse Files"))}
               </button>`
             : ""
         }
@@ -442,11 +480,11 @@ function renderLossCurveSvg(tel: DetachedJobTelemetry | null | undefined): strin
   return `
     <div class="loss-chart-box">
       <div class="p0-strip-row">
-        <span class="tiny-label"><strong>实时 Loss 曲线</strong>（0-Token 本地解析 · ${tel?.loss_points_total ?? series.length} 采样点）</span>
+        <span class="tiny-label"><strong>${escapeHtml(t("实时 Loss 曲线", "Live Loss Curve"))}</strong>${escapeHtml(t(`（0-Token 本地解析 · ${tel?.loss_points_total ?? series.length} 采样点）`, ` (0-Token local parse · ${tel?.loss_points_total ?? series.length} pts)`))}</span>
         <span class="tiny-label">
           ${trainPts.length ? `<span style="color:#3b82f6">● train</span> ${trainPts[trainPts.length - 1].loss.toFixed(4)}` : ""}
           ${valPts.length ? ` · <span style="color:#f59e0b">● val</span> ${valPts[valPts.length - 1].val_loss.toFixed(4)}` : ""}
-          · 范围 [${minV.toFixed(3)}, ${maxV.toFixed(3)}]
+          · ${escapeHtml(t("范围", "Range"))} [${minV.toFixed(3)}, ${maxV.toFixed(3)}]
         </span>
       </div>
       <svg class="loss-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
@@ -466,7 +504,10 @@ function renderDetachedJobsCard(snap: Snapshot): string {
 
   const listHtml =
     jobs.length === 0
-      ? `<div class="tiny-label">暂无云端脱钩后台任务。点击上方「后台脱钩运行」可在 VM <code>/tmp/colabhub_jobs/</code> 长期训练，不受 180s 超时、断网或 Mac 合盖影响，并自动 0-Token 解析 tqdm/Epoch 进度、Auto-ETA 与 Loss 曲线。</div>`
+      ? `<div class="tiny-label">${t(
+          "暂无云端脱钩后台任务。点击上方「后台脱钩运行」可在 VM <code>/tmp/colabhub_jobs/</code> 长期训练，不受 180s 超时、断网或 Mac 合盖影响，并自动 0-Token 解析 tqdm/Epoch 进度、Auto-ETA 与 Loss 曲线。",
+          "No detached jobs yet. Click Run Detached above to launch long-running jobs under <code>/tmp/colabhub_jobs/</code> — immune to 180s timeouts, disconnects, or Mac sleep, with local 0-Token tqdm/ETA/Loss parsing."
+        )}</div>`
       : `<div class="djob-list">
           ${jobs
             .map((j) => {
@@ -498,21 +539,21 @@ function renderDetachedJobsCard(snap: Snapshot): string {
                     </div>
                     <div class="controls">
                       <button type="button" class="btn btn-secondary btn-sm" data-djob-poll="${escapeHtml(j.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>
-                        ${state.detachedJobBusy && isSel ? "拉取中..." : "查看日志/曲线"}
+                        ${escapeHtml(state.detachedJobBusy && isSel ? t("拉取中...", "Loading...") : t("查看日志/曲线", "Logs / Curve"))}
                       </button>
                       ${
                         j.status === "running"
-                          ? `<button type="button" class="btn btn-outline-danger btn-sm" data-djob-stop="${escapeHtml(j.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>终止</button>`
+                          ? `<button type="button" class="btn btn-outline-danger btn-sm" data-djob-stop="${escapeHtml(j.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>${escapeHtml(t("终止", "Stop"))}</button>`
                           : ""
                       }
                     </div>
                   </div>
                   <div class="tiny-label">
-                    实例 ${escapeHtml(j.session)} · 启动于 ${escapeHtml(formatLocalTime(j.started_at))}
-                    ${pct != null ? ` · 进度 <strong>${pct}%</strong>` : ""}
+                    ${escapeHtml(t("实例", "Session"))} ${escapeHtml(j.session)} · ${escapeHtml(t("启动于", "Started"))} ${escapeHtml(formatLocalTime(j.started_at))}
+                    ${pct != null ? ` · ${escapeHtml(t("进度", "Progress"))} <strong>${pct}%</strong>` : ""}
                     ${tel?.eta_human ? ` · Auto-ETA <strong>${escapeHtml(tel.eta_human)}</strong>` : ""}
                     ${metricsText ? ` · ${escapeHtml(metricsText)}` : ""}
-                    ${j.auto_stop_on_complete ? ` · 完结自动停机` : ""}
+                    ${j.auto_stop_on_complete ? ` · ${escapeHtml(t("完结自动停机", "Auto-stop on exit"))}` : ""}
                   </div>
                   ${
                     pct != null
@@ -536,7 +577,7 @@ function renderDetachedJobsCard(snap: Snapshot): string {
       tel?.error_lines && tel.error_lines.length > 0
         ? `
           <div class="djob-err-list">
-            <div class="tiny-label"><strong>报错行高亮（点击直达定位）：</strong></div>
+            <div class="tiny-label"><strong>${escapeHtml(t("报错行高亮（点击直达定位）：", "Detected errors (click to jump):"))}</strong></div>
             ${tel.error_lines
               .slice(0, 6)
               .map(
@@ -559,15 +600,15 @@ function renderDetachedJobsCard(snap: Snapshot): string {
               })
               .join("")}
           </div>`
-        : `<div class="tiny-label">暂无日志输出，点击「查看日志/曲线」刷新。</div>`;
+        : `<div class="tiny-label">${escapeHtml(t("暂无日志输出，点击「查看日志/曲线」刷新。", "No log output yet. Click Logs / Curve to refresh."))}</div>`;
 
     detailHtml = `
       <div class="djob-detail-panel">
         <div class="p0-strip-row">
-          <strong>任务详情：${escapeHtml(selected.job_id)} (${escapeHtml(selected.label)})</strong>
+          <strong>${escapeHtml(t("任务详情：", "Job Detail:"))} ${escapeHtml(selected.job_id)} (${escapeHtml(selected.label)})</strong>
           <div class="controls">
-            <button type="button" class="btn btn-secondary btn-sm" data-djob-poll="${escapeHtml(selected.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>刷新日志</button>
-            <button type="button" class="btn btn-ghost btn-sm" id="btn-djob-close-detail">收起</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-djob-poll="${escapeHtml(selected.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>${escapeHtml(t("刷新日志", "Refresh Logs"))}</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-djob-close-detail">${escapeHtml(t("收起", "Close"))}</button>
           </div>
         </div>
         ${renderLossCurveSvg(tel)}
@@ -582,7 +623,7 @@ function renderDetachedJobsCard(snap: Snapshot): string {
       <div class="card-head">
         <div class="item-top">
           ${ICONS.terminal}
-          <span class="card-title">脱钩后台长任务（0-Token 进度 / Loss / Auto-ETA）</span>
+          <span class="card-title">${escapeHtml(t("脱钩后台长任务（0-Token 进度 / Loss / Auto-ETA）", "Detached Background Jobs (0-Token Progress / Loss / ETA)"))}</span>
           <span class="count-badge">${jobs.length}</span>
         </div>
       </div>
@@ -621,9 +662,9 @@ function renderInteractiveTerminalCard(snap: Snapshot): string {
                  <button id="btn-term-clear" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("清屏", "Clear"))}</button>
                  <button id="btn-term-close" type="button" class="btn btn-outline-danger btn-sm">${escapeHtml(t("断开", "Disconnect"))}</button>`
               : activeSession
-              ? `<button id="btn-term-open" type="button" class="btn btn-secondary btn-sm" ${state.terminalOpening ? "disabled" : ""}>${
+              ? `<button id="btn-term-open" type="button" class="btn btn-secondary btn-sm" ${state.terminalOpening ? "disabled" : ""}>${escapeHtml(
                   state.terminalOpening ? t("连接中...", "Connecting...") : t("打开终端", "Open Terminal")
-                }</button>`
+                )}</button>`
               : ""
           }
         </div>
@@ -650,7 +691,7 @@ export function renderConsoleTab(snap: Snapshot): string {
   const targetOptions: string[] = [];
   if (assignments.length > 0) {
     targetOptions.push(
-      `<optgroup label="复用运行中的服务器">${assignments
+      `<optgroup label="${escapeHtml(t("复用运行中的服务器", "Reuse Active Runtime"))}">${assignments
         .map((a) => {
           const val = `session:${a.name || a.endpoint}`;
           const vram = a.specs?.gpu_vram_total_gb
@@ -663,11 +704,11 @@ export function renderConsoleTab(snap: Snapshot): string {
     );
   }
   targetOptions.push(
-    `<optgroup label="无匹配实例时自动新建">${hwOpts
+    `<optgroup label="${escapeHtml(t("无匹配实例时自动新建", "Auto-Launch if None Active"))}">${hwOpts
       .map((o) => {
         const val = `auto:${o.value}`;
         const ref = getHardwareRef(snap, o.value);
-        return `<option value="${escapeHtml(val)}" ${state.consoleTarget === val ? "selected" : ""}>自动新建 ${escapeHtml(o.label)} (${escapeHtml(ref.vram)})</option>`;
+        return `<option value="${escapeHtml(val)}" ${state.consoleTarget === val ? "selected" : ""}>${escapeHtml(t(`自动新建 ${o.label} (${ref.vram})`, `Auto-Launch ${o.label} (${ref.vram})`))}</option>`;
       })
       .join("")}</optgroup>`
   );
@@ -678,59 +719,59 @@ export function renderConsoleTab(snap: Snapshot): string {
     <section class="card console-card">
       <div class="console-target-bar">
         <div class="console-target-left">
-          <span class="tiny-label">执行目标</span>
+          <span class="tiny-label">${escapeHtml(t("执行目标", "Target"))}</span>
           <select id="console-target-select" class="select-input select-grow" ${state.consoleRunning ? "disabled" : ""}>
             ${targetOptions.join("")}
           </select>
         </div>
         <span class="pill ${isAutoTarget ? "pill-warn" : "pill-ok"}">
-          ${isAutoTarget ? "将自动建机" : "直连复用"}
+          ${escapeHtml(isAutoTarget ? t("将自动建机", "Auto-Launch") : t("直连复用", "Direct Reuse"))}
         </span>
       </div>
 
       <div class="preset-row">
-        <span class="tiny-label">快捷片段</span>
+        <span class="tiny-label">${escapeHtml(t("快捷片段", "Snippets"))}</span>
         <button class="preset-chip" data-preset="gpu">GPU (nvidia-smi)</button>
         <button class="preset-chip" data-preset="env">PyTorch / CUDA</button>
-        <button class="preset-chip" data-preset="ls">列 /content</button>
-        <button class="preset-chip" data-preset="sys">磁盘 / 内存</button>
+        <button class="preset-chip" data-preset="ls">${escapeHtml(t("列 /content", "ls /content"))}</button>
+        <button class="preset-chip" data-preset="sys">${escapeHtml(t("磁盘 / 内存", "Disk / RAM"))}</button>
       </div>
 
       <div class="editor-box">
         <div class="editor-bar">
           <span class="tiny-label">Python / IPython (!shell, %%bash)</span>
-          <span class="tiny-label">Ctrl+Enter 运行</span>
+          <span class="tiny-label">${escapeHtml(t("Ctrl+Enter 运行", "Ctrl+Enter to Run"))}</span>
         </div>
         <textarea
           id="console-code-input"
           class="console-textarea"
           rows="6"
           spellcheck="false"
-          placeholder="输入 Python 代码或 !nvidia-smi..."
+          placeholder="${escapeHtml(t("输入 Python 代码或 !nvidia-smi...", "Enter Python code or !nvidia-smi..."))}"
         >${escapeHtml(state.consoleCode)}</textarea>
       </div>
 
       <div class="create-row create-footer">
         <div class="controls">
-          <button id="btn-clear-code" class="btn btn-ghost btn-sm" ${state.consoleRunning ? "disabled" : ""}>清空代码</button>
-          <label class="checkbox-label" title="后台脱钩任务执行完成后自动释放 Colab VM 停止计费">
+          <button id="btn-clear-code" class="btn btn-ghost btn-sm" ${state.consoleRunning ? "disabled" : ""}>${escapeHtml(t("清空代码", "Clear"))}</button>
+          <label class="checkbox-label" title="${escapeHtml(t("后台脱钩任务执行完成后自动释放 Colab VM 停止计费", "Automatically stop and release Colab VM once the detached job completes"))}">
             <input id="djob-autostop-check" type="checkbox" ${state.detachedAutoStopDraft ? "checked" : ""} ${state.detachedJobBusy ? "disabled" : ""} />
-            <span class="tiny-label">后台完结自停</span>
+            <span class="tiny-label">${escapeHtml(t("后台完结自停", "Auto-Stop on Done"))}</span>
           </label>
         </div>
         <div class="controls">
           ${
             state.consoleRunning
               ? `<button id="btn-interrupt-console" class="btn btn-danger btn-sm" ${state.consoleInterrupting ? "disabled" : ""}>
-                  ${ICONS.stop}<span>${state.consoleInterrupting ? "正在中断…" : "中断执行"}</span>
+                  ${ICONS.stop}<span>${escapeHtml(state.consoleInterrupting ? t("正在中断…", "Interrupting...") : t("中断执行", "Interrupt"))}</span>
                 </button>`
               : ""
           }
-          <button id="btn-start-detached-job" class="btn btn-secondary btn-sm" ${state.detachedJobBusy ? "disabled" : ""} title="提交到云端 VM /tmp/colabhub_jobs/ 脱钩后台运行，不受 180s 超时与断网影响">
-            <span>${state.detachedJobBusy ? "提交中..." : "后台脱钩运行"}</span>
+          <button id="btn-start-detached-job" class="btn btn-secondary btn-sm" ${state.detachedJobBusy ? "disabled" : ""} title="${escapeHtml(t("提交到云端 VM /tmp/colabhub_jobs/ 脱钩后台运行，不受 180s 超时与断网影响", "Submit detached job to /tmp/colabhub_jobs/ (immune to 180s timeout & disconnects)"))}">
+            <span>${escapeHtml(state.detachedJobBusy ? t("提交中...", "Submitting...") : t("后台脱钩运行", "Run Detached"))}</span>
           </button>
           <button id="btn-run-console" class="btn btn-primary btn-sm" ${state.consoleRunning ? "disabled" : ""}>
-            ${state.consoleRunning ? "实时运行中..." : `${ICONS.play}<span>运行代码</span>`}
+            ${state.consoleRunning ? escapeHtml(t("实时运行中...", "Running...")) : `${ICONS.play}<span>${escapeHtml(t("运行代码", "Run"))}</span>`}
           </button>
         </div>
       </div>

@@ -15,7 +15,7 @@ jobs:
           python-version: "3.12"
       - name: Sync dependencies & run pytest
         run: |
-          uv --directory server sync --extra dev
+          uv --directory server sync --frozen --extra dev
           uv --directory server run pytest -v
 
   build-ui:
@@ -28,8 +28,10 @@ jobs:
       - name: Build single-file MCP App dashboard
         run: |
           cd ui
-          npm install
+          npm ci
           npm run build
+          cd ..
+          git diff --exit-code ui/dist/dashboard.html
       - name: Verify extension JS syntax
         run: |
           node --check extension/background.js
