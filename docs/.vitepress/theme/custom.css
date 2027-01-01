@@ -310,3 +310,18 @@
   padding: 8px 12px;
   border-color: var(--vp-c-divider);
 }
+
+/* Theme-adaptive dashboard screenshots (Light / Dark) */
+html.dark .theme-img-light {
+  display: none;
+}
+
+html:not(.dark) .theme-img-dark {
+  display: none;
+}
+
+.theme-img-light img,
+.theme-img-dark img {
+  border-radius: 8px;
+  border: 1px solid var(--vp-c-divider);
+}

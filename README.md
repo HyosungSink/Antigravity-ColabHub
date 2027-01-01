@@ -8,7 +8,11 @@
 
 完整文档：[https://hyosungsink.github.io/Antigravity-ColabHub/](https://hyosungsink.github.io/Antigravity-ColabHub/)
 
-![Antigravity-ColabHub Dashboard](assets/screenshots/dashboard-overview.png)
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/screenshots/dashboard-overview-dark.png" />
+  <source media="(prefers-color-scheme: light)" srcset="assets/screenshots/dashboard-overview.png" />
+  <img alt="Antigravity-ColabHub Dashboard" src="assets/screenshots/dashboard-overview.png" />
+</picture>
 
 ## 主要功能
 
@@ -35,18 +39,15 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 
 安装后在 Antigravity 侧边栏或右侧栏打开 **ColabHub**，点击「打开 Google 授权页」勾选「全选」完成登录即可使用。
 
-## MCP 工具（34 个 Agent 工具 + 9 个仅面板工具）
+## MCP 工具（15 个精简 Agent 工具 + 9 个仅面板工具）
 
 | 分类 | 工具 |
 | :--- | :--- |
-| 面板、账号与账单 | `open_colabhub`, `get_colab_status`, `colab_accounts_switch`, `set_billing_day`, `colab_cu_ledger`, `colab_public_api` |
-| 自动关机、保活与守护 | `colab_watchdog`, `colab_runtime_keepalive`, `colab_daemon` |
-| 后台任务 | `colab_job_start`, `colab_job_logs`, `colab_job_stop` |
-| 自动抢卡与卡池租约 | `colab_web_sniper`, `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop`, `colab_gpu_lease` |
-| SSH 与端口转发 | `colab_ssh_config`, `colab_port_forward` |
-| 代码执行与安装 | `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages` |
-| 文件与 Google Drive | `mount_colab_drive`, `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file` |
-| 实例管理 | `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url` |
+| 面板、账号与账单 | `open_colabhub`, `colab_status` |
+| 实例生命周期与内核保活 | `colab_runtime`, `colab_kernel` |
+| 代码执行、依赖与后台任务 | `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages`, `colab_job` |
+| 远程文件与零浏览器 DriveFS | `colab_files`, `colab_drive` |
+| 自动抢卡、看门狗、SSH 与卡池租约 | `colab_sniper`, `colab_watchdog`, `colab_ssh`, `colab_gpu_lease` |
 | 仅面板内部工具（`app`） | `app_auth`, `app_secrets`, `app_settings`, `app_proxy`, `app_web_bridge`, `app_console_job`, `app_upload_file`, `app_file_editor`, `app_terminal` |
 
 详细参数说明见 [MCP 工具参考](https://hyosungsink.github.io/Antigravity-ColabHub/reference/mcp-tools)。
