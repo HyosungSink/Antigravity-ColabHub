@@ -66,9 +66,11 @@ from proxy_tunnel import (  # noqa: E402
     invalidate_system_proxy_cache,
     is_valid_proxy_bypass,
     is_valid_proxy_url,
+    mask_proxy_url,
     normalize_proxy_bypass,
     normalize_proxy_url,
     probe_proxy_connectivity,
+    resolve_effective_proxy,
     sync_process_proxy_env,
 )
 from renewal import (  # noqa: E402
@@ -1644,7 +1646,20 @@ async def app_proxy(
         raw_url = (proxy_url or "").strip()
         if raw_url and not is_valid_proxy_url(raw_url):
             return _error_result("代理地址格式无效，请使用 http://、https://、socks5:// 或 socks5h:// 开头")
-        target_url = normalize_proxy_url(raw_url) if raw_url else None
+        if raw_url:
+            target_url = normalize_proxy_url(raw_url)
+            tested_route = f"自定义代理 ({mask_proxy_url(target_url or '')})"
+        else:
+            invalidate_system_proxy_cache()
+            eff = await asyncio.to_thread(
+                resolve_effective_proxy, collect_proxy_config(load_settings())
+            )
+            target_url = eff["proxy_url"] or None
+            tested_route = (
+                f"{eff['mode']} ({eff['display_url']})"
+                if target_url
+                else "直连"
+            )
         res = await asyncio.to_thread(
             probe_proxy_connectivity, target_url, verify_url=DEFAULT_VERIFY_URL
         )
@@ -1652,10 +1667,14 @@ async def app_proxy(
             content=[
                 types.TextContent(
                     type="text",
-                    text=f"Proxy test {'OK' if res['ok'] else 'FAILED'} ({res.get('latency_ms', 0)} ms)",
+                    text=f"Connectivity test via {tested_route}: {'OK' if res['ok'] else 'FAILED'} ({res.get('latency_ms', 0)} ms)",
                 )
             ],
-            structuredContent={**res, "target": "colaboratory.googleapis.com:443"},
+            structuredContent={
+                **res,
+                "tested_route": tested_route,
+                "target": "colaboratory.googleapis.com:443",
+            },
             isError=not res["ok"],
         )
     if act == "save":

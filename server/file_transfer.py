@@ -13,6 +13,7 @@ from typing import Any
 from colab_cli.contents import ContentsClient
 
 from engine_utils import normalize_remote_path
+from proxy_tunnel import sync_process_proxy_env
 
 MAX_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024
 
@@ -42,6 +43,7 @@ class FileTransferMixin:
         s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
         remote_norm = normalize_remote_path(path)
+        sync_process_proxy_env()
         contents = ContentsClient(s)
         data = contents.list_dir(remote_norm)
 
@@ -103,6 +105,7 @@ class FileTransferMixin:
             account=account,
         )
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+        sync_process_proxy_env()
         contents = ContentsClient(s)
 
         if lp.is_file():
@@ -199,6 +202,7 @@ class FileTransferMixin:
 
         s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+        sync_process_proxy_env()
         contents = ContentsClient(s)
 
         base_dir = normalize_remote_path(remote_dir or "/content").rstrip("/")
@@ -246,6 +250,7 @@ class FileTransferMixin:
             lp = Path(local_path).expanduser()
             if lp.exists() and lp.is_dir():
                 lp = lp / remote_name
+        sync_process_proxy_env()
         contents = ContentsClient(s)
 
         meta = contents.list_dir(remote_norm)
@@ -310,6 +315,7 @@ class FileTransferMixin:
         s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
         remote_norm = normalize_remote_path(remote_path)
+        sync_process_proxy_env()
         contents = ContentsClient(s)
         contents.rm(remote_norm)
         return {

@@ -93,6 +93,7 @@ def touch_kernel_via_websocket(
                 "X-Colab-Client-Agent": "colab-cli",
             },
             timeout=timeout,
+            fallback_direct_on_error=(eff["mode"] == "system"),
         )
         msg_id = str(uuid.uuid4())
         now_iso = datetime.now(timezone.utc).isoformat()

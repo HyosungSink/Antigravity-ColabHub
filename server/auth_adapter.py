@@ -45,10 +45,11 @@ from colab_cli.client import (
 )
 from colab_cli.state import StateStore
 
-from proxy_tunnel import get_requests_proxies, sync_process_proxy_env
+from proxy_tunnel import get_requests_proxies, resolve_effective_proxy, sync_process_proxy_env
 from settings import (
     MAX_ACCOUNT_LABEL_LEN,
     account_sessions_path,
+    collect_proxy_config,
     ensure_account_entry,
     get_active_account_id,
     load_settings,
@@ -148,8 +149,9 @@ def _delete_account_token(account_id: str) -> None:
 
 
 def create_proxied_session() -> requests.Session:
-    """Create a plain requests.Session configured with the live ColabHub no-TUN proxy."""
+    """Create a requests.Session strictly controlled by ColabHub's dynamic no-TUN proxy relay."""
     sess = requests.Session()
+    sess.trust_env = False
     proxies = get_requests_proxies()
     if proxies:
         sess.proxies.update(proxies)
@@ -368,7 +370,8 @@ def _get_or_create_session(
     key = _pool_key(creds, account_id)
     fp = _creds_fingerprint(creds)
     proxies = get_requests_proxies()
-    proxy_sig = proxies.get("https", "")
+    eff = resolve_effective_proxy(collect_proxy_config(load_settings()))
+    proxy_sig = f"{proxies.get('https', '')}|{eff['mode']}|{eff['proxy_url']}|{eff['bypass']}"
     full_fp = f"{fp}|{proxy_sig}"
     with _session_pool_lock:
         if not force_new:
@@ -376,6 +379,7 @@ def _get_or_create_session(
             if cached is not None and cached[0] == full_fp:
                 return cached[1]
         session = AuthorizedSession(creds)
+        session.trust_env = False
         if proxies:
             session.proxies.update(proxies)
         _session_pool[key] = (full_fp, session)
@@ -568,6 +572,7 @@ def begin_oauth_flow(label: str = "") -> str:
     flow = InstalledAppFlow.from_client_config(client_config, PUBLIC_SCOPES)
     flow.redirect_uri = REMOTE_REDIRECT_URI
     proxies = get_requests_proxies()
+    flow.oauth2session.trust_env = False
     if proxies:
         flow.oauth2session.proxies.update(proxies)
     auth_url, _ = flow.authorization_url(
@@ -593,6 +598,7 @@ def complete_oauth_flow(code: str, label: str = "") -> dict[str, Any]:
         raise RuntimeError("请先点击「1. 打开 Google 授权页」获取授权链接")
 
     proxies = get_requests_proxies()
+    flow.oauth2session.trust_env = False
     if proxies:
         flow.oauth2session.proxies.update(proxies)
 

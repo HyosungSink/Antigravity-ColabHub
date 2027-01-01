@@ -617,12 +617,13 @@ async function handleProxyTest() {
       arguments: { action: "test", proxy_url: state.proxyUrlDraft.trim() },
     });
     const sc: any = res.structuredContent;
+    const routeTag = sc?.tested_route ? `[${sc.tested_route}] ` : "";
     if (sc?.ok) {
       state.proxyTestOk = true;
-      state.proxyTestMessage = `连通测试成功 → ${sc.target || "colaboratory.googleapis.com:443"} · 延迟 ${sc.latency_ms} ms (HTTP ${sc.status})`;
+      state.proxyTestMessage = `${routeTag}连通测试成功 → ${sc.target || "colaboratory.googleapis.com:443"} · 延迟 ${sc.latency_ms} ms (HTTP ${sc.status})`;
     } else {
       state.proxyTestOk = false;
-      state.proxyTestMessage = `连通测试失败：${sc?.error || "无法连接目标主机"} (${sc?.latency_ms ?? 0} ms)`;
+      state.proxyTestMessage = `${routeTag}连通测试失败：${sc?.error || "无法连接目标主机"} (${sc?.latency_ms ?? 0} ms)`;
     }
   } catch (err: any) {
     state.proxyTestOk = false;

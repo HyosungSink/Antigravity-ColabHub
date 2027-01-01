@@ -18,6 +18,7 @@ from colab_cli.contents import ContentsClient
 from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore
 from colab_cli.utils import is_terminal_error, render_display_data
+from proxy_tunnel import sync_process_proxy_env
 
 from engine_utils import (
     TITLE_REGEX,
@@ -138,6 +139,7 @@ class KernelExecutorMixin:
         account: str = "",
     ) -> list[dict[str, Any]]:
         """Execute code on a SessionState with automatic kernel-loss self-healing."""
+        sync_process_proxy_env()
         aid = self._resolve_account_scope(account)  # type: ignore[attr-defined]
         store = self._state_store(aid)  # type: ignore[attr-defined]
         lock = get_endpoint_lock(s.endpoint)

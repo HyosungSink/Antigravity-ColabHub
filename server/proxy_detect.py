@@ -427,6 +427,25 @@ def detect_local_proxies(
             except Exception:
                 pass
 
+    # Fallback pass: if a known system/env endpoint failed verification (e.g. scutil reported http:// on a SOCKS5-only port),
+    # probe alternate protocols on that open port before giving up.
+    hit_hp = {_host_port_key(r) for r in results}
+    fallback_open = [
+        ep
+        for ep in open_endpoints
+        if f"{_canonical_host(ep[0])}:{ep[1]}" in known_hp
+        and f"{_canonical_host(ep[0])}:{ep[1]}" not in hit_hp
+    ]
+    if fallback_open and (deadline - time.monotonic()) > 0.2:
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            for fut in [pool.submit(_probe_port, ep) for ep in fallback_open]:
+                try:
+                    item = fut.result(timeout=max(0.2, deadline - time.monotonic() + 0.5))
+                    if item:
+                        results.append(item)
+                except Exception:
+                    pass
+
     best_by_key: dict[str, dict[str, Any]] = {}
     for item in results:
         k = _dedup_key(item)
