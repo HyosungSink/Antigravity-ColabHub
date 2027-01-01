@@ -26,7 +26,7 @@ import logging
 import os
 import re
 import secrets
-import select
+import selectors
 import socket
 import ssl
 import struct
@@ -1646,6 +1646,7 @@ def _pipe_sockets_ssl_safe(a: socket.socket, b: socket.socket) -> None:
     a_want_r = a_want_w = False
     b_want_r = b_want_w = False
 
+    sel = selectors.DefaultSelector()
     try:
         a.setblocking(False)
         b.setblocking(False)
@@ -1751,39 +1752,60 @@ def _pipe_sockets_ssl_safe(a: socket.socket, b: socket.socket) -> None:
             ):
                 continue
 
-            rlist: list[socket.socket] = []
-            wlist: list[socket.socket] = []
+            events_a = 0
             if (not eof_a and len(buf_a_to_b) < max_buf) or a_want_r:
-                rlist.append(a)
+                events_a |= selectors.EVENT_READ
             if (buf_b_to_a and not a_want_r) or a_want_w:
-                wlist.append(a)
-            if (not eof_b and len(buf_b_to_a) < max_buf) or b_want_r:
-                rlist.append(b)
-            if (buf_a_to_b and not b_want_r) or b_want_w:
-                wlist.append(b)
+                events_a |= selectors.EVENT_WRITE
 
-            if not rlist and not wlist:
+            events_b = 0
+            if (not eof_b and len(buf_b_to_a) < max_buf) or b_want_r:
+                events_b |= selectors.EVENT_READ
+            if (buf_a_to_b and not b_want_r) or b_want_w:
+                events_b |= selectors.EVENT_WRITE
+
+            if not events_a and not events_b:
                 break
+
+            for sock_obj, ev_mask in ((a, events_a), (b, events_b)):
+                try:
+                    existing = sel.get_key(sock_obj)
+                except KeyError:
+                    existing = None
+                if ev_mask:
+                    if existing is None:
+                        sel.register(sock_obj, ev_mask)
+                    elif existing.events != ev_mask:
+                        sel.modify(sock_obj, ev_mask)
+                elif existing is not None:
+                    sel.unregister(sock_obj)
 
             # Short drain timeout when one side already hit EOF (e.g. client closed over SSLSocket)
             sel_timeout = 2.0 if (eof_a or eof_b) else 30.0
             try:
-                rr, ww, _ = select.select(rlist, wlist, [], sel_timeout)
+                ready = sel.select(timeout=sel_timeout)
             except (OSError, ValueError):
                 break
-            if not rr and not ww:
+            if not ready:
                 if eof_a or eof_b:
                     break
             else:
-                if a in rr:
-                    a_want_r = False
-                if a in ww:
-                    a_want_w = False
-                if b in rr:
-                    b_want_r = False
-                if b in ww:
-                    b_want_w = False
+                for key, mask in ready:
+                    if key.fileobj is a:
+                        if mask & selectors.EVENT_READ:
+                            a_want_r = False
+                        if mask & selectors.EVENT_WRITE:
+                            a_want_w = False
+                    elif key.fileobj is b:
+                        if mask & selectors.EVENT_READ:
+                            b_want_r = False
+                        if mask & selectors.EVENT_WRITE:
+                            b_want_w = False
     finally:
+        try:
+            sel.close()
+        except Exception:
+            pass
         for s in (a, b):
             try:
                 s.close()
@@ -1967,62 +1989,73 @@ class LoopbackProxyRelay:
             if parsed.query:
                 path_q += f"?{parsed.query}"
             use_proxy = None if should_bypass_proxy(target, bypass) else eff_proxy
-            proxy_scheme = urlparse(use_proxy).scheme.lower() if use_proxy else ""
-            is_http_upstream = proxy_scheme in ("http", "https")
-            active_http_proxy = use_proxy
+            is_http_upstream = False
+            active_http_proxy: Optional[str] = None
 
-            if is_http_upstream and use_proxy:
-                http_cands = [
-                    u
-                    for u in order_proxy_candidates(use_proxy, eff_fallbacks)
-                    if urlparse(u).scheme.lower() in ("http", "https")
-                ]
+            if use_proxy:
+                all_cands = order_proxy_candidates(use_proxy, eff_fallbacks)
                 last_err: Optional[Exception] = None
-                for idx_c, cand_u in enumerate(http_cands):
+                for idx_c, cand_u in enumerate(all_cands):
                     p = urlparse(cand_u)
                     c_scheme = (p.scheme or "http").lower()
-                    phost = p.hostname or ""
-                    pport = p.port or default_port_for_scheme(c_scheme)
-                    raw_up: Optional[socket.socket] = None
-                    try:
-                        raw_up = socket.create_connection((phost, pport), timeout=12.0)
-                        raw_up.settimeout(12.0)
-                        if c_scheme == "https":
-                            ctx = _create_ssl_context(verify=self._proxy_tls_verify)
-                            upstream = ctx.wrap_socket(raw_up, server_hostname=phost)
-                        else:
-                            upstream = raw_up
-                        active_http_proxy = cand_u
-                        mark_proxy_healthy(cand_u)
-                        break
-                    except OSError as exc:
-                        last_err = exc
-                        if raw_up is not None:
-                            try:
-                                raw_up.close()
-                            except OSError:
-                                pass
-                        if idx_c + 1 < len(http_cands) or len(http_cands) > 1:
-                            mark_proxy_unhealthy(cand_u)
-                        continue
+                    if c_scheme in ("http", "https"):
+                        phost = p.hostname or ""
+                        pport = p.port or default_port_for_scheme(c_scheme)
+                        raw_up: Optional[socket.socket] = None
+                        try:
+                            raw_up = socket.create_connection((phost, pport), timeout=12.0)
+                            raw_up.settimeout(12.0)
+                            if c_scheme == "https":
+                                ctx = _create_ssl_context(verify=self._proxy_tls_verify)
+                                upstream = ctx.wrap_socket(raw_up, server_hostname=phost)
+                            else:
+                                upstream = raw_up
+                            is_http_upstream = True
+                            active_http_proxy = cand_u
+                            mark_proxy_healthy(cand_u)
+                            break
+                        except OSError as exc:
+                            last_err = exc
+                            if raw_up is not None:
+                                try:
+                                    raw_up.close()
+                                except OSError:
+                                    pass
+                            if idx_c + 1 < len(all_cands) or len(all_cands) > 1:
+                                mark_proxy_unhealthy(cand_u)
+                            continue
+                    else:
+                        try:
+                            upstream = dial_via_proxy(
+                                thost,
+                                tport,
+                                proxy_url=cand_u,
+                                fallback_proxies=None,
+                                timeout=12.0,
+                                proxy_tls_verify=self._proxy_tls_verify,
+                                fallback_direct_on_error=False,
+                            )
+                            is_http_upstream = False
+                            active_http_proxy = None
+                            mark_proxy_healthy(cand_u)
+                            break
+                        except Exception as exc:
+                            last_err = exc
+                            if idx_c + 1 < len(all_cands) or len(all_cands) > 1:
+                                mark_proxy_unhealthy(cand_u)
+                            continue
+
                 if upstream is None:
                     if not fallback_direct:
-                        raise last_err or ConnectionError("All HTTP upstream proxies failed")
+                        raise last_err or ConnectionError("All upstream proxies failed")
                     invalidate_system_proxy_cache()
                     is_http_upstream = False
                     active_http_proxy = None
                     upstream = socket.create_connection((thost, tport), timeout=12.0)
                     upstream.settimeout(12.0)
             else:
-                upstream = dial_via_proxy(
-                    thost,
-                    tport,
-                    proxy_url=use_proxy,
-                    fallback_proxies=eff_fallbacks if use_proxy else None,
-                    timeout=12.0,
-                    proxy_tls_verify=self._proxy_tls_verify,
-                    fallback_direct_on_error=fallback_direct,
-                )
+                upstream = socket.create_connection((thost, tport), timeout=12.0)
+                upstream.settimeout(12.0)
 
             req_target = target if is_http_upstream else path_q
             out_lines = [f"{method} {req_target} HTTP/1.1"]

@@ -13,6 +13,7 @@ Uses the user's existing official google-colab-cli OAuth token (which already ca
 
 from __future__ import annotations
 
+from dataclasses import dataclass, field
 import json
 import logging
 import re
@@ -22,7 +23,9 @@ import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote, urlencode
 
-from google.auth.transport.requests import AuthorizedSession
+import requests
+from google.auth.exceptions import RefreshError
+from google.auth.transport.requests import AuthorizedSession, Request as GoogleAuthRequest
 from google.oauth2.credentials import Credentials
 
 from proxy_tunnel import get_requests_proxies
@@ -30,7 +33,6 @@ from secrets_vault import scrub_secrets
 from settings import (
     collect_preferences,
     get_account_settings,
-    get_mutable_account_bucket,
     load_settings,
     normalize_account_id,
     resolve_account_id,
@@ -57,10 +59,21 @@ _SU_SVC_RE = re.compile(
     r"SERVICEUSAGE\.GOOGLEAPIS\.COM|SERVICE USAGE API",
     re.I,
 )
+_SCOPE_INSUFFICIENT_RE = re.compile(
+    r"ACCESS_TOKEN_SCOPE_INSUFFICIENT|INSUFFICIENT AUTHENTICATION SCOPES",
+    re.I,
+)
+
+
+@dataclass
+class _Flight:
+    event: threading.Event = field(default_factory=threading.Event)
+    result: Optional[str] = None
+    error: Optional[Exception] = None
+
 
 _inflight_lock = threading.Lock()
-_inflight_events: dict[str, threading.Event] = {}
-_inflight_results: dict[str, tuple[Optional[str], Optional[Exception]]] = {}
+_inflight_flights: dict[tuple[str, str, str], _Flight] = {}
 
 
 class QuotaProjectError(RuntimeError):
@@ -149,9 +162,16 @@ def _parse_json_safe(raw: str) -> dict[str, Any]:
 
 
 def _make_gcp_session(creds: Credentials) -> AuthorizedSession:
-    sess = AuthorizedSession(creds)
-    sess.trust_env = False
     proxies = get_requests_proxies()
+    refresh_sess = requests.Session()
+    refresh_sess.trust_env = False
+    if proxies:
+        refresh_sess.proxies.update(proxies)
+    sess = AuthorizedSession(
+        creds, auth_request=GoogleAuthRequest(session=refresh_sess)
+    )
+    sess._auth_request_session = refresh_sess
+    sess.trust_env = False
     if proxies:
         sess.proxies.update(proxies)
     return sess
@@ -172,7 +192,20 @@ def _gcp_request(
     if payload is not None:
         headers["Content-Type"] = "application/json"
         kwargs["json"] = payload
-    resp = session.request(method.upper(), url, **kwargs)
+    try:
+        resp = session.request(method.upper(), url, **kwargs)
+    except RefreshError as exc:
+        raise QuotaProjectError(
+            "AUTH_ERROR",
+            f"OAuth 令牌刷新失败，请在面板重新授权 ({exc})",
+            status=401,
+        ) from exc
+    except requests.RequestException as exc:
+        raise QuotaProjectError(
+            "TRANSPORT_ERROR",
+            f"连接 Google Cloud API 网络异常：{exc}",
+        ) from exc
+
     text = getattr(resp, "text", "") or ""
     status = int(getattr(resp, "status_code", 0) or 0)
     if status == 401:
@@ -180,6 +213,12 @@ def _gcp_request(
             "AUTH_ERROR",
             "OAuth 授权失效或缺少 cloud-platform 权限 (HTTP 401)，请在面板重新授权。",
             status=401,
+        )
+    if status == 403 and _SCOPE_INSUFFICIENT_RE.search(text):
+        raise QuotaProjectError(
+            "AUTH_ERROR",
+            "当前 OAuth 授权缺少所需权限范围 (ACCESS_TOKEN_SCOPE_INSUFFICIENT)，请点击「重新授权」并勾选全部权限后重试。",
+            status=403,
         )
     if is_tos_not_accepted_error(text):
         tos_url = build_gcp_tos_consent_url(email)
@@ -217,7 +256,10 @@ def _poll_gcp_lro(
         ok, status, text = _gcp_request(session, url, method="GET", email=email)
         if not ok:
             return False, status, scrub_secrets(text[:180] or f"HTTP {status}"), cur
-        cur = _parse_json_safe(text)
+        parsed = _parse_json_safe(text)
+        if not parsed:
+            return False, status, "empty/malformed JSON", {}
+        cur = parsed
     if cur.get("error"):
         err = cur["error"]
         if is_tos_not_accepted_error(err):
@@ -414,13 +456,38 @@ def _create_free_project(
     raise QuotaProjectError("BOOTSTRAP_FAILED", "自动生成的免费项目 ID 冲突，请重试")
 
 
+def _resolve_canonical_account(
+    s: dict[str, Any], account_id: Optional[str]
+) -> tuple[Optional[str], bool]:
+    """Resolve account selector to canonical account ID without creating phantom accounts."""
+    raw = (account_id or "").strip()
+    accounts = s.get("accounts")
+    if isinstance(accounts, dict) and accounts:
+        resolved = resolve_account_id(s, raw, strict=False)
+        if resolved and isinstance(accounts.get(resolved), dict):
+            return resolved, True
+        return None, False
+    return (normalize_account_id(raw) or None), True
+
+
 def _persist_quota_project(
     account_id: Optional[str],
     project_id: Optional[str],
     enabled: bool,
 ) -> None:
     def _mut(s: dict[str, Any]) -> None:
-        bucket = get_mutable_account_bucket(s, account_id)
+        accounts = s.get("accounts")
+        if isinstance(accounts, dict) and accounts:
+            resolved = resolve_account_id(s, (account_id or "").strip(), strict=False)
+            if not resolved or not isinstance(accounts.get(resolved), dict):
+                logger.debug(
+                    "Skipping quota project persist for unknown account %r",
+                    account_id,
+                )
+                return
+            bucket = accounts[resolved]
+        else:
+            bucket = s
         if project_id is None:
             bucket.pop("quota_project_id", None)
         else:
@@ -436,19 +503,24 @@ def invalidate_quota_project(
     clear_project: bool = False,
     expected_project_id: str = "",
 ) -> bool:
-    aid = normalize_account_id(account_id) or resolve_account_id(load_settings(), "", strict=False)
-    bucket = get_account_settings(load_settings(), aid)
+    s = load_settings()
+    resolved, valid = _resolve_canonical_account(s, account_id)
+    if not valid:
+        return False
+    bucket = get_account_settings(s, resolved)
     cur_pid = str(bucket.get("quota_project_id") or "").strip()
     if expected_project_id and cur_pid and cur_pid != expected_project_id.strip() and bucket.get("colab_api_enabled"):
         return False
-    _persist_quota_project(aid, None if clear_project else (cur_pid or None), False)
+    _persist_quota_project(resolved, None if clear_project else (cur_pid or None), False)
     return True
 
 
 def get_cached_quota_project(account_id: Optional[str] = None) -> tuple[str, bool]:
     s = load_settings()
-    aid = normalize_account_id(account_id) or resolve_account_id(s, "", strict=False)
-    bucket = get_account_settings(s, aid)
+    resolved, valid = _resolve_canonical_account(s, account_id)
+    if not valid:
+        return "", False
+    bucket = get_account_settings(s, resolved)
     pid = str(bucket.get("quota_project_id") or "").strip()
     enabled = bool(bucket.get("colab_api_enabled", False))
     return pid, enabled
@@ -457,15 +529,16 @@ def get_cached_quota_project(account_id: Optional[str] = None) -> tuple[str, boo
 def get_quota_project_status(account_id: Optional[str] = None) -> dict[str, Any]:
     s = load_settings()
     prefs = collect_preferences(s)
-    aid = normalize_account_id(account_id) or resolve_account_id(s, "", strict=False)
-    bucket = get_account_settings(s, aid)
+    resolved, valid = _resolve_canonical_account(s, account_id)
+    bucket = get_account_settings(s, resolved) if valid else {}
+    aid = resolved or ""
     pid = str(bucket.get("quota_project_id") or "").strip()
     enabled = bool(bucket.get("colab_api_enabled", False))
     email = str(bucket.get("email") or aid or "").strip()
     catalog = bucket.get("runtime_specs_catalog")
     eligible_specs = catalog if isinstance(catalog, list) else []
     return {
-        "account_id": aid or "",
+        "account_id": aid,
         "quota_project_id": pid,
         "colab_api_enabled": enabled,
         "ready": bool(pid and enabled),
@@ -493,40 +566,52 @@ def ensure_quota_project(
 ) -> str:
     """Ensure the account has an active free GCP Quota Project with colaboratory.googleapis.com enabled."""
     s = load_settings()
-    aid = normalize_account_id(account_id) or resolve_account_id(s, "", strict=False) or "default"
-    bucket = get_account_settings(s, aid)
+    resolved, valid = _resolve_canonical_account(s, account_id)
+    accounts = s.get("accounts")
+    has_accounts = isinstance(accounts, dict) and len(accounts) > 0
+    if has_accounts and not valid:
+        raise QuotaProjectError(
+            "AUTH_ERROR",
+            f"未找到已登录账号 '{account_id}'，无法初始化配额项目。",
+        )
+    aid = resolved or "default"
+    bucket = get_account_settings(s, resolved) if valid else {}
     resolved_email = (email or str(bucket.get("email") or aid)).strip()
-    cur_pid = str(preferred_project_id or bucket.get("quota_project_id") or "").strip()
+    pref_pid = (preferred_project_id or "").strip()
+    excl_pid = (exclude_project_id or "").strip()
+    cached_pid = str(bucket.get("quota_project_id") or "").strip()
     if (
         not force_refresh
-        and not preferred_project_id
-        and cur_pid
+        and not pref_pid
+        and cached_pid
+        and cached_pid != excl_pid
         and bool(bucket.get("colab_api_enabled", False))
     ):
-        return cur_pid
+        return cached_pid
 
-    # Single-flight per-account deduplication so concurrent calls never create duplicate projects.
+    # Per-(account, preferred, excluded) single-flight deduplication with isolated flight state.
+    flight_key = (aid, pref_pid, excl_pid)
     with _inflight_lock:
-        existing_ev = _inflight_events.get(aid)
-        if existing_ev is None:
-            my_ev = threading.Event()
-            _inflight_events[aid] = my_ev
-            _inflight_results.pop(aid, None)
+        flight = _inflight_flights.get(flight_key)
+        if flight is None:
+            flight = _Flight()
+            _inflight_flights[flight_key] = flight
             is_leader = True
         else:
-            my_ev = existing_ev
             is_leader = False
 
     if not is_leader:
-        my_ev.wait(timeout=60.0)
-        with _inflight_lock:
-            res_pid, res_err = _inflight_results.get(aid, (None, None))
+        done = flight.event.wait(timeout=150.0)
+        if not done:
+            raise QuotaProjectError("BOOTSTRAP_FAILED", "等待配额项目并发初始化超时，请重试")
+        res_pid = flight.result
+        res_err = flight.error
         if res_err is not None:
             raise res_err
         if res_pid:
             return res_pid
         pid_after, en_after = get_cached_quota_project(aid)
-        if pid_after and en_after:
+        if pid_after and en_after and pid_after != excl_pid:
             return pid_after
         raise QuotaProjectError("BOOTSTRAP_FAILED", "配额项目并发初始化未返回结果，请重试")
 
@@ -535,8 +620,8 @@ def ensure_quota_project(
     created_session = session_factory(creds) if session_factory else _make_gcp_session(creds)
     try:
         tried: set[str] = set()
-        if exclude_project_id.strip():
-            tried.add(exclude_project_id.strip())
+        if excl_pid:
+            tried.add(excl_pid)
         last_err = ""
 
         def _try_enable(pid: str) -> Optional[str]:
@@ -555,32 +640,40 @@ def ensure_quota_project(
                 sleep_fn=sleep_fn,
             )
             if ok:
-                _persist_quota_project(aid, clean_pid, True)
+                _persist_quota_project(resolved, clean_pid, True)
                 logger.info("Initialized free GCP Quota Project %s for %s", clean_pid, aid)
                 return clean_pid
             last_err = reason
             return None
 
-        if cur_pid:
-            hit = _try_enable(cur_pid)
+        if pref_pid:
+            hit = _try_enable(pref_pid)
             if hit:
-                with _inflight_lock:
-                    _inflight_results[aid] = (hit, None)
+                flight.result = hit
+                return hit
+            raise QuotaProjectError(
+                "BOOTSTRAP_FAILED",
+                f"指定的配额项目 {pref_pid} 启用 {COLAB_PUBLIC_API_SERVICE} 失败：{last_err or '项目不存在或无权访问'}",
+            )
+
+        if cached_pid:
+            hit = _try_enable(cached_pid)
+            if hit:
+                flight.result = hit
                 return hit
 
         candidates: list[str] = []
         try:
             candidates = _search_free_projects(created_session, crm, email=resolved_email)
         except QuotaProjectError as exc:
-            if exc.code in ("AUTH_ERROR", "TOS_NOT_ACCEPTED"):
+            if exc.code in ("AUTH_ERROR", "TOS_NOT_ACCEPTED", "TRANSPORT_ERROR"):
                 raise
             last_err = str(exc)
 
         for cand in candidates:
             hit = _try_enable(cand)
             if hit:
-                with _inflight_lock:
-                    _inflight_results[aid] = (hit, None)
+                flight.result = hit
                 return hit
 
         created_pid = _create_free_project(
@@ -592,8 +685,7 @@ def ensure_quota_project(
         )
         hit_new = _try_enable(created_pid)
         if hit_new:
-            with _inflight_lock:
-                _inflight_results[aid] = (hit_new, None)
+            flight.result = hit_new
             return hit_new
 
         raise QuotaProjectError(
@@ -601,8 +693,15 @@ def ensure_quota_project(
             f"已创建配额项目 {created_pid}，但启用 {COLAB_PUBLIC_API_SERVICE} 失败：{last_err}",
         )
     except Exception as exc:
-        with _inflight_lock:
-            _inflight_results[aid] = (None, exc)
+        if isinstance(exc, QuotaProjectError):
+            flight.error = QuotaProjectError(
+                exc.code,
+                str(exc),
+                status=exc.status,
+                tos_url=exc.tos_url,
+            )
+        else:
+            flight.error = QuotaProjectError("BOOTSTRAP_FAILED", str(exc))
         raise
     finally:
         try:
@@ -610,6 +709,14 @@ def ensure_quota_project(
                 created_session.close()
         except Exception:
             pass
+        try:
+            auth_req = getattr(created_session, "_auth_request", None)
+            auth_sess = getattr(auth_req, "session", None)
+            if auth_sess is not None and hasattr(auth_sess, "close"):
+                auth_sess.close()
+        except Exception:
+            pass
         with _inflight_lock:
-            _inflight_events.pop(aid, None)
-            my_ev.set()
+            if _inflight_flights.get(flight_key) is flight:
+                _inflight_flights.pop(flight_key, None)
+            flight.event.set()

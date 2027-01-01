@@ -157,10 +157,12 @@ def safe_extract_zip(
     zip_path: Path,
     dest_dir: Path,
     *,
+    max_bytes: Optional[int] = None,
     max_total_bytes: int = MAX_EXTRACTED_BYTES,
     max_entries: int = MAX_ZIP_ENTRIES,
 ) -> None:
     """Extract a ZIP archive while preventing Zip Slip, symlink escapes, and decompression bombs."""
+    limit_bytes = max_total_bytes if max_bytes is None else int(max_bytes)
     resolved_dest = dest_dir.resolve()
     resolved_dest.mkdir(parents=True, exist_ok=True)
     with zipfile.ZipFile(zip_path, "r") as zf:
@@ -177,8 +179,8 @@ def safe_extract_zip(
             if member.file_size < 0:
                 raise ValueError(f"安全校验拦截：压缩包条目大小异常 ({member.filename})")
             total_uncompressed += member.file_size
-            if total_uncompressed > max_total_bytes:
-                raise ValueError(f"安全校验拦截：解压总大小超出 {max_total_bytes // (1024 * 1024)} MiB 限制")
+            if total_uncompressed > limit_bytes:
+                raise ValueError(f"安全校验拦截：解压总大小超出 {max(1, limit_bytes // (1024 * 1024))} MiB 限制")
 
             member_path = (resolved_dest / member.filename).resolve()
             if resolved_dest != member_path and resolved_dest not in member_path.parents:
@@ -204,7 +206,7 @@ def safe_extract_zip(
                     if not chunk:
                         break
                     written_bytes += len(chunk)
-                    if written_bytes > max_total_bytes:
+                    if written_bytes > limit_bytes:
                         raise ValueError("安全校验拦截：解压实际写入字节超出限制")
                     dst_fh.write(chunk)
 
@@ -451,7 +453,7 @@ def check_for_updates(
                         "notes": str(rel.get("body") or "").strip()[:6000],
                         "download_url": dl_url if (cmp > 0 and trusted_dl) else "",
                         "sha256": sha256,
-                        "can_install": bool(cmp > 0 and trusted_dl),
+                        "can_install": bool(cmp > 0 and trusted_dl and bool(sha256)),
                     }
         except Exception as exc:
             fallback = _check_via_redirect(sess, repo_slug, current_ver, releases_url)
@@ -575,7 +577,7 @@ def _decorate_result(
         "notes": raw.get("notes") or "",
         "download_url": raw.get("download_url") if has_update else "",
         "sha256": raw.get("sha256") or "",
-        "can_install": bool(has_update and raw.get("can_install")),
+        "can_install": bool(has_update and raw.get("can_install") and bool(raw.get("sha256"))),
         "checked_at": raw.get("checked_at"),
         "repo_url": DEFAULT_REPO_URL,
         "cached": cached_flag,
@@ -662,50 +664,121 @@ def install_update(
                     else b""
                 )
 
-                skip_names = {".git", ".venv", "client_secret.json", "node_modules", "__pycache__"}
-                backed_up: list[tuple[str, bool]] = []
-                try:
-                    for item in extracted_root.iterdir():
-                        if item.name in skip_names:
+                preserve_names = frozenset(
+                    {
+                        ".git",
+                        ".venv",
+                        "client_secret.json",
+                        "node_modules",
+                        "__pycache__",
+                        ".pytest_cache",
+                        ".env",
+                    }
+                )
+
+                def _has_preserved_part(rel_path: Path) -> bool:
+                    return any(part in preserve_names for part in rel_path.parts)
+
+                def _sync_dir_contents(src_dir: Path, dst_dir: Path) -> None:
+                    """Copy src_dir into dst_dir and prune stale files absent from src_dir while preserving user data."""
+                    dst_dir.mkdir(parents=True, exist_ok=True)
+                    expected_files: set[Path] = set()
+                    expected_dirs: set[Path] = set()
+
+                    for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
+                        rel_root = Path(dirpath).relative_to(src_dir)
+                        dirnames[:] = [d for d in dirnames if d not in preserve_names]
+                        for d in dirnames:
+                            rel_d = rel_root / d
+                            expected_dirs.add(rel_d)
+                            (dst_dir / rel_d).mkdir(parents=True, exist_ok=True)
+                        for fn in filenames:
+                            if fn in preserve_names:
+                                continue
+                            rel_f = rel_root / fn
+                            expected_files.add(rel_f)
+                            target_f = dst_dir / rel_f
+                            target_f.parent.mkdir(parents=True, exist_ok=True)
+                            if target_f.is_dir() and not target_f.is_symlink():
+                                shutil.rmtree(target_f)
+                            shutil.copy2(Path(dirpath) / fn, target_f)
+
+                    for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
+                        rel_root = Path(dirpath).relative_to(dst_dir)
+                        if _has_preserved_part(rel_root):
                             continue
-                        dst = plugin_root / item.name
+                        for fn in filenames:
+                            if fn in preserve_names:
+                                continue
+                            rel_f = rel_root / fn
+                            if rel_f not in expected_files:
+                                try:
+                                    (dst_dir / rel_f).unlink(missing_ok=True)
+                                except OSError:
+                                    pass
+                        for d in dirnames:
+                            if d in preserve_names:
+                                continue
+                            rel_d = rel_root / d
+                            if rel_d not in expected_dirs:
+                                try:
+                                    (dst_dir / rel_d).rmdir()
+                                except OSError:
+                                    pass
+
+                # Collect sync targets; when release contains only ui/dist, sync ui/dist so ui/src stays intact.
+                sync_targets: list[Path] = []
+                for item in extracted_root.iterdir():
+                    if item.name in preserve_names:
+                        continue
+                    if (
+                        item.is_dir()
+                        and item.name == "ui"
+                        and (item / "dist").is_dir()
+                        and [c.name for c in item.iterdir() if c.name not in preserve_names] == ["dist"]
+                    ):
+                        sync_targets.append(Path("ui") / "dist")
+                    else:
+                        sync_targets.append(Path(item.name))
+
+                backed_up: list[tuple[Path, bool, bool]] = []
+                ignore_fn = shutil.ignore_patterns(*preserve_names)
+                try:
+                    for rel_target in sync_targets:
+                        src = extracted_root / rel_target
+                        dst = plugin_root / rel_target
+                        bak = backup_dir / rel_target
                         if dst.exists():
-                            bak = backup_dir / item.name
+                            bak.parent.mkdir(parents=True, exist_ok=True)
                             if dst.is_dir():
-                                shutil.copytree(
-                                    dst,
-                                    bak,
-                                    ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__"),
-                                )
+                                shutil.copytree(dst, bak, ignore=ignore_fn)
+                                backed_up.append((rel_target, True, True))
                             else:
                                 shutil.copy2(dst, bak)
-                            backed_up.append((item.name, True))
+                                backed_up.append((rel_target, True, False))
                         else:
-                            backed_up.append((item.name, False))
+                            backed_up.append((rel_target, False, src.is_dir()))
 
-                        if item.is_dir():
-                            shutil.copytree(
-                                item,
-                                dst,
-                                dirs_exist_ok=True,
-                                ignore=shutil.ignore_patterns(".git", ".venv", "node_modules", "__pycache__", "client_secret.json"),
-                            )
+                        if src.is_dir():
+                            _sync_dir_contents(src, dst)
                         else:
-                            shutil.copy2(item, dst)
+                            dst.parent.mkdir(parents=True, exist_ok=True)
+                            shutil.copy2(src, dst)
                 except Exception:
-                    # Roll back partial copy on failure
-                    for name, existed in reversed(backed_up):
-                        dst = plugin_root / name
-                        bak = backup_dir / name
+                    # Roll back partial update cleanly, pruning any newly added files too.
+                    for rel_target, existed, was_dir in reversed(backed_up):
+                        dst = plugin_root / rel_target
+                        bak = backup_dir / rel_target
                         try:
                             if not existed:
                                 if dst.is_dir():
                                     shutil.rmtree(dst, ignore_errors=True)
                                 elif dst.exists():
                                     dst.unlink(missing_ok=True)
-                            elif bak.is_dir():
-                                shutil.copytree(bak, dst, dirs_exist_ok=True)
+                            elif was_dir and bak.is_dir():
+                                _sync_dir_contents(bak, dst)
                             elif bak.is_file():
+                                dst.parent.mkdir(parents=True, exist_ok=True)
                                 shutil.copy2(bak, dst)
                         except Exception:
                             pass

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import posixpath
 import re
 import threading
 from datetime import datetime, timedelta, timezone
@@ -291,17 +292,21 @@ def execute_no_history(
         return []
 
     # Use underlying KernelWebSocketClient directly when available so store_history=False is honored.
-    ws_client = None
-    try:
-        kc = getattr(rt, "kernel_client", None)
-        mgr = getattr(kc, "_manager", None) if kc is not None else None
-        ws_client = getattr(mgr, "client", None) if mgr is not None else None
-    except Exception:
-        ws_client = None
-
-    if ws_client is None or not hasattr(ws_client, "execute"):
-        # Fallback for test fakes/mocks without full jupyter_kernel_client stack.
+    # Only fall back to rt.execute_code() for pure test fakes/mocks without a kernel_client attribute.
+    # Never swallow exceptions from a real ColabRuntime.kernel_client and silently downgrade to store_history=True.
+    has_kc_attr = hasattr(type(rt), "kernel_client") or "kernel_client" in getattr(
+        rt, "__dict__", {}
+    )
+    if not has_kc_attr:
         return list(rt.execute_code(code, timeout=timeout))
+
+    kc = rt.kernel_client
+    mgr = getattr(kc, "_manager", None) if kc is not None else None
+    ws_client = getattr(mgr, "client", None) if mgr is not None else None
+    if ws_client is None or not hasattr(ws_client, "execute"):
+        raise RuntimeError(
+            "Colab kernel_client 缺少底层 execute(store_history=False) 接口，已拒绝降级执行以防密钥写入远端历史记录"
+        )
 
     msg_id = ws_client.execute(code, silent=silent, store_history=False, allow_stdin=False)
     outputs: list[dict[str, Any]] = []
@@ -405,16 +410,21 @@ def build_colab_web_url(
 
 def normalize_remote_path(remote_path: str) -> str:
     p = (remote_path or "").strip().replace("\\", "/")
-    if not p or p in (".", "./", "/content", "/content/", "content", "content/"):
+    if not p or p in (".", "./"):
         return "content"
     if p.startswith("/"):
-        return p.lstrip("/").rstrip("/")
-    if p.startswith("./"):
-        p = p[2:]
-    p = p.rstrip("/")
-    if p == "content" or p.startswith("content/"):
-        return p
-    return f"content/{p}"
+        norm = posixpath.normpath("/" + p.lstrip("/"))
+    else:
+        if p.startswith("./"):
+            p = p[2:]
+        if p == "content" or p.startswith("content/"):
+            norm = posixpath.normpath("/" + p)
+        else:
+            norm = posixpath.normpath("/content/" + p)
+    cleaned = norm.lstrip("/")
+    if cleaned in ("", "."):
+        return ""
+    return cleaned
 
 
 def apply_proxy_info(s: SessionState, info: RuntimeProxyInfo) -> None:

@@ -44,7 +44,9 @@ from secrets_vault import merge_vault_env
 from settings import (
     get_account_settings,
     get_mutable_account_bucket,
+    lookup_endpoint_by_runtime_name,
     lookup_runtime_name,
+    normalize_account_id,
     record_runtime_name,
     resolve_account_id,
     update_settings,
@@ -56,7 +58,7 @@ logger = logging.getLogger("colabhub.engine.runtime")
 def fetch_jupyter_telemetry(
     proxy_url: str, proxy_token: str, timeout: float = 5.0
 ) -> dict[str, Any]:
-    """Fetch live Jupyter /api/status and /api/colab/resources without executing user code."""
+    """Fetch live Jupyter /api/status, /api/kernels, and /api/colab/resources without executing user code."""
     if not proxy_url or not proxy_token:
         return {}
     base = proxy_url.rstrip("/")
@@ -72,6 +74,25 @@ def fetch_jupyter_telemetry(
                 st_json = st.json()
                 if isinstance(st_json, dict):
                     out["jupyter_status"] = st_json
+        except Exception:
+            pass
+        try:
+            ks = sess.get(f"{base}/api/kernels", headers=headers, timeout=timeout)
+            if ks.ok:
+                k_json = ks.json()
+                if isinstance(k_json, list):
+                    out["kernels"] = k_json
+                    states = [
+                        str(k.get("execution_state") or "").strip().lower()
+                        for k in k_json
+                        if isinstance(k, dict) and k.get("execution_state")
+                    ]
+                    if "busy" in states:
+                        out["kernel_status"] = "busy"
+                    elif "starting" in states:
+                        out["kernel_status"] = "starting"
+                    elif states:
+                        out["kernel_status"] = states[0]
         except Exception:
             pass
         try:
@@ -216,12 +237,31 @@ class RuntimeManagerMixin:
         self, active_endpoints: set[str], account_id: Optional[str] = None
     ) -> None:
         try:
-            current_cache = (get_account_settings(self._load_settings(), account_id).get("runtime_specs_cache") or {})
+            s0 = self._load_settings()
+            accounts0 = s0.get("accounts")
+            has_accounts = isinstance(accounts0, dict) and len(accounts0) > 0
+            if has_accounts:
+                raw_aid = (account_id or "").strip()
+                if not raw_aid:
+                    return
+                resolved_aid = resolve_account_id(s0, raw_aid, strict=False)
+                if not resolved_aid:
+                    return
+            else:
+                resolved_aid = normalize_account_id(account_id) or None
+
+            current_cache = (get_account_settings(s0, resolved_aid).get("runtime_specs_cache") or {})
             if not isinstance(current_cache, dict) or not any(ep not in active_endpoints for ep in current_cache):
                 return
 
             def _mut(settings: dict[str, Any]) -> None:
-                bucket = get_mutable_account_bucket(settings, account_id)
+                accounts = settings.get("accounts")
+                if isinstance(accounts, dict) and accounts:
+                    if not resolved_aid or not isinstance(accounts.get(resolved_aid), dict):
+                        return
+                    bucket = accounts[resolved_aid]
+                else:
+                    bucket = settings
                 cache = bucket.get("runtime_specs_cache")
                 if isinstance(cache, dict) and cache:
                     bucket["runtime_specs_cache"] = {ep: val for ep, val in cache.items() if ep in active_endpoints}
@@ -287,6 +327,9 @@ class RuntimeManagerMixin:
             machine_shape=assignment.machine_shape.name,
         )
         store.add(s)
+        rn = str(getattr(assignment, "runtime_name", "") or "").strip()
+        if assignment.endpoint and rn:
+            record_runtime_name(assignment.endpoint, rn, account_id=account_id)
         return s
 
     def adopt_web_assignment(
@@ -358,8 +401,11 @@ class RuntimeManagerMixin:
             client, _ = self._require_client(account=account)
 
         variant, accel, shape = resolve_hardware(accelerator, high_mem=high_mem)
+        raw_name = name or ""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
+            raise ValueError("实例名称不能包含换行符或控制字符")
         session_name = (
-            (name or "").strip()
+            raw_name.strip()
             or f"{('cpu' if accel == Accelerator.NONE else accel.value.lower())}-{uuid.uuid4().hex[:5]}"
         )
 
@@ -370,12 +416,62 @@ class RuntimeManagerMixin:
             clean_workdir = f"/content/{clean_workdir.lstrip('./')}"
         clean_startup = (startup_code or "").strip()
 
-        # Snapshot existing endpoints so uncertain 503/SSL/Proxy timeouts reconcile instead of leaking an orphan VM.
+        # Snapshot existing endpoints and Public API runtime_names so uncertain timeouts reconcile safely
+        # without misclassifying an existing VM when switching between r-... and m-s-... identifiers.
         before_eps: Optional[set[str]] = None
+        before_runtime_names: set[str] = set()
         try:
-            before_eps = {str(a.endpoint) for a in client.list_assignments() if getattr(a, "endpoint", None)}
+            before_list = client.list_assignments()
+            before_eps = set()
+            for a in before_list:
+                ep_b = str(getattr(a, "endpoint", "") or "").strip()
+                rn_b = str(getattr(a, "runtime_name", "") or "").strip().lstrip("/")
+                if rn_b and not rn_b.startswith("runtimes/"):
+                    rn_b = f"runtimes/{rn_b}"
+                if ep_b:
+                    before_eps.add(ep_b)
+                    mapped_rn = lookup_runtime_name(ep_b, account_id=aid)
+                    if mapped_rn:
+                        before_runtime_names.add(mapped_rn)
+                    if ep_b.startswith("runtimes/"):
+                        before_runtime_names.add(ep_b)
+                        rev_ep = lookup_endpoint_by_runtime_name(ep_b, account_id=aid)
+                        if rev_ep:
+                            before_eps.add(rev_ep)
+                if rn_b:
+                    before_runtime_names.add(rn_b)
+                    before_eps.add(rn_b.removeprefix("runtimes/"))
+                    rev_ep = lookup_endpoint_by_runtime_name(rn_b, account_id=aid)
+                    if rev_ep:
+                        before_eps.add(rev_ep)
         except Exception:
             before_eps = None
+
+        def _was_present_before(a: Any) -> bool:
+            ep_a = str(getattr(a, "endpoint", "") or "").strip()
+            rn_a = str(getattr(a, "runtime_name", "") or "").strip().lstrip("/")
+            if rn_a and not rn_a.startswith("runtimes/"):
+                rn_a = f"runtimes/{rn_a}"
+            if ep_a and before_eps is not None and ep_a in before_eps:
+                return True
+            if rn_a and rn_a in before_runtime_names:
+                return True
+            if ep_a:
+                if ep_a.startswith("runtimes/") and ep_a in before_runtime_names:
+                    return True
+                if f"runtimes/{ep_a}" in before_runtime_names:
+                    return True
+                mapped_rn = lookup_runtime_name(ep_a, account_id=aid)
+                if mapped_rn and mapped_rn in before_runtime_names:
+                    return True
+                rev_ep = lookup_endpoint_by_runtime_name(ep_a, account_id=aid)
+                if rev_ep and before_eps is not None and rev_ep in before_eps:
+                    return True
+            if rn_a:
+                rev_ep = lookup_endpoint_by_runtime_name(rn_a, account_id=aid)
+                if rev_ep and before_eps is not None and rev_ep in before_eps:
+                    return True
+            return False
 
         adopted_from_reconcile: Optional[ListedAssignment] = None
         try:
@@ -387,16 +483,33 @@ class RuntimeManagerMixin:
             )
         except Exception as exc:
             msg_l = str(exc or "").lower()
-            is_uncertain = any(
-                k in msg_l
-                for k in ("timeout", "timed out", "connection", "eof", "reset", "ssl", "proxy", "502", "503", "504")
-            ) or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+            is_uncertain = (
+                getattr(exc, "grpc_code", None) != 8
+                and (
+                    any(
+                        k in msg_l
+                        for k in ("timeout", "timed out", "connection", "eof", "reset", "ssl", "proxy", "502", "503", "504")
+                    )
+                    or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+                )
+            )
             if before_eps is not None and is_uncertain:
                 try:
                     after = client.list_assignments()
-                    newly = [a for a in after if str(getattr(a, "endpoint", "")) not in before_eps]
+                    newly = [a for a in after if not _was_present_before(a)]
                     if newly:
-                        adopted_from_reconcile = newly[0]
+                        req_hw = hardware_label(accel.value)
+                        req_var_name = variant.name if hasattr(variant, "name") else str(variant)
+                        hw_matched = [
+                            a
+                            for a in newly
+                            if hardware_label(getattr(getattr(a, "accelerator", None), "value", "") or "") == req_hw
+                            and (
+                                getattr(getattr(a, "variant", None), "name", None) in (None, req_var_name)
+                                or req_hw != "CPU"
+                            )
+                        ]
+                        adopted_from_reconcile = hw_matched[0] if hw_matched else newly[0]
                         logger.warning(
                             "Reconciled timed-out assign() -> adopting cloud VM %s instead of leaking orphan",
                             adopted_from_reconcile.endpoint,
@@ -404,7 +517,20 @@ class RuntimeManagerMixin:
                 except Exception:
                     pass
             if adopted_from_reconcile is None:
-                raise RuntimeError(format_assignment_error(exc, accel)) from exc
+                err = RuntimeError(format_assignment_error(exc, accel))
+                exc_resp = getattr(exc, "response", None)
+                if exc_resp is not None:
+                    setattr(err, "response", exc_resp)
+                    sc = getattr(exc_resp, "status_code", None)
+                    if sc is not None:
+                        setattr(err, "status_code", sc)
+                if getattr(exc, "grpc_code", None) is not None:
+                    setattr(err, "grpc_code", getattr(exc, "grpc_code"))
+                raise err from exc
+
+        actual_variant = variant.value
+        actual_accel = accel.value
+        actual_shape = Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name
 
         if adopted_from_reconcile is not None:
             token = adopted_from_reconcile.runtime_proxy_info.token
@@ -412,6 +538,12 @@ class RuntimeManagerMixin:
             endpoint = adopted_from_reconcile.endpoint
             expires_at = adopted_from_reconcile.runtime_proxy_info.expires_at()
             rn = getattr(adopted_from_reconcile, "runtime_name", "") or ""
+            if getattr(adopted_from_reconcile, "variant", None) is not None:
+                actual_variant = adopted_from_reconcile.variant.name
+            if getattr(adopted_from_reconcile, "accelerator", None) is not None:
+                actual_accel = adopted_from_reconcile.accelerator.value
+            if getattr(adopted_from_reconcile, "machine_shape", None) is not None:
+                actual_shape = adopted_from_reconcile.machine_shape.name
         elif isinstance(res, PostAssignmentResponse):
             token = res.runtime_proxy_info.token
             url = res.runtime_proxy_info.url
@@ -438,9 +570,9 @@ class RuntimeManagerMixin:
             url=url,
             endpoint=endpoint,
             token_expires_at=expires_at,
-            variant=variant.value,
-            accelerator=accel.value,
-            machine_shape=(Shape.HIGH_RAM.name if shape == Shape.HIGH_RAM else Shape.STANDARD.name),
+            variant=actual_variant,
+            accelerator=actual_accel,
+            machine_shape=actual_shape,
         )
         store.add(s)
         self._set_active_session_name(s.name, account_id=aid)
@@ -702,10 +834,11 @@ class RuntimeManagerMixin:
         return s
 
     def resolve_endpoint_id(self, endpoint_or_name: str, account: str = "") -> str:
-        """Resolve a session name OR endpoint ID to the canonical Colab endpoint ID."""
+        """Resolve a session name, Public API runtime_name, OR endpoint ID to the canonical Colab endpoint ID."""
         target = (endpoint_or_name or "").strip()
         if not target:
             return ""
+        aid: Optional[str] = None
         try:
             aid = self._resolve_account_scope(account)
             local_sessions = self._state_store(aid).list()
@@ -716,6 +849,10 @@ class RuntimeManagerMixin:
                     return str(sess.endpoint)
         except Exception:
             pass
+        if target.startswith("runtimes/") or target.startswith("r-"):
+            mapped = lookup_endpoint_by_runtime_name(target, account_id=aid)
+            if mapped:
+                return mapped
         return target
 
     def stop_runtime(self, endpoint_or_name: str, account: str = "") -> str:
@@ -740,8 +877,12 @@ class RuntimeManagerMixin:
             matched_session = local_sessions[target]
             endpoint = matched_session.endpoint
         else:
+            if target.startswith("runtimes/") or target.startswith("r-"):
+                rev_ep = lookup_endpoint_by_runtime_name(target, account_id=aid)
+                if rev_ep:
+                    endpoint = rev_ep
             for sess in local_sessions.values():
-                if sess.endpoint == target:
+                if sess.endpoint == endpoint:
                     matched_session = sess
                     break
 

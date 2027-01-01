@@ -15,7 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
-import re
+import threading
 import time
 import uuid
 from datetime import datetime, timezone
@@ -24,6 +24,7 @@ from urllib.parse import urljoin
 
 import requests
 from google.oauth2.credentials import Credentials
+from pydantic import ValidationError
 
 from colab_cli.client import (
     ACCEPT_JSON_HEADER,
@@ -59,12 +60,14 @@ from quota_project import (
 )
 from settings import (
     collect_preferences,
-    get_account_settings,
     get_mutable_account_bucket,
     load_settings,
+    lookup_endpoint_by_runtime_name,
     lookup_runtime_name,
+    normalize_account_id,
     prune_runtime_name_map,
     record_runtime_name,
+    resolve_account_id,
     update_settings,
 )
 
@@ -76,13 +79,68 @@ _GRPC_TO_HTTP_STATUS: dict[int, int] = {
     5: 404,  # NOT_FOUND
     6: 409,  # ALREADY_EXISTS
     7: 403,  # PERMISSION_DENIED
-    8: 429,  # RESOURCE_EXHAUSTED
+    8: 503,  # RESOURCE_EXHAUSTED (capacity/stockout; distinct from HTTP 429 rate-limit)
     9: 412,  # FAILED_PRECONDITION (too many active runtimes)
     16: 401,  # UNAUTHENTICATED
 }
 
 _SPECS_CACHE_TTL_SEC = 600.0
+_specs_mem_cache_lock = threading.Lock()
 _specs_mem_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+def clear_specs_mem_cache(account_id: Optional[str] = None) -> None:
+    """Clear in-memory /v1beta/runtimespecs cache for a specific account or all accounts."""
+    with _specs_mem_cache_lock:
+        if account_id is None:
+            _specs_mem_cache.clear()
+            return
+        raw = (account_id or "").strip()
+        s = load_settings()
+        canonical = resolve_account_id(s, raw, strict=False) if raw else None
+        for key in {k for k in (canonical, normalize_account_id(raw)) if k}:
+            _specs_mem_cache.pop(key, None)
+
+
+def _normalize_runtime_dict(raw: Any) -> dict[str, Any]:
+    """Fill omitted ProtoJSON default fields so Runtime.model_validate() handles CPU/Standard runtimes cleanly."""
+    if not isinstance(raw, dict):
+        return {}
+    out = dict(raw)
+    spec_raw = out.get("runtimeSpec")
+    if spec_raw is None and isinstance(out.get("runtime_spec"), dict):
+        spec_raw = out.get("runtime_spec")
+    spec = dict(spec_raw) if isinstance(spec_raw, dict) else {}
+    raw_var = spec.get("variant")
+    if not raw_var or str(raw_var).strip() == "":
+        spec["variant"] = "VARIANT_CPU"
+    if spec.get("accelerator") is None:
+        spec["accelerator"] = ""
+    raw_shape = spec.get("shape")
+    if not raw_shape or str(raw_shape).strip() == "":
+        spec["shape"] = "SHAPE_STANDARD"
+    out["runtimeSpec"] = spec
+
+    conn_raw = out.get("connectionInfo")
+    if conn_raw is None and isinstance(out.get("connection_info"), dict):
+        conn_raw = out.get("connection_info")
+    if isinstance(conn_raw, dict):
+        conn = dict(conn_raw)
+        if conn.get("expireTime") is None and conn.get("expire_time") is None:
+            conn["expireTime"] = ""
+        out["connectionInfo"] = conn
+    return out
+
+
+def _normalize_list_runtimes_dict(raw: Any) -> dict[str, Any]:
+    """Normalize raw GET /v1beta/runtimes payload before ListRuntimesResponse.model_validate()."""
+    if not isinstance(raw, dict):
+        return {"runtimes": []}
+    out = dict(raw)
+    rts = out.get("runtimes")
+    if isinstance(rts, list):
+        out["runtimes"] = [_normalize_runtime_dict(r) for r in rts if isinstance(r, dict)]
+    return out
 
 
 def proxy_info_from_connection(conn: ConnectionInfo) -> RuntimeProxyInfo:
@@ -110,7 +168,8 @@ def map_public_runtime_spec(
     else:
         variant = AssignmentVariant.DEFAULT
     raw_acc = (spec.accelerator or "").strip().upper()
-    if raw_acc in ("", "NONE", "CPU", "ACCELERATOR_NONE"):
+    raw_acc = raw_acc.removeprefix("ACCELERATOR_").removeprefix("NVIDIA_")
+    if raw_acc in ("", "NONE", "CPU"):
         accelerator = Accelerator.NONE
     else:
         try:
@@ -154,6 +213,7 @@ def _parse_runtimespecs_payload(data: dict[str, Any]) -> list[dict[str, Any]]:
             continue
         variant = str(src.get("variant") or "").strip().upper()
         acc = str(src.get("accelerator") or "").strip().upper()
+        acc = acc.removeprefix("ACCELERATOR_").removeprefix("NVIDIA_")
         shape = str(src.get("shape") or "SHAPE_STANDARD").strip().upper()
         eligible = bool(entry.get("eligible", True))
         if not variant and not acc:
@@ -321,12 +381,20 @@ class DualEngineClient(Client):
                 time.sleep(delay)
         raise RuntimeError("Public API retries exhausted")
 
+    def _canonical_account_id(self) -> Optional[str]:
+        s = load_settings()
+        raw = (self._account_id or "").strip()
+        resolved = resolve_account_id(s, raw, strict=False)
+        if resolved:
+            return resolved
+        return normalize_account_id(raw) or None
+
     def get_runtime(self, runtime_name: str) -> Runtime:
         rn = normalize_runtime_name(runtime_name)
         if not rn:
             raise ValueError("runtime_name 不能为空")
         data = self._issue_public_request(f"/v1beta/{rn}", method="GET", timeout=15.0)
-        rt = Runtime.model_validate(data)
+        rt = Runtime.model_validate(_normalize_runtime_dict(data))
         ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
         if ep and rt.name:
             self._remember_runtime_name(ep, rt.name)
@@ -334,18 +402,28 @@ class DualEngineClient(Client):
 
     def list_runtime_specs(self, *, force_refresh: bool = False) -> list[dict[str, Any]]:
         """Query GET /v1beta/runtimespecs for account-level spec eligibility pre-checks."""
-        cache_key = str(self._account_id or "default")
+        canonical_aid = self._canonical_account_id()
+        cache_key = canonical_aid or "default"
         now = time.monotonic()
         if not force_refresh:
-            cached = _specs_mem_cache.get(cache_key)
-            if cached and (now - cached[0]) < _SPECS_CACHE_TTL_SEC:
-                return list(cached[1])
+            with _specs_mem_cache_lock:
+                cached = _specs_mem_cache.get(cache_key)
+                if cached and (now - cached[0]) < _SPECS_CACHE_TTL_SEC:
+                    return list(cached[1])
         data = self._issue_public_request("/v1beta/runtimespecs", method="GET", timeout=15.0)
         specs = _parse_runtimespecs_payload(data)
-        _specs_mem_cache[cache_key] = (now, specs)
+        with _specs_mem_cache_lock:
+            _specs_mem_cache[cache_key] = (now, specs)
         try:
             def _save_catalog(s: dict[str, Any]) -> None:
-                bucket = get_mutable_account_bucket(s, self._account_id)
+                accounts = s.get("accounts")
+                if isinstance(accounts, dict) and accounts:
+                    target = resolve_account_id(s, canonical_aid or "", strict=False)
+                    if not target or not isinstance(accounts.get(target), dict):
+                        return
+                    bucket = accounts[target]
+                else:
+                    bucket = get_mutable_account_bucket(s, canonical_aid)
                 bucket["runtime_specs_catalog"] = specs
 
             update_settings(_save_catalog)
@@ -354,7 +432,7 @@ class DualEngineClient(Client):
         return specs
 
     def is_spec_eligible(self, accelerator: str, *, high_mem: bool = False) -> Optional[bool]:
-        """Return True/False if `/v1beta/runtimespecs` knows eligibility, or None if unknown."""
+        """Return True/False if `/v1beta/runtimespecs` explicitly reports eligibility, or None if unknown."""
         if not self.should_use_public_api():
             return None
         try:
@@ -365,12 +443,13 @@ class DualEngineClient(Client):
         if not specs:
             return None
         hw = (accelerator or "CPU").strip().upper()
-        if hw == "NONE":
+        hw = hw.removeprefix("ACCELERATOR_").removeprefix("NVIDIA_")
+        if hw in ("", "NONE"):
             hw = "CPU"
         want_shape = "SHAPE_HIGHMEM" if high_mem else "SHAPE_STANDARD"
         matching_hw = [sp for sp in specs if sp.get("accelerator") == hw]
         if not matching_hw:
-            return False
+            return None
         exact = [sp for sp in matching_hw if sp.get("shape") == want_shape]
         if exact:
             return any(bool(sp.get("eligible", True)) for sp in exact)
@@ -382,7 +461,7 @@ class DualEngineClient(Client):
         if not ep or not rn:
             return
         self._runtime_names_local[ep] = rn
-        record_runtime_name(ep, rn, account_id=self._account_id)
+        record_runtime_name(ep, rn, account_id=self._canonical_account_id())
 
     def resolve_runtime_name(self, endpoint: str) -> Optional[str]:
         ep = (endpoint or "").strip()
@@ -392,11 +471,25 @@ class DualEngineClient(Client):
             return ep
         if ep in self._runtime_names_local:
             return self._runtime_names_local[ep]
-        return lookup_runtime_name(ep, account_id=self._account_id)
+        return lookup_runtime_name(ep, account_id=self._canonical_account_id())
 
-    def _list_assignments_public_v1beta(self) -> list[ListedAssignment]:
-        data = self._issue_public_request("/v1beta/runtimes", method="GET", timeout=15.0)
-        resp = ListRuntimesResponse.model_validate(data)
+    def _resolve_endpoint_from_runtime_name(self, runtime_name: str) -> Optional[str]:
+        rn = normalize_runtime_name(runtime_name)
+        if not rn:
+            return None
+        for ep, mapped_rn in self._runtime_names_local.items():
+            if normalize_runtime_name(mapped_rn) == rn and not ep.startswith("runtimes/"):
+                return ep
+        found = lookup_endpoint_by_runtime_name(rn, account_id=self._canonical_account_id())
+        if found and not found.startswith("runtimes/"):
+            return found
+        return None
+
+    def _list_assignments_public_v1beta(
+        self, *, timeout: float = 15.0
+    ) -> list[ListedAssignment]:
+        data = self._issue_public_request("/v1beta/runtimes", method="GET", timeout=timeout)
+        resp = ListRuntimesResponse.model_validate(_normalize_list_runtimes_dict(data))
         runtimes = resp.runtimes or []
         assignments: list[ListedAssignment] = []
         active_eps: set[str] = set()
@@ -416,15 +509,16 @@ class DualEngineClient(Client):
             # Attach runtime_name dynamically for callers inspecting dual-key metadata.
             object.__setattr__(la, "runtime_name", r.name)
             assignments.append(la)
-        prune_runtime_name_map(active_eps, account_id=self._account_id)
+        prune_runtime_name_map(active_eps, account_id=self._canonical_account_id())
         return assignments
 
     def list_assignments(self) -> list[ListedAssignment]:
         if not self.should_use_public_api():
             return self._list_assignments_tunnel()
+        req_to = float(getattr(self, "_active_list_timeout", 0.0) or 15.0)
         try:
-            return self._list_assignments_public_v1beta()
-        except (QuotaProjectError, ColabRequestError) as exc:
+            return self._list_assignments_public_v1beta(timeout=req_to)
+        except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
             if self.api_backend_mode == "auto":
                 logger.warning("Public API list_assignments failed in auto mode, falling back to tunnel: %s", exc)
                 return self._list_assignments_tunnel()
@@ -452,30 +546,50 @@ class DualEngineClient(Client):
             else PublicShape.SHAPE_STANDARD.value
         )
 
-        op_dict = self._call_with_public_retries(
-            lambda: self._issue_public_request(
-                "/v1beta/runtimes",
-                method="POST",
-                params={"runtimeId": runtime_id, "requestId": request_id},
-                json_body={
-                    "runtimeSpec": {
-                        "variant": pub_variant,
-                        "accelerator": pub_acc,
-                        "shape": pub_shape,
-                    }
-                },
-                timeout=45.0,
+        try:
+            op_dict = self._call_with_public_retries(
+                lambda: self._issue_public_request(
+                    "/v1beta/runtimes",
+                    method="POST",
+                    params={"runtimeId": runtime_id, "requestId": request_id},
+                    json_body={
+                        "runtimeSpec": {
+                            "variant": pub_variant,
+                            "accelerator": pub_acc,
+                            "shape": pub_shape,
+                        }
+                    },
+                    timeout=45.0,
+                )
             )
-        )
+        except ColabRequestError as exc:
+            if get_status_code(exc) == 409:
+                rt = self.get_runtime(f"runtimes/{runtime_id}")
+                ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
+                self._remember_runtime_name(ep, rt.name)
+                assign_obj = Assignment(
+                    endpoint=ep,
+                    runtimeProxyInfo=proxy_info_from_connection(rt.connection_info),
+                )
+                object.__setattr__(assign_obj, "runtime_name", rt.name)
+                return assign_obj
+            raise
         op = Operation.model_validate(op_dict)
 
         max_polls = max(1, int(os.getenv("COLAB_CLI_PUBLIC_WAIT_POLLS", "10")))
         polls = 0
         while not op.done:
+            op_name = (op.name or "").strip().lstrip("/")
+            if not op_name:
+                raise ColabRequestError(
+                    f"Colab Public API 返回未完成操作但缺少 operation.name (runtime_id={runtime_id})",
+                    request=None,
+                    response=None,
+                    response_body=op.model_dump_json(),
+                )
             if polls >= max_polls:
                 raise TimeoutError(f"等待 Colab Public API 创建操作超时 ({op.name})")
             polls += 1
-            op_name = (op.name or "").strip().lstrip("/")
             wait_path = f"/{op_name}:wait" if op_name.startswith(("v1/", "v1beta/")) else f"/v1/{op_name}:wait"
             op_dict = self._call_with_public_retries(
                 lambda wp=wait_path: self._issue_public_request(
@@ -500,16 +614,27 @@ class DualEngineClient(Client):
                 object.__setattr__(assign_obj, "runtime_name", rt.name)
                 return assign_obj
             fake_resp = requests.Response()
-            fake_resp.status_code = _GRPC_TO_HTTP_STATUS.get(code, 500)
+            if code == 8 and any(k in msg.lower() for k in ("rate limit", "too many requests")):
+                fake_resp.status_code = 429
+            else:
+                fake_resp.status_code = _GRPC_TO_HTTP_STATUS.get(code, 500)
             fake_resp.reason = msg
-            raise ColabRequestError(
+            fake_resp.headers["X-ColabHub-Grpc-Code"] = str(code)
+            err = ColabRequestError(
                 msg,
                 request=None,
                 response=fake_resp,
                 response_body=op.model_dump_json(),
             )
+            setattr(err, "grpc_code", code)
+            raise err
 
-        rt = Runtime.model_validate(op.response)
+        if isinstance(op.response, dict) and (
+            op.response.get("connectionInfo") or op.response.get("connection_info")
+        ):
+            rt = Runtime.model_validate(_normalize_runtime_dict(op.response))
+        else:
+            rt = self.get_runtime(f"runtimes/{runtime_id}")
         mapped_variant, mapped_acc, _ = map_public_runtime_spec(rt.runtime_spec)
         ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
         if rt.name:
@@ -538,24 +663,38 @@ class DualEngineClient(Client):
             return self._assign_public_v1beta(
                 notebook_hash, variant=variant, accelerator=accelerator, shape=shape
             )
-        except QuotaProjectError as exc:
+        except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
             if self.api_backend_mode == "auto":
-                logger.warning("Public API assign failed (%s) in auto mode, falling back to tunnel", exc.code)
+                logger.warning("Public API assign failed in auto mode, falling back to tunnel: %s", exc)
                 return super().assign(
                     notebook_hash, variant=variant, accelerator=accelerator, shape=shape
                 )
             raise
 
     def unassign(self, endpoint: str, runtime_name: str = "") -> Any:
+        ep_clean = (endpoint or "").strip()
+        last_public_exc: Optional[Exception] = None
         if self.should_use_public_api():
-            rn = normalize_runtime_name(runtime_name) or self.resolve_runtime_name(endpoint)
+            rn = normalize_runtime_name(runtime_name) or self.resolve_runtime_name(ep_clean)
             if not rn:
                 try:
                     self._list_assignments_public_v1beta()
-                    rn = self.resolve_runtime_name(endpoint)
+                    rn = self.resolve_runtime_name(ep_clean)
+                except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
+                    if self.api_backend_mode != "auto":
+                        raise
+                    last_public_exc = exc
+                    logger.warning(
+                        "Public API list_assignments during unassign failed in auto mode (%s), falling back to tunnel",
+                        exc,
+                    )
+                    rn = None
                 except Exception:
                     rn = None
-            if rn:
+            if not rn:
+                if self.api_backend_mode == "public":
+                    return {}
+            else:
                 try:
                     return self._issue_public_request(
                         f"/v1beta/{rn}",
@@ -563,10 +702,26 @@ class DualEngineClient(Client):
                         params={"allowMissing": "true"},
                         timeout=15.0,
                     )
-                except ColabRequestError as exc:
-                    if get_status_code(exc) == 404:
+                except (QuotaProjectError, ColabRequestError, ValidationError, ValueError) as exc:
+                    if isinstance(exc, ColabRequestError) and get_status_code(exc) == 404:
                         return {}
                     if self.api_backend_mode != "auto":
                         raise
-                    logger.warning("Public API DELETE %s failed in auto mode, falling back to tunnel", rn)
-        return super().unassign(endpoint)
+                    last_public_exc = exc
+                    logger.warning(
+                        "Public API DELETE %s failed in auto mode (%s), falling back to tunnel",
+                        rn,
+                        exc,
+                    )
+
+        tunnel_ep = ep_clean
+        if tunnel_ep.startswith("runtimes/"):
+            resolved_ep = self._resolve_endpoint_from_runtime_name(tunnel_ep)
+            if not resolved_ep:
+                if last_public_exc is not None:
+                    raise last_public_exc
+                raise ValueError(
+                    f"无法将 Public API runtime_name '{tunnel_ep}' 映射为 Tunnel endpoint ID"
+                )
+            tunnel_ep = resolved_ep
+        return super().unassign(tunnel_ep)

@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import contextlib
+import fcntl
 import hashlib
 import json
 import logging
 import os
 import re
-import sys
 import threading
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterator, Optional, TypeVar
@@ -24,6 +23,7 @@ DEFAULT_DATA_DIR = Path.home() / ".gemini" / "antigravity" / "plugin_data" / "co
 
 _data_dir: Path = DEFAULT_DATA_DIR
 _settings_lock = threading.RLock()
+_thread_file_locks = threading.local()
 
 T = TypeVar("T")
 
@@ -126,47 +126,40 @@ def account_sessions_path(account_id: Optional[str]) -> Path:
 
 @contextlib.contextmanager
 def file_lock(lock_path: Path) -> Iterator[None]:
-    """Cross-platform inter-process exclusive file lock (POSIX flock / Windows msvcrt)."""
+    """Re-entrancy-safe macOS inter-process exclusive file lock via fcntl.flock."""
     lock_path.parent.mkdir(parents=True, exist_ok=True)
+    key = os.path.realpath(str(lock_path))
+    counts: dict[str, int] = getattr(_thread_file_locks, "counts", None)
+    if counts is None:
+        counts = {}
+        _thread_file_locks.counts = counts
+
+    if counts.get(key, 0) > 0:
+        counts[key] += 1
+        try:
+            yield
+        finally:
+            counts[key] -= 1
+            if counts[key] <= 0:
+                counts.pop(key, None)
+        return
+
     fh = open(lock_path, "a+b")
     locked = False
     try:
-        if sys.platform == "win32":
-            import msvcrt
-
-            fh.seek(0, os.SEEK_END)
-            if fh.tell() == 0:
-                fh.write(b"0")
-                fh.flush()
-            deadline = time.monotonic() + 5.0
-            while True:
-                try:
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
-                    locked = True
-                    break
-                except OSError:
-                    if time.monotonic() >= deadline:
-                        break
-                    time.sleep(0.02)
-        else:
-            import fcntl
-
-            fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
-            locked = True
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        locked = True
+        counts[key] = 1
         yield
     finally:
         if locked:
+            rem = counts.get(key, 1) - 1
+            if rem <= 0:
+                counts.pop(key, None)
+            else:
+                counts[key] = rem
             try:
-                if sys.platform == "win32":
-                    import msvcrt
-
-                    fh.seek(0)
-                    msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
-                else:
-                    import fcntl
-
-                    fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+                fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
             except OSError:
                 pass
         try:
@@ -176,38 +169,35 @@ def file_lock(lock_path: Path) -> Iterator[None]:
 
 
 def atomic_write_json(path: Path, payload: Any, *, mode: int = 0o600) -> None:
-    """Atomically write JSON via a sibling temp file + os.replace with restrictive permissions."""
+    """Atomically write JSON via a sibling temp file created with restrictive permissions + os.replace."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp_name = f".{path.name}.{os.getpid()}.{threading.get_ident()}.tmp"
     tmp_path = path.parent / tmp_name
     serialized = json.dumps(payload, indent=2, ensure_ascii=False)
+    file_mode = mode if mode else 0o600
     try:
-        with open(tmp_path, "w", encoding="utf-8") as fh:
-            if os.name != "nt" and mode:
-                try:
-                    os.chmod(tmp_path, mode)
-                except OSError:
-                    pass
+        fd = os.open(
+            str(tmp_path),
+            os.O_WRONLY | os.O_CREAT | os.O_TRUNC,
+            file_mode,
+        )
+        try:
+            try:
+                os.fchmod(fd, file_mode)
+            except OSError:
+                pass
+            fh = os.fdopen(fd, "w", encoding="utf-8")
+        except Exception:
+            os.close(fd)
+            raise
+        with fh:
             fh.write(serialized)
             fh.flush()
             try:
                 os.fsync(fh.fileno())
             except OSError:
                 pass
-        # Windows os.replace can briefly hit PermissionError (WinError 5/32) against concurrent readers.
-        last_err: Optional[OSError] = None
-        for attempt in range(6):
-            try:
-                os.replace(tmp_path, path)
-                last_err = None
-                break
-            except PermissionError as exc:
-                last_err = exc
-                if sys.platform != "win32" or attempt == 5:
-                    raise
-                time.sleep(0.025 * (attempt + 1))
-        if last_err is not None:
-            raise last_err
+        os.replace(tmp_path, path)
     except Exception:
         try:
             if tmp_path.exists():
@@ -391,10 +381,14 @@ def get_account_settings(
     settings: dict[str, Any], account_id: Optional[str] = None
 ) -> dict[str, Any]:
     """Return a dict containing account-scoped fields for reading (with legacy top-level fallback)."""
-    aid = normalize_account_id(account_id) or get_active_account_id(settings)
     accounts = settings.get("accounts")
-    if aid and isinstance(accounts, dict) and isinstance(accounts.get(aid), dict):
-        return accounts[aid]
+    raw = (account_id or "").strip()
+    if isinstance(accounts, dict) and accounts:
+        aid = resolve_account_id(settings, raw, strict=False) if raw else get_active_account_id(settings)
+        if aid and isinstance(accounts.get(aid), dict):
+            return accounts[aid]
+        if raw:
+            return {}
     return settings
 
 
@@ -402,10 +396,42 @@ def get_mutable_account_bucket(
     settings: dict[str, Any], account_id: Optional[str] = None
 ) -> dict[str, Any]:
     """Return the mutable dict for writing account-scoped fields (creates bucket if accounts exist)."""
+    raw = (account_id or "").strip()
+    accounts = settings.get("accounts")
+    if isinstance(accounts, dict) and accounts:
+        aid = resolve_account_id(settings, raw, strict=False) if raw else get_active_account_id(settings)
+        if aid and isinstance(accounts.get(aid), dict):
+            return accounts[aid]
     aid = normalize_account_id(account_id) or get_active_account_id(settings)
     if aid:
         return ensure_account_entry(settings, aid)
     return settings
+
+
+def normalize_hhmm(value: str) -> Optional[str]:
+    """Normalize an H:MM or HH:MM 24-hour clock string to canonical HH:MM, or return None if invalid."""
+    m = re.fullmatch(r"(\d{1,2}):(\d{2})", str(value or "").strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if not (0 <= hh <= 23 and 0 <= mm <= 59):
+        return None
+    return f"{hh:02d}:{mm:02d}"
+
+
+def has_any_balance_floor(settings: dict[str, Any]) -> bool:
+    """Return True if top-level settings or any registered account has balance_floor_cu > 0."""
+    def _pos(val: Any) -> bool:
+        return isinstance(val, (int, float)) and not isinstance(val, bool) and float(val) > 0.0
+
+    if _pos(settings.get("balance_floor_cu")):
+        return True
+    accounts = settings.get("accounts")
+    if isinstance(accounts, dict):
+        for entry in accounts.values():
+            if isinstance(entry, dict) and _pos(entry.get("balance_floor_cu")):
+                return True
+    return False
 
 
 def parse_iso_timestamp(ts: Optional[str]) -> Optional[datetime]:
@@ -442,7 +468,7 @@ def collect_proxy_config(settings: dict[str, Any]) -> dict[str, Any]:
     }
 
 
-def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
+def collect_preferences(settings: dict[str, Any], account_id: str = "") -> dict[str, Any]:
     raw_poll = settings.get("poll_interval_seconds")
     poll_sec = (
         int(raw_poll)
@@ -491,16 +517,24 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
     else:
         sniper_interval_sec = DEFAULT_SNIPER_INTERVAL_SEC
 
-    raw_bal_floor = settings.get("balance_floor_cu")
+    acct_cfg = get_account_settings(settings, account_id or None)
+    if isinstance(acct_cfg, dict) and "balance_floor_cu" in acct_cfg:
+        raw_bal_floor = acct_cfg.get("balance_floor_cu")
+    else:
+        raw_bal_floor = settings.get("balance_floor_cu")
     balance_floor_cu = (
         round(float(raw_bal_floor), 2)
-        if isinstance(raw_bal_floor, (int, float)) and 0.0 <= float(raw_bal_floor) <= MAX_COST_LIMIT_CU
+        if isinstance(raw_bal_floor, (int, float))
+        and not isinstance(raw_bal_floor, bool)
+        and 0.0 <= float(raw_bal_floor) <= MAX_COST_LIMIT_CU
         else 0.0
     )
     raw_spend_cap = settings.get("default_spending_cap_cu")
     default_spending_cap_cu = (
         round(float(raw_spend_cap), 2)
-        if isinstance(raw_spend_cap, (int, float)) and 0.0 <= float(raw_spend_cap) <= MAX_COST_LIMIT_CU
+        if isinstance(raw_spend_cap, (int, float))
+        and not isinstance(raw_spend_cap, bool)
+        and 0.0 <= float(raw_spend_cap) <= MAX_COST_LIMIT_CU
         else 0.0
     )
 
@@ -509,8 +543,8 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
     raw_backend = str(settings.get("api_backend") or "auto").strip().lower()
     api_backend = raw_backend if raw_backend in ALLOWED_API_BACKENDS else "auto"
 
-    raw_locale = str(settings.get("ui_locale") or "zh").strip().lower()
-    ui_locale = raw_locale if raw_locale in ALLOWED_UI_LOCALES else "zh"
+    raw_locale = str(settings.get("ui_locale") or "").strip().lower()
+    ui_locale = raw_locale if raw_locale in ALLOWED_UI_LOCALES else ""
 
     raw_rsync_mb = settings.get("rsync_threshold_mb")
     rsync_threshold_mb = (
@@ -519,12 +553,8 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
         else DEFAULT_RSYNC_THRESHOLD_MB
     )
 
-    quiet_start = str(settings.get("quiet_hours_start") or DEFAULT_QUIET_HOURS_START).strip()
-    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", quiet_start):
-        quiet_start = DEFAULT_QUIET_HOURS_START
-    quiet_end = str(settings.get("quiet_hours_end") or DEFAULT_QUIET_HOURS_END).strip()
-    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", quiet_end):
-        quiet_end = DEFAULT_QUIET_HOURS_END
+    quiet_start = normalize_hhmm(str(settings.get("quiet_hours_start") or "")) or DEFAULT_QUIET_HOURS_START
+    quiet_end = normalize_hhmm(str(settings.get("quiet_hours_end") or "")) or DEFAULT_QUIET_HOURS_END
 
     return {
         "poll_interval_seconds": poll_sec,
@@ -567,7 +597,14 @@ def record_runtime_name(
         rn = f"runtimes/{rn}"
     try:
         def _mut(s: dict[str, Any]) -> None:
-            bucket = get_mutable_account_bucket(s, account_id)
+            accounts = s.get("accounts")
+            if isinstance(accounts, dict) and accounts:
+                resolved = resolve_account_id(s, (account_id or "").strip(), strict=False)
+                if not resolved or not isinstance(accounts.get(resolved), dict):
+                    return
+                bucket = accounts[resolved]
+            else:
+                bucket = get_mutable_account_bucket(s, account_id)
             rmap = dict(bucket.get("runtime_names_map") or {})
             if rmap.get(ep) == rn:
                 return
@@ -604,17 +641,72 @@ def lookup_runtime_name(
     return None
 
 
+def lookup_endpoint_by_runtime_name(
+    runtime_name: str, *, account_id: Optional[str] = None
+) -> Optional[str]:
+    """Reverse-lookup persisted canonical endpoint ID (`m-s-...`) from a Public API runtime_name."""
+    clean = (runtime_name or "").strip().lstrip("/")
+    if not clean:
+        return None
+    rn = clean if clean.startswith("runtimes/") else f"runtimes/{clean}"
+    try:
+        s = load_settings()
+        if account_id is not None and str(account_id).strip():
+            buckets = [get_account_settings(s, account_id)]
+        else:
+            buckets = [get_account_settings(s, None)]
+            accounts = s.get("accounts")
+            if isinstance(accounts, dict):
+                for entry in accounts.values():
+                    if isinstance(entry, dict) and entry not in buckets:
+                        buckets.append(entry)
+        for bucket in buckets:
+            rmap = bucket.get("runtime_names_map")
+            if not isinstance(rmap, dict):
+                continue
+            for ep, val in rmap.items():
+                if not isinstance(val, str) or not isinstance(ep, str):
+                    continue
+                norm_val = val.strip().lstrip("/")
+                if norm_val and not norm_val.startswith("runtimes/"):
+                    norm_val = f"runtimes/{norm_val}"
+                if norm_val == rn and ep.strip():
+                    return ep.strip()
+    except Exception:
+        pass
+    return None
+
+
 def prune_runtime_name_map(
     active_endpoints: set[str], account_id: Optional[str] = None
 ) -> None:
-    """Prune stale endpoint -> runtime_name entries that are no longer active."""
+    """Prune stale endpoint -> runtime_name entries for a resolved canonical account."""
     try:
-        cur = get_account_settings(load_settings(), account_id).get("runtime_names_map")
+        s0 = load_settings()
+        accounts0 = s0.get("accounts")
+        has_accounts = isinstance(accounts0, dict) and len(accounts0) > 0
+        if has_accounts:
+            raw_aid = (account_id or "").strip()
+            if not raw_aid:
+                return
+            resolved_aid = resolve_account_id(s0, raw_aid, strict=False)
+            if not resolved_aid:
+                return
+        else:
+            resolved_aid = normalize_account_id(account_id) or None
+
+        cur = get_account_settings(s0, resolved_aid).get("runtime_names_map")
         if not isinstance(cur, dict) or not any(ep not in active_endpoints for ep in cur):
             return
 
         def _mut(s: dict[str, Any]) -> None:
-            bucket = get_mutable_account_bucket(s, account_id)
+            accounts = s.get("accounts")
+            if isinstance(accounts, dict) and accounts:
+                if not resolved_aid or not isinstance(accounts.get(resolved_aid), dict):
+                    return
+                bucket = accounts[resolved_aid]
+            else:
+                bucket = s
             rmap = bucket.get("runtime_names_map")
             if isinstance(rmap, dict):
                 bucket["runtime_names_map"] = {

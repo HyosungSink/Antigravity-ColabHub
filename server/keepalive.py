@@ -12,10 +12,12 @@ Continues running in the MCP Server background even after the MCP App panel clos
 
 from __future__ import annotations
 
+import contextlib
 import inspect
 import json
 import logging
 import os
+import sys
 import threading
 import time
 import uuid
@@ -33,6 +35,8 @@ from proxy_tunnel import open_rfc6455_websocket, resolve_effective_proxy
 from settings import (
     collect_preferences,
     collect_proxy_config,
+    get_data_dir,
+    has_any_balance_floor,
     list_registered_accounts,
     load_settings,
     log_file_path,
@@ -176,7 +180,7 @@ def touch_kernel_via_websocket(
             except ValueError:
                 continue
             parent_id = (msg.get("parent_header") or {}).get("msg_id")
-            mtype = msg.get("msg_type")
+            mtype = msg.get("msg_type") or (msg.get("header") or {}).get("msg_type")
             if parent_id == msg_id and mtype in ("execute_reply", "kernel_info_reply"):
                 status = (msg.get("content") or {}).get("status") or "ok"
                 return {"ok": True, "mode": mode, "status": status}
@@ -296,10 +300,25 @@ def ping_runtime_keepalive(
         elif not ws_ok:
             err_msg = f"ws:{ws_result.get('error') or 'failed'}" if ws_result else "ws_failed"
 
+        kernel_status: Optional[str] = None
+        if kernels:
+            states = [
+                str(k.get("execution_state") or "").strip().lower()
+                for k in kernels
+                if isinstance(k, dict) and k.get("execution_state")
+            ]
+            if "busy" in states:
+                kernel_status = "busy"
+            elif "starting" in states:
+                kernel_status = "starting"
+            elif states:
+                kernel_status = states[0]
+
         res_dict: dict[str, Any] = {
             "ok": overall_ok,
             "endpoint": endpoint,
             "kernels": len(kernels),
+            "kernel_status": kernel_status,
             "ws": ws_result,
             "jupyter_status": jupyter_status,
             "resources": resources,
@@ -318,6 +337,56 @@ def ping_runtime_keepalive(
                 close_fn()
             except Exception:
                 pass
+
+
+def _has_urgent_watchdog_pending(
+    *,
+    settings_data: Optional[dict[str, Any]] = None,
+    hook_urgent: bool = False,
+) -> bool:
+    """Detect armed 60s pre-shutdown warnings or imminent deadlines across in-process and shared state."""
+    if hook_urgent:
+        return True
+    now = time.time()
+    try:
+        rt_path = get_data_dir() / "watchdog_runtime.json"
+        if rt_path.is_file():
+            raw = json.loads(rt_path.read_text(encoding="utf-8"))
+            if isinstance(raw, dict):
+                for key in ("pending_warnings", "pending_shutdowns"):
+                    pw = raw.get(key)
+                    if isinstance(pw, (dict, list)) and len(pw) > 0:
+                        return True
+    except Exception:
+        pass
+    try:
+        srv_mod = sys.modules.get("server")
+        wd_mgr = getattr(srv_mod, "watchdog_manager", None) if srv_mod is not None else None
+        if wd_mgr is not None:
+            if hasattr(wd_mgr, "has_urgent_pending") and wd_mgr.has_urgent_pending():
+                return True
+            if hasattr(wd_mgr, "next_urgent_sleep_seconds"):
+                nxt = wd_mgr.next_urgent_sleep_seconds()
+                if isinstance(nxt, (int, float)) and 0 < float(nxt) <= 60.0:
+                    return True
+            with getattr(wd_mgr, "_lock", contextlib.nullcontext()):
+                if getattr(wd_mgr, "_pending_warnings", None):
+                    return True
+    except Exception:
+        pass
+    try:
+        s = settings_data if isinstance(settings_data, dict) else load_settings()
+        pols = s.get("watchdog_policies")
+        if isinstance(pols, dict):
+            for pol in pols.values():
+                if not isinstance(pol, dict) or not pol.get("enabled"):
+                    continue
+                dl = float(pol.get("deadline_epoch") or 0.0)
+                if dl > 0 and (dl - now) <= 120.0:
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 class KeepAliveManager:
@@ -342,10 +411,10 @@ class KeepAliveManager:
         self._active_runtimes = 0
         self._recent_events: list[dict[str, Any]] = []
         self._telemetry_cache: dict[str, dict[str, Any]] = {}
-        self._cost_breaker_hook: Optional[Callable[[str, Any, list[Any]], None]] = None
+        self._cost_breaker_hook: Optional[Callable[[str, Any, list[Any]], Any]] = None
 
     def set_cost_breaker_hook(
-        self, hook: Optional[Callable[[str, Any, list[Any]], None]]
+        self, hook: Optional[Callable[[str, Any, list[Any]], Any]]
     ) -> None:
         """Register callback invoked per account during sweeps to enforce Spending Cap / Balance Floor."""
         with self._lock:
@@ -384,12 +453,14 @@ class KeepAliveManager:
         while not self._stop_event.is_set():
             keep_on = self.is_enabled()
             has_cost_guard = False
+            s_now: dict[str, Any] = {}
             try:
                 s_now = load_settings()
                 prefs_now = collect_preferences(s_now)
                 pols_now = s_now.get("watchdog_policies") or {}
                 has_cost_guard = bool(
-                    float(prefs_now.get("balance_floor_cu") or 0.0) > 0
+                    has_any_balance_floor(s_now)
+                    or bool(prefs_now.get("quiet_hours_enabled", False))
                     or float(prefs_now.get("default_spending_cap_cu") or 0.0) > 0
                     or (isinstance(pols_now, dict) and any(
                         isinstance(v, dict) and v.get("enabled") for v in pols_now.values()
@@ -398,6 +469,7 @@ class KeepAliveManager:
             except Exception:
                 has_cost_guard = False
 
+            sweep_urgent = False
             if keep_on or has_cost_guard:
                 # If standalone detached daemon is already alive & fresh, skip duplicate timer sweeps
                 daemon_active = False
@@ -409,10 +481,19 @@ class KeepAliveManager:
                     daemon_active = False
                 if not daemon_active:
                     try:
-                        self.run_sweep(reason="timer" if keep_on else "watchdog", skip_keepalive=not keep_on)
+                        res = self.run_sweep(
+                            reason="timer" if keep_on else "watchdog",
+                            skip_keepalive=not keep_on,
+                        )
+                        sweep_urgent = bool(res.get("urgent_pending"))
                     except Exception as exc:
                         logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
-            if self._stop_event.wait(float(self._interval)):
+
+            urgent = _has_urgent_watchdog_pending(
+                settings_data=s_now, hook_urgent=sweep_urgent
+            )
+            sleep_sec = min(15.0, float(self._interval)) if urgent else float(self._interval)
+            if self._stop_event.wait(sleep_sec):
                 break
 
     def get_cached_telemetry(self, endpoint: str) -> Optional[dict[str, Any]]:
@@ -442,11 +523,13 @@ class KeepAliveManager:
         total_runtimes = 0
         touched: list[dict[str, Any]] = []
         errors: list[str] = []
+        urgent_pending = False
+        is_scoped = bool((account or "").strip())
 
         try:
             settings = load_settings()
             accounts = list_registered_accounts(settings)
-            if account.strip():
+            if is_scoped:
                 resolved_aid = resolve_account_id(settings, account.strip(), strict=True)
                 accounts = [a for a in accounts if a["id"] == resolved_aid]
 
@@ -478,6 +561,7 @@ class KeepAliveManager:
                                 with self._lock:
                                     self._telemetry_cache[a.endpoint] = {
                                         "jupyter_status": res.get("jupyter_status"),
+                                        "kernel_status": res.get("kernel_status"),
                                         "resources": res.get("resources"),
                                         "last_activity": res.get("last_activity"),
                                         "ws": res.get("ws"),
@@ -489,9 +573,14 @@ class KeepAliveManager:
                             else:
                                 errors.append(f"{a.endpoint}: {res.get('error')}")
                     hook = self._cost_breaker_hook
-                    if hook is not None and assignments:
+                    if hook is not None:
                         try:
-                            hook(aid, creds, assignments)
+                            hook_res = hook(aid, creds, assignments)
+                            if hook_res is True or (
+                                isinstance(hook_res, dict)
+                                and (hook_res.get("urgent") or hook_res.get("pending_shutdowns"))
+                            ):
+                                urgent_pending = True
                         except Exception as h_exc:
                             logger.debug("Watchdog cost breaker hook error for %s: %s", aid, h_exc)
                 except Exception as exc:
@@ -500,7 +589,8 @@ class KeepAliveManager:
             with self._lock:
                 self._runs += 1
                 self._last_run_at = now_iso
-                self._active_runtimes = total_runtimes
+                if not is_scoped:
+                    self._active_runtimes = total_runtimes
                 self._last_error = "; ".join(errors[:3]) if errors else ""
                 if not errors:
                     self._last_ok_at = datetime.now(timezone.utc).isoformat()
@@ -519,6 +609,7 @@ class KeepAliveManager:
                 "reason": reason,
                 "touched": touched,
                 "errors": errors,
+                "urgent_pending": urgent_pending,
                 **self.get_status(),
             }
         finally:

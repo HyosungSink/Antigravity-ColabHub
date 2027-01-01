@@ -7,6 +7,8 @@ All HTTP/OAuth requests automatically route through ColabHub's zero-dependency n
 
 from __future__ import annotations
 
+from collections import OrderedDict
+import contextlib
 import json
 import logging
 import os
@@ -16,7 +18,7 @@ import time
 import uuid
 from importlib import resources
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Iterator, Optional
 from urllib.parse import urljoin
 
 import keyring
@@ -71,7 +73,7 @@ _pending_flow: Optional[InstalledAppFlow] = None
 _pending_label: str = ""
 _email_cache: dict[str, str] = {}
 _session_pool_lock = threading.Lock()
-_session_pool: dict[str, tuple[str, AuthorizedSession]] = {}
+_session_pool: OrderedDict[str, tuple[str, AuthorizedSession, Optional[int]]] = OrderedDict()
 
 __all__ = [
     "Client",
@@ -257,11 +259,14 @@ def _try_migrate_legacy_account() -> tuple[Optional[Credentials], Optional[str],
 
     if not creds.valid:
         if creds.expired and creds.refresh_token:
+            req = _refresh_request()
             try:
-                creds.refresh(_refresh_request())
+                creds.refresh(req)
             except Exception as exc:
                 logger.warning("Legacy token refresh failed: %s", exc)
                 return None, f"授权已过期，请重新登录 ({exc})", None
+            finally:
+                _safe_close_session(getattr(req, "session", None))
         else:
             return None, "授权无效，请重新登录 Google Colab", None
 
@@ -364,20 +369,33 @@ def _pool_key(creds: Any, account_id: Optional[str] = None) -> str:
     return f"cred:{_creds_fingerprint(creds)[:32]}:{tid}"
 
 
+def _live_thread_ids() -> set[int]:
+    return {t.ident for t in threading.enumerate() if t.ident is not None}
+
+
 def invalidate_session_pool(account_id: Optional[str] = None) -> None:
-    """Drop and close cached Keep-Alive AuthorizedSession(s) so the next request opens a clean TLS/proxy tunnel."""
+    """Drop cached Keep-Alive AuthorizedSession(s) without forcibly closing sessions owned by live threads."""
     to_close: list[Any] = []
+    live_tids = _live_thread_ids()
     with _session_pool_lock:
         if account_id is None:
-            to_close.extend(s for _, s in _session_pool.values())
-            _session_pool.clear()
+            for k in list(_session_pool.keys()):
+                _, sess, tid = _session_pool.pop(k)
+                if tid is None or tid not in live_tids:
+                    to_close.append(sess)
         else:
             aid = normalize_account_id(account_id)
             prefix = f"acct:{aid}:"
             for k in list(_session_pool.keys()):
-                if k == aid or k == f"acct:{aid}" or k.startswith(prefix):
-                    _, sess = _session_pool.pop(k)
-                    to_close.append(sess)
+                if (
+                    k == aid
+                    or k == f"acct:{aid}"
+                    or k.startswith(prefix)
+                    or k.startswith("cred:")
+                ):
+                    _, sess, tid = _session_pool.pop(k)
+                    if tid is None or tid not in live_tids:
+                        to_close.append(sess)
     for sess in to_close:
         _safe_close_session(sess)
 
@@ -389,34 +407,49 @@ def _get_or_create_session(
     force_new: bool = False,
 ) -> AuthorizedSession:
     key = _pool_key(creds, account_id)
+    cur_tid = threading.get_ident()
     fp = _creds_fingerprint(creds)
     proxies = get_requests_proxies()
     eff = resolve_effective_proxy(collect_proxy_config(load_settings()))
     proxy_sig = f"{proxies.get('https', '')}|{eff['mode']}|{eff['proxy_url']}|{eff['bypass']}"
     full_fp = f"{fp}|{proxy_sig}"
-    old_session = None
+    to_close: list[Any] = []
     with _session_pool_lock:
         if not force_new:
             cached = _session_pool.get(key)
             if cached is not None and cached[0] == full_fp:
+                _session_pool.move_to_end(key)
                 return cached[1]
-        prev = _session_pool.get(key)
-        if prev is not None:
-            old_session = prev[1]
+        if key in _session_pool:
+            # Pop old entry for this live thread; let GC close it when no in-flight request holds a ref.
+            _session_pool.pop(key, None)
         if len(_session_pool) >= 48:
-            oldest_k = next(iter(_session_pool))
-            _, evicted = _session_pool.pop(oldest_k)
-            if old_session is None:
-                old_session = evicted
-            else:
-                _safe_close_session(evicted)
-        session = AuthorizedSession(creds)
+            live_tids = _live_thread_ids()
+            for k in list(_session_pool.keys()):
+                _, csess, ctid = _session_pool[k]
+                if ctid is None or ctid not in live_tids:
+                    _session_pool.pop(k, None)
+                    to_close.append(csess)
+            while len(_session_pool) >= 48:
+                _, (_, ev_sess, ev_tid) = _session_pool.popitem(last=False)
+                if ev_tid is None or ev_tid not in live_tids:
+                    to_close.append(ev_sess)
+
+        refresh_sess = requests.Session()
+        refresh_sess.trust_env = False
+        if proxies:
+            refresh_sess.proxies.update(proxies)
+        session = AuthorizedSession(
+            creds, auth_request=Request(session=refresh_sess)
+        )
+        session._auth_request_session = refresh_sess
         session.trust_env = False
         if proxies:
             session.proxies.update(proxies)
-        _session_pool[key] = (full_fp, session)
-    if old_session is not None:
-        _safe_close_session(old_session)
+        _session_pool[key] = (full_fp, session, cur_tid)
+        _session_pool.move_to_end(key)
+    for sess in to_close:
+        _safe_close_session(sess)
     return session
 
 
@@ -550,6 +583,36 @@ def fetch_raw_ccu_info(
     raise RuntimeError("连接 Google Colab 超时 (Timeout)")
 
 
+@contextlib.contextmanager
+def _scoped_session_timeout(session: Any, timeout: float) -> Iterator[None]:
+    """Temporarily ensure session.request enforces a bounded timeout for read-only retries."""
+    orig_request = getattr(session, "request", None)
+    if not callable(orig_request):
+        yield
+        return
+
+    def _wrapped_request(method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
+        cur_to = kwargs.get("timeout")
+        if cur_to is None:
+            kwargs["timeout"] = timeout
+        elif isinstance(cur_to, (int, float)) and float(cur_to) > timeout:
+            kwargs["timeout"] = timeout
+        return orig_request(method, url, *args, **kwargs)
+
+    try:
+        setattr(session, "request", _wrapped_request)
+    except Exception:
+        yield
+        return
+    try:
+        yield
+    finally:
+        try:
+            setattr(session, "request", orig_request)
+        except Exception:
+            pass
+
+
 def list_assignments_with_retry(
     client: Client,
     *,
@@ -569,12 +632,17 @@ def list_assignments_with_retry(
     while True:
         rem_budget = max(2.0, deadline - time.monotonic())
         req_timeout = min(10.0, rem_budget)
-        sess_obj = getattr(cur_client, "_session", None)
-        orig_default = getattr(sess_obj, "_DEFAULT_TIMEOUT", None) if sess_obj is not None else None
+        sess_obj = getattr(cur_client, "session", None)
+        has_pub_timeout = hasattr(cur_client, "_list_assignments_public_v1beta")
+        prev_list_to = getattr(cur_client, "_active_list_timeout", None)
         try:
-            if sess_obj is not None and hasattr(sess_obj, "_DEFAULT_TIMEOUT"):
-                sess_obj._DEFAULT_TIMEOUT = req_timeout
-            return cur_client.list_assignments()
+            if has_pub_timeout:
+                try:
+                    setattr(cur_client, "_active_list_timeout", req_timeout)
+                except Exception:
+                    pass
+            with _scoped_session_timeout(sess_obj, req_timeout):
+                return cur_client.list_assignments()
         except Exception as exc:
             is_retryable, is_timeout = _is_transient_transport_error(exc)
             if not is_retryable or attempt >= retries_allowed:
@@ -593,14 +661,23 @@ def list_assignments_with_retry(
                     creds, account_id=account_id, force_new=True
                 )
                 cur_client = DualEngineClient(
-                    Prod(), fresh_sess, creds=creds, account_id=account_id
+                    Prod(),
+                    fresh_sess,
+                    creds=creds,
+                    account_id=account_id,
+                    api_backend=getattr(cur_client, "_api_backend_override", None),
+                    quota_project_fn=getattr(cur_client, "_quota_project_fn", None),
                 )
             elif account_id:
                 invalidate_session_pool(account_id)
         finally:
-            if sess_obj is not None and orig_default is not None:
+            if has_pub_timeout:
                 try:
-                    sess_obj._DEFAULT_TIMEOUT = orig_default
+                    if prev_list_to is None:
+                        if hasattr(cur_client, "_active_list_timeout"):
+                            delattr(cur_client, "_active_list_timeout")
+                    else:
+                        setattr(cur_client, "_active_list_timeout", prev_list_to)
                 except Exception:
                     pass
 
@@ -750,31 +827,80 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
     """Sign out the specified account (or active account if omitted)."""
     global _pending_flow, _pending_label
 
-    def _mutate(settings: dict[str, Any]) -> tuple[Optional[str], Optional[str]]:
+    def _mutate(settings: dict[str, Any]) -> tuple[Optional[str], Optional[str], str]:
         accounts = settings.get("accounts")
         if not isinstance(accounts, dict) or not accounts:
             settings["active_account"] = None
             settings["legacy_account_migrated"] = True
-            return None, None
+            return None, None, ""
         target_id = resolve_account_id(settings, account, strict=bool((account or "").strip()))
         if not target_id:
-            return None, get_active_account_id(settings)
-        accounts.pop(target_id, None)
+            return None, get_active_account_id(settings), ""
+        removed_entry = accounts.pop(target_id, None)
+        removed_email = normalize_account_id(
+            (removed_entry.get("email") if isinstance(removed_entry, dict) else "") or target_id
+        )
+        wd_pols = settings.get("watchdog_policies")
+        if isinstance(wd_pols, dict):
+            stale_eps = [
+                ep
+                for ep, pol in wd_pols.items()
+                if isinstance(pol, dict) and normalize_account_id(pol.get("account_id")) == target_id
+            ]
+            for ep in stale_eps:
+                wd_pols.pop(ep, None)
         settings["legacy_account_migrated"] = True
         if normalize_account_id(settings.get("active_account")) == target_id:
             next_id = next(iter(accounts.keys()), None)
             settings["active_account"] = next_id
         else:
             next_id = get_active_account_id(settings)
-        return target_id, next_id
+        return target_id, next_id, removed_email
 
-    _, (removed_id, next_active) = update_settings(_mutate)
+    _, (removed_id, next_active, removed_email) = update_settings(_mutate)
     if removed_id:
         with _get_account_lock(removed_id):
             _delete_account_token(removed_id)
             invalidate_session_pool(removed_id)
+        try:
+            from public_api import clear_specs_mem_cache
+
+            clear_specs_mem_cache(removed_id)
+        except Exception:
+            pass
+        try:
+            sess_path = account_sessions_path(removed_id)
+            if sess_path.exists():
+                sess_path.unlink()
+        except OSError as exc:
+            logger.debug("Failed removing sessions file for %s: %s", removed_id, exc)
+        with _auth_lock:
+            drop_vals = {x for x in (removed_id, removed_email) if x}
+            for ck in [
+                k
+                for k, v in _email_cache.items()
+                if k == removed_id or normalize_account_id(v) in drop_vals
+            ]:
+                _email_cache.pop(ck, None)
+        try:
+            from gpu_leases import GpuLeaseManager
+
+            lease_mgr = GpuLeaseManager()
+            for ep, entry in lease_mgr.list_leases().items():
+                if isinstance(entry, dict) and normalize_account_id(entry.get("account_id")) == removed_id:
+                    lease_mgr.clear_endpoint(ep)
+        except Exception as exc:
+            logger.debug("Skipped cleaning gpu_leases for %s: %s", removed_id, exc)
     else:
         invalidate_session_pool(None)
+        try:
+            from public_api import clear_specs_mem_cache
+
+            clear_specs_mem_cache(None)
+        except Exception:
+            pass
+        with _auth_lock:
+            _email_cache.clear()
         for svc, uname in (
             (KEYRING_SERVICE_NAME, KEYRING_USERNAME),
             (LEGACY_MONITOR_KEYRING_SERVICE, KEYRING_USERNAME),
