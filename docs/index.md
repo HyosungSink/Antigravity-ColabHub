@@ -58,8 +58,8 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
   </a>
   <a class="doc-card" href="/Antigravity-ColabHub/features/gpu-sniper">
     <span class="doc-card-kicker">Resource Allocation</span>
-    <span class="doc-card-title">进阶抢卡队列 (GPU Sniper)</span>
-    <p class="doc-card-desc">最低显存验收（拒收降级 40GB A100）、多卡优先级回退、防重复开卡对账、预约定时与 429 指数退避。</p>
+    <span class="doc-card-title">路线 1 网页抢卡与后台队列</span>
+    <p class="doc-card-desc">浏览器原生高权重抢卡 + 127.0.0.1 Webhook/伴生扩展自动接管，叠加显存验收、回退队列与 429 指数退避。</p>
   </a>
   <a class="doc-card" href="/Antigravity-ColabHub/features/ssh-and-ports">
     <span class="doc-card-kicker">Remote Connectivity</span>
@@ -83,8 +83,8 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
   </a>
   <a class="doc-card" href="/Antigravity-ColabHub/reference/mcp-tools">
     <span class="doc-card-kicker">API Reference</span>
-    <span class="doc-card-title">MCP 工具完整参考 (37 Tools)</span>
-    <p class="doc-card-desc">31 个 Agent+App 工具与 6 个严格 UI-only 边界工具的完整函数签名、参数表与返回语义。</p>
+    <span class="doc-card-title">MCP 工具完整参考 (38 Tools)</span>
+    <p class="doc-card-desc">32 个 Agent+App 工具与 6 个严格 UI-only 边界工具的完整函数签名、参数表与返回语义。</p>
   </a>
 </div>
 
@@ -97,7 +97,7 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 | 账号、费率与监控 | `colab_client.py`, `pricing.py`, `specs.py` | `get_colab_status`, `colab_accounts_switch`, `inspect_colab_runtime` | [原生面板导览](/guide/dashboard) |
 | 看门狗、熔断与账单 | `watchdog.py`, `cu_ledger.py` | `colab_watchdog`, `colab_cu_ledger`, `set_billing_day` | [看门狗与 CU 账单](/features/watchdog-and-cost) |
 | 脱钩长任务遥测 | `detached_jobs.py` | `colab_job_start`, `colab_job_logs`, `colab_job_stop` | [脱钩长任务](/features/detached-jobs) |
-| 抢卡队列 | `sniper.py` | `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | [进阶抢卡队列](/features/gpu-sniper) |
+| 抢卡队列与网页接管 | `web_sniper_bridge.py`, `sniper.py` | `colab_web_sniper`, `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | [网页抢卡与队列](/features/gpu-sniper) |
 | SSH 与端口转发 | `ssh_bridge.py`, `ssh_tunnel.py` | `colab_ssh_config`, `colab_port_forward` | [SSH 与端口转发](/features/ssh-and-ports) |
 | 代理引擎与探活 | `proxy_tunnel.py`, `proxy_detect.py` | `app_proxy` (UI-only) | [6 级免 TUN 代理](/features/proxy-engine) |
 | 保活、守护与热重载 | `keepalive.py`, `daemon.py`, `supervisor.py` | `colab_runtime_keepalive`, `colab_daemon`, `app_updater` | [守护与零重启](/features/keepalive-and-daemon) |

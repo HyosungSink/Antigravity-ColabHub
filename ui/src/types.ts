@@ -334,8 +334,61 @@ export interface SniperAcquiredRuntime {
   hardware: string;
   shape: string;
   account_id: string;
+  account_label?: string;
+  vram_gb?: number | null;
+  gpu_name?: string | null;
+  region?: string | null;
+  source?: string;
+  watchdog_applied?: boolean;
+  vram_warning?: string;
   web_url: string;
   acquired_at: string;
+}
+
+export interface WebSniperInfo {
+  watching: boolean;
+  bridge_running: boolean;
+  bridge_port: number;
+  bridge_url: string;
+  webhook_url: string;
+  bridge_token: string;
+  bridge_token_masked: string;
+  extension_dir: string;
+  extension_connected: boolean;
+  extension_state: string;
+  extension_message: string;
+  extension_attempt: number;
+  extension_target: string;
+  extension_tab_url: string;
+  extension_version: string;
+  extension_last_seen_at: string;
+  account_id: string;
+  account_label: string;
+  targets_queue: Array<{
+    priority: number;
+    accelerator: string;
+    variant: string;
+    high_mem: boolean;
+    shape: string;
+  }>;
+  min_vram_gb: number;
+  auto_reject_low_vram: boolean;
+  vram_rejections: number;
+  poll_interval: number;
+  extension_interval: number;
+  scheduled_start_at: string;
+  has_init_script: boolean;
+  watchdog_preset: Record<string, unknown>;
+  checks: number;
+  webhook_hits: number;
+  last_webhook_at: string;
+  last_webhook_summary: string;
+  paused_human: boolean;
+  paused_reason: string;
+  status_text: string;
+  last_error: string;
+  adopted_runtime: SniperAcquiredRuntime | null;
+  logs: SniperLogEntry[];
 }
 
 export interface SniperInfo {
@@ -519,6 +572,7 @@ export interface Snapshot {
   detached_jobs?: DetachedJobItem[];
   ssh?: SshStatusInfo;
   sniper?: SniperInfo;
+  web_sniper?: WebSniperInfo;
   proxy?: ProxyStateInfo;
   console_history?: ConsoleHistoryEntry[];
   update?: UpdateInfo;
@@ -625,6 +679,7 @@ export interface AppState {
 
   // Keep-alive & Sniper interactive states
   keepAliveBusy: boolean;
+  sniperMode: "web" | "cli";
   sniperBusy: boolean;
   sniperHwDraft: string;
   sniperHighMemDraft: boolean;
@@ -634,6 +689,14 @@ export interface AppState {
   sniperMinVramDraft: number;
   sniperStartAtDraft: string;
   sniperInitScriptDraft: string;
+  webSniperBusy: boolean;
+  webSniperAutoRejectDraft: boolean;
+  webSniperWdMaxMinDraft: number;
+  webSniperWdIdleMinDraft: number;
+  webSniperWdSpendCapDraft: number;
+  webSniperKeepPathsDraft: string;
+  webSniperKeepLocalDraft: string;
+  webSniperShowBridgeToken: boolean;
 
   authUrl: string | null;
   authBusy: boolean;

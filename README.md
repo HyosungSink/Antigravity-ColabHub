@@ -29,8 +29,9 @@
 4. **脱钩后台长任务 + 0-Token 遥测 + 直连控制台与 Drive FUSE 原地自愈**
    - 突破 180s MCP 工具超时限制：VM 内脱钩运行长时间训练/微调，`colab_job_logs` 零 LLM Token 解析 `tqdm`/Epoch/Loss/Auto-ETA，面板实时绘制 SVG Loss 曲线并高亮报错行。
    - 内置流式代码控制台、云端文件浏览器、`.ipynb` 逐 Cell 跑完写回、官方协议挂载 Google Drive，以及不丢 GPU 显存的 **Drive FUSE 原地自愈**（`mount_colab_drive(action="heal")`）。
-5. **进阶排队抢卡队列（GPU Sniper）**
-   - 支持指定账号与 `H100 / A100 / G4 / L4 / T4 / V5E1 / V6E1 / CPU`、**最低显存验收（防 A100 40G 降级）**、**多规格优先级回退队列**、**超时防重复开卡对账**、**定时预约开抢**、**抢后自动执行初始化脚本**及 HTTP 429 指数退避。
+5. **路线 1 网页抢卡自动接管 + 后台 CLI 抢卡队列**
+   - **路线 1（推荐 · 最高权重）**：内置 `127.0.0.1` 持久化鉴权回环桥接与轻量 Chrome MV3 伴生扩展（`extension/`），同时兼容手动网页连接与 `colab-gpu-grabber` 自定义 Webhook；网页抢到卡的瞬间自动执行 `_adopt_assignment()`、内存注入密钥、真实显存验收、部署 Watchdog 并运行初始化脚本（新增 `colab_web_sniper`）。
+   - **后台 CLI 抢卡**：支持多账号轮询、`H100 / A100 / G4 / L4 / T4 / V5E1 / V6E1 / CPU`、最低显存验收、多规格优先级回退队列、超时防重复开卡对账、定时预约与 HTTP 429 指数退避。
 6. **ControlMaster 免 TUN SSH 与本地端口转发**
    - 自动生成多账号 OpenSSH `ProxyCommand` 配置与 Ed25519 密钥，支持 VS Code / Cursor / Antigravity Remote-SSH 直连；单连接多路复用一键转发 TensorBoard、Gradio、vLLM、ComfyUI 到本机端口。
 7. **脱离 IDE 独立守护进程 + 零重启 MCP 热重载 + 四重门禁热更新**
@@ -54,14 +55,14 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 
 ---
 
-## 内置 MCP 工具一览（31 个 Agent 工具 + 6 个仅面板 App 工具）
+## 内置 MCP 工具一览（32 个 Agent 工具 + 6 个仅面板 App 工具）
 
 | 分类 | 工具名 | 说明 |
 | :--- | :--- | :--- |
 | **面板与账单** | `open_colabhub`, `get_colab_status`, `colab_accounts_switch`, `set_billing_day`, `colab_cu_ledger` | 打开原生面板、多账号状态与切号、计费日校准、持久化 CU 账单与 14 天趋势 |
 | **看门狗与守护** | `colab_watchdog`, `colab_runtime_keepalive`, `colab_daemon` | 云端自毁看门狗/续期/成本硬熔断/Keep Plan、4 分钟静默保活、独立后台守护进程 |
 | **脱钩长任务** | `colab_job_start`, `colab_job_logs`, `colab_job_stop` | 启动脱钩长训练、0-Token 解析 tqdm/Loss/Auto-ETA/报错行、终止后台任务 |
-| **进阶抢卡** | `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | 显存验收、多卡回退队列、防重复开卡、定时预约与初始化脚本抢卡 |
+| **抢卡与网页接管** | `colab_web_sniper`, `colab_sniper_start`, `colab_sniper_status`, `colab_sniper_stop` | 路线 1 网页抢卡自动接管（Webhook + 伴生 Chrome 扩展）、显存验收与后台回退队列 |
 | **SSH 与端口** | `colab_ssh_config`, `colab_port_forward` | 生成免 TUN OpenSSH 配置、ControlMaster 多路复用本地端口转发 |
 | **直接执行** | `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages` | 免 VS Code 云端运行 Python / Bash / `.ipynb` 及安装依赖 |
 | **文件与云盘** | `mount_colab_drive`, `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file` | 官方协议挂载与 **Drive FUSE 原地自愈**、云端文件与整目录同步 |

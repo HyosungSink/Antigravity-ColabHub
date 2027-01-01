@@ -1,6 +1,6 @@
-# MCP 工具完整参考（37 Tools）
+# MCP 工具完整参考（38 Tools）
 
-Antigravity-ColabHub 通过 `colabhub_hub` MCP 服务共暴露 **37 个工具**（31 个 `["model", "app"]` 工具可供 AI Agent 与面板共同调用，6 个 `["app"]` 工具严格仅限原生面板使用以隔离凭据与高危操作）。
+Antigravity-ColabHub 通过 `colabhub_hub` MCP 服务共暴露 **38 个工具**（32 个 `["model", "app"]` 工具可供 AI Agent 与面板共同调用，6 个 `["app"]` 工具严格仅限原生面板使用以隔离凭据与高危操作）。
 
 ::: info 命名空间规则
 在 Antigravity 内部，所有工具自动带上插件前缀 `colabhub_hub_<tool_name>`（最长 36 字符，严格满足 ≤ 64 字符规范）。下文列出工具注册名与完整参数签名。
@@ -96,7 +96,20 @@ Antigravity-ColabHub 通过 `colabhub_hub` MCP 服务共暴露 **37 个工具**�
 
 ---
 
-## 四、进阶抢卡队列（3 个）
+## 四、抢卡队列：路线 1 网页接管与后台 CLI 抢卡（4 个）
+
+### `colab_web_sniper` <span class="api-badge api-badge-agent">Agent + App</span>
+<div class="api-sig">colab_web_sniper(action="status", accelerator="A100", fallback_accelerators="", high_mem=False, min_vram_gb=0.0, auto_reject_low_vram=False, poll_interval=8, extension_interval=30, account="", session_name="", start_at="", init_script="", max_runtime_minutes=None, idle_stop_minutes=None, spending_cap_cu=None, keep_paths="", keep_local_dir="")</div>
+
+路线 1 网页端抢卡与本地 `127.0.0.1` 鉴权 Webhook / Chrome MV3 伴生扩展桥接工具。走真实浏览器 Colab Web 原生分配权重，抢到后自动执行 `_adopt_assignment()`、内存注入密钥、真实显存验收、部署云端 Watchdog 并运行 `init_script`。
+
+| 参数 | 类型 | 默认值 | 说明 |
+| :--- | :--- | :--- | :--- |
+| `action` | `"status" \| "start" \| "stop" \| "adopt_now" \| "resume" \| "rotate_token"` | `"status"` | 查看桥接/Webhook 状态、启动接管监听、停止、立即接管当前网页实例、人工验证后恢复、轮换本地 Token |
+| `accelerator` / `fallback_accelerators` | `str` | `"A100"` / `""` | 同步给伴生扩展的目标卡型与顺位队列（如 `H100` + `"G4,A100"`） |
+| `min_vram_gb` / `auto_reject_low_vram` | `float` / `bool` | `0.0` / `False` | 接管后显存验收阈值；仅当显式开启 `auto_reject_low_vram=True` 时自动释放降级卡继续等待 |
+| `max_runtime_minutes` / `idle_stop_minutes` / `spending_cap_cu` | `int \| float \| None` | `None` | 接管后自动部署到该实例的云端看门狗与消费上限策略 |
+| `init_script` | `str` | `""` | 接管并通过显存验收后自动以脱钩后台任务执行的初始化脚本 |
 
 ### `colab_sniper_start` <span class="api-badge api-badge-agent">Agent + App</span>
 <div class="api-sig">colab_sniper_start(accelerator, high_mem=False, interval=30, account="", session_name="", fallback_accelerators="", min_vram_gb=0.0, accounts="", start_at="", init_script="")</div>

@@ -80,6 +80,7 @@ export const state: AppState = {
   proxyTestOk: null,
 
   keepAliveBusy: false,
+  sniperMode: "web",
   sniperBusy: false,
   sniperHwDraft: "L4",
   sniperHighMemDraft: false,
@@ -89,6 +90,14 @@ export const state: AppState = {
   sniperMinVramDraft: 0,
   sniperStartAtDraft: "",
   sniperInitScriptDraft: "",
+  webSniperBusy: false,
+  webSniperAutoRejectDraft: false,
+  webSniperWdMaxMinDraft: 0,
+  webSniperWdIdleMinDraft: 0,
+  webSniperWdSpendCapDraft: 0,
+  webSniperKeepPathsDraft: "",
+  webSniperKeepLocalDraft: "",
+  webSniperShowBridgeToken: false,
 
   authUrl: null,
   authBusy: false,

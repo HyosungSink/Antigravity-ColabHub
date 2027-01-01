@@ -98,7 +98,9 @@ function syncPolling() {
 }
 
 function syncSniperPolling() {
-  const running = Boolean(state.currentSnapshot?.sniper?.running);
+  const running =
+    Boolean(state.currentSnapshot?.sniper?.running) ||
+    Boolean(state.currentSnapshot?.web_sniper?.watching);
   if (running && state.sniperPollTimer === null) {
     state.sniperPollTimer = window.setInterval(() => {
       void pollSniperStatus();
@@ -111,23 +113,57 @@ function syncSniperPolling() {
 
 async function pollSniperStatus() {
   try {
-    const res = await app.callServerTool({
-      name: "colab_sniper_status",
-      arguments: {},
-    });
-    const sc: any = res.structuredContent;
-    if (sc?.sniper && state.currentSnapshot) {
-      const wasRunning = Boolean(state.currentSnapshot.sniper?.running);
-      state.currentSnapshot.sniper = sc.sniper;
-      syncSniperPolling();
-      if (wasRunning && !sc.sniper.running && sc.sniper.acquired_runtime) {
-        showToast(`抢卡成功：${sc.sniper.acquired_runtime.hardware} (${sc.sniper.acquired_runtime.session})`, "success");
-        void refreshNow(false);
-        return;
+    const snap = state.currentSnapshot;
+    if (!snap) return;
+    let shouldRender = false;
+
+    if (snap.sniper?.running) {
+      const res = await app.callServerTool({
+        name: "colab_sniper_status",
+        arguments: {},
+      });
+      const sc: any = res.structuredContent;
+      if (sc?.sniper && state.currentSnapshot) {
+        const wasRunning = Boolean(state.currentSnapshot.sniper?.running);
+        state.currentSnapshot.sniper = sc.sniper;
+        if (wasRunning && !sc.sniper.running && sc.sniper.acquired_runtime) {
+          showToast(
+            `抢卡成功：${sc.sniper.acquired_runtime.hardware} (${sc.sniper.acquired_runtime.session})`,
+            "success"
+          );
+          syncSniperPolling();
+          void refreshNow(false);
+          return;
+        }
+        shouldRender = true;
       }
-      if (!isUserTyping() && state.activeTab === "sniper") {
-        render();
+    }
+
+    if (snap.web_sniper?.watching) {
+      const wres = await app.callServerTool({
+        name: "colab_web_sniper",
+        arguments: { action: "status" },
+      });
+      const wsc: any = wres.structuredContent;
+      if (wsc?.web_sniper && state.currentSnapshot) {
+        const wasWatching = Boolean(state.currentSnapshot.web_sniper?.watching);
+        state.currentSnapshot.web_sniper = wsc.web_sniper;
+        if (wasWatching && !wsc.web_sniper.watching && wsc.web_sniper.adopted_runtime) {
+          showToast(
+            `网页抢卡已自动接管：${wsc.web_sniper.adopted_runtime.hardware} (${wsc.web_sniper.adopted_runtime.session})`,
+            "success"
+          );
+          syncSniperPolling();
+          void refreshNow(false);
+          return;
+        }
+        shouldRender = true;
       }
+    }
+
+    syncSniperPolling();
+    if (shouldRender && !isUserTyping() && state.activeTab === "sniper") {
+      render();
     }
   } catch {
     // ignore transient poll errors
@@ -805,6 +841,57 @@ async function handleStopSniper() {
     showToast(`停止抢卡失败: ${err?.message || err}`, "error");
   } finally {
     state.sniperBusy = false;
+    render();
+  }
+}
+
+async function handleWebSniperAction(
+  action: "start" | "stop" | "adopt_now" | "resume" | "rotate_token"
+) {
+  if (state.webSniperBusy) return;
+  state.webSniperBusy = true;
+  render();
+  try {
+    const args: Record<string, unknown> = { action };
+    if (action === "start" || action === "adopt_now") {
+      const acct = state.sniperAccountDraft === "all" ? "" : state.sniperAccountDraft;
+      args.account = acct;
+      args.min_vram_gb = Number(state.sniperMinVramDraft || 0);
+      args.auto_reject_low_vram = Boolean(state.webSniperAutoRejectDraft);
+      args.init_script = state.sniperInitScriptDraft.trim();
+      if (state.webSniperWdMaxMinDraft > 0) {
+        args.max_runtime_minutes = Math.round(Number(state.webSniperWdMaxMinDraft));
+      }
+      if (state.webSniperWdIdleMinDraft > 0) {
+        args.idle_stop_minutes = Math.round(Number(state.webSniperWdIdleMinDraft));
+      }
+      if (state.webSniperWdSpendCapDraft > 0) {
+        args.spending_cap_cu = Number(state.webSniperWdSpendCapDraft);
+      }
+    }
+    if (action === "start") {
+      args.accelerator = state.sniperHwDraft;
+      args.fallback_accelerators = state.sniperFallbackDraft.trim();
+      args.high_mem = Boolean(state.sniperHighMemDraft);
+    }
+    const res = await app.callServerTool({
+      name: "colab_web_sniper",
+      arguments: args,
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      const msg =
+        sc?.error ||
+        (res.content?.[0] && "text" in res.content[0] ? res.content[0].text : "网页抢卡操作失败");
+      showToast(msg, "error");
+    } else {
+      applySnapshotFromResult(res);
+      syncSniperPolling();
+    }
+  } catch (err: any) {
+    showToast(`网页抢卡操作失败: ${err?.message || err}`, "error");
+  } finally {
+    state.webSniperBusy = false;
     render();
   }
 }
@@ -2122,6 +2209,63 @@ function bindEvents() {
   });
   document.getElementById("btn-sniper-stop")?.addEventListener("click", () => {
     void handleStopSniper();
+  });
+
+  // Route 1 Web Sniper handlers
+  document.getElementById("btn-sniper-mode-web")?.addEventListener("click", () => {
+    state.sniperMode = "web";
+    render();
+  });
+  document.getElementById("btn-sniper-mode-cli")?.addEventListener("click", () => {
+    state.sniperMode = "cli";
+    render();
+  });
+  document.getElementById("btn-web-open-colab")?.addEventListener("click", () => {
+    void app.openLink({ url: "https://colab.research.google.com/" });
+  });
+  document.getElementById("btn-web-sniper-start")?.addEventListener("click", () => {
+    void handleWebSniperAction("start");
+  });
+  document.getElementById("btn-web-sniper-stop")?.addEventListener("click", () => {
+    void handleWebSniperAction("stop");
+  });
+  document.getElementById("btn-web-adopt-now")?.addEventListener("click", () => {
+    void handleWebSniperAction("adopt_now");
+  });
+  document.getElementById("btn-web-sniper-resume")?.addEventListener("click", () => {
+    void handleWebSniperAction("resume");
+  });
+  document.getElementById("btn-rotate-bridge-token")?.addEventListener("click", () => {
+    void handleWebSniperAction("rotate_token");
+  });
+  document.getElementById("btn-toggle-bridge-token")?.addEventListener("click", () => {
+    state.webSniperShowBridgeToken = !state.webSniperShowBridgeToken;
+    render();
+  });
+  document.getElementById("btn-copy-webhook")?.addEventListener("click", () => {
+    const url = state.currentSnapshot?.web_sniper?.webhook_url;
+    if (url) void copyText(url, "web_webhook");
+  });
+  document.getElementById("btn-copy-ext-dir")?.addEventListener("click", () => {
+    const dir = state.currentSnapshot?.web_sniper?.extension_dir;
+    if (dir) void copyText(dir, "web_ext_dir");
+  });
+  document.getElementById("btn-copy-bridge-url")?.addEventListener("click", () => {
+    const url = state.currentSnapshot?.web_sniper?.bridge_url;
+    if (url) void copyText(url, "web_bridge_url");
+  });
+  document.getElementById("btn-copy-bridge-token")?.addEventListener("click", () => {
+    const tok = state.currentSnapshot?.web_sniper?.bridge_token;
+    if (tok) void copyText(tok, "web_bridge_token");
+  });
+  document.getElementById("web-sniper-auto-reject")?.addEventListener("change", (e) => {
+    state.webSniperAutoRejectDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("web-sniper-wd-max")?.addEventListener("input", (e) => {
+    state.webSniperWdMaxMinDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("web-sniper-wd-idle")?.addEventListener("input", (e) => {
+    state.webSniperWdIdleMinDraft = Number((e.target as HTMLInputElement).value || 0);
   });
 
   // P0-1 Watchdog handlers

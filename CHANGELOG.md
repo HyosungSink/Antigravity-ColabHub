@@ -16,8 +16,11 @@
   - `keep_local_dir` support to pull runtime artifacts directly to a local Mac directory before watchdog/breaker shutdown.
   - `mount_colab_drive(action="heal")` in-place FUSE recovery without losing GPU VRAM or runtime state.
   - Fixed CPU-only VM watchdog idle detection using `/proc/stat` and Jupyter kernel busy state.
+- **Route 1 Browser Web Sniper & Local Web Adopt Bridge**:
+  - Added `server/web_sniper_bridge.py` (`127.0.0.1` authenticated loopback bridge with strict CORS allowlist and persistent token), `colab_web_sniper` MCP tool, native dashboard Route 1 mode, and built-in lightweight Chrome MV3 companion extension (`extension/`).
+  - Out-of-the-box compatible with manual browser connects, `colab-gpu-grabber` custom webhooks, and companion extension bidirectional sync; automatically adopts new browser GPUs with VRAM guard, in-memory Keychain secrets injection, Watchdog auto-deploy, and detached `init_script`, while strictly pausing on any login or CAPTCHA prompt for manual user action.
 - **Online Documentation Site**:
-  - Built complete PyTorch-style VitePress documentation site with GitHub Pages CI/CD (`docs/`, `.github/workflows/docs.yml`).
+  - Built complete PyTorch-style documentation site with authentic Google Colab amber palette and GitHub Pages CI/CD (`docs/`, `.github/workflows/docs.yml`).
 
 ## v1.1.0 (2027-01-01)
 - **Cloud Auto-Stop Watchdog & Cost Breakers (P0-1)**:

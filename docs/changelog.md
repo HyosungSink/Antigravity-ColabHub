@@ -9,7 +9,8 @@
 - **单账号代理故障转移池与无 TUN 自动发现**：支持 `proxy_fallback_urls` 60 秒异常熔断自动切换，并在无 TUN 且无系统代理时毫秒级自动发现本机 Clash 端口（`auto_local` 临时态，端口关闭自动回退直连）。
 - **Keep Plan 本机 Mac 拉回 + Drive FUSE 原地自愈**：支持未挂 Drive 时停机前将产物拉回本机目录；新增 `mount_colab_drive(action="heal")` 原地修复假死 FUSE 而不丢 GPU 显存。
 - **CPU Watchdog 闲置判定修复**：无 `nvidia-smi` 的 CPU 实例自动退化检测 `/proc/stat` CPU 负载与本地 Jupyter kernel `busy` 状态。
-- **在线文档站点**：基于 VitePress 构建完整 PyTorch 风格在线文档并接入 GitHub Pages 自动部署。
+- **路线 1 网页端抢卡与本地自动接管（Web Adopt Bridge + Chrome MV3 伴生扩展）**：新增 `server/web_sniper_bridge.py`、`colab_web_sniper` 工具与内置轻量扩展 `extension/`；通过 `127.0.0.1` 鉴权回环桥接兼容手动连接、`colab-gpu-grabber` 自定义 Webhook 与伴生扩展双向联动，网页抢到卡后自动执行 `_adopt_assignment()`、内存密钥注入、显存验收、挂 Watchdog 与 `init_script`，遇登录/人机验证严格自动暂停交由人工处理。
+- **在线文档站点**：基于 VitePress 构建 PyTorch 文档风格 + Google Colab 配色的完整在线文档并接入 GitHub Pages 自动部署。
 
 ---
 

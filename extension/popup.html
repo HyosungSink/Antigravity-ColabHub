@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>ColabHub Web Sniper</title>
+    <link rel="stylesheet" href="popup.css" />
+  </head>
+  <body>
+    <header class="hdr">
+      <div class="hdr-title">ColabHub Web Sniper</div>
+      <span id="conn-badge" class="badge badge-muted">未连接</span>
+    </header>
+
+    <main class="body">
+      <div id="human-alert" class="alert hidden">
+        检测到 Colab 登录或人机验证，已自动暂停。请在浏览器手动完成后点击下方「启动网页抢卡」继续。
+      </div>
+
+      <section class="sec">
+        <label class="lbl" for="bridge-url">本地 Bridge 地址 (127.0.0.1)</label>
+        <input id="bridge-url" type="text" placeholder="http://127.0.0.1:19731" />
+
+        <label class="lbl" for="bridge-token">Bridge Token（从 ColabHub 面板复制）</label>
+        <input id="bridge-token" type="password" placeholder="粘贴 Token" />
+
+        <div class="row-2">
+          <div>
+            <label class="lbl" for="local-targets">兜底目标顺位</label>
+            <input id="local-targets" type="text" placeholder="H100,G4,A100,L4" />
+          </div>
+          <div>
+            <label class="lbl" for="interval-sec">冷却间隔 (秒)</label>
+            <input id="interval-sec" type="number" min="20" max="300" value="30" />
+          </div>
+        </div>
+
+        <button id="btn-save" class="btn btn-sec" type="button">保存并测试连接</button>
+      </section>
+
+      <section class="sec">
+        <div class="status-line">
+          <span class="lbl-inline">运行状态：</span>
+          <strong id="status-text">空闲</strong>
+        </div>
+        <div id="remote-sync" class="hint">尚未同步 Antigravity 面板目标</div>
+
+        <div class="btn-row">
+          <button id="btn-start" class="btn btn-primary" type="button">启动网页抢卡</button>
+          <button id="btn-stop" class="btn btn-danger hidden" type="button">停止</button>
+          <button id="btn-adopt" class="btn btn-sec" type="button">通知 ColabHub 接管</button>
+        </div>
+      </section>
+
+      <section class="sec">
+        <div class="lbl">运行日志</div>
+        <div id="log-box" class="log-box">暂无日志</div>
+      </section>
+    </main>
+
+    <script src="popup.js"></script>
+  </body>
+</html>

@@ -34,7 +34,7 @@ const sidebar = [
     text: 'API 与配置参考',
     collapsed: false,
     items: [
-      { text: 'MCP 工具参考 (37 Tools)', link: '/reference/mcp-tools' },
+      { text: 'MCP 工具参考 (38 Tools)', link: '/reference/mcp-tools' },
       { text: '配置与数据目录', link: '/reference/configuration' },
     ],
   },
