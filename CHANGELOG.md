@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.5 (2027-01-01)
+- **Prominent Top Hub Status Bar on Overview (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
+  - Moved the **Hub Status Strip** (4m background keep-alive toggle, Ping Now, heartbeat count, Public API badge, Quiet Hours, proxy route, and live GPU Sniper status pill) to the top of the **Overview** page directly above **Compute Quota Overview**, styled as a crisp top surface bar for immediate visibility.
+
 ## v1.7.4 (2027-01-01)
 - **Compact Machine Usage History Table (`ui/src/views/history.ts`, `ui/src/styles.css`)**:
   - Removed verbose random session IDs from the first column (**Hardware** now shows only the hardware badge, optional `High-RAM` tag, and region/account subtext, while preserving the full session ID on cell hover and in CSV/JSON exports).

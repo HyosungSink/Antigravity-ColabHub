@@ -2457,6 +2457,13 @@ html, body {
   background: var(--bg-secondary);
 }
 
+.hub-status-strip-top {
+  padding: 9px 14px;
+  border-radius: 12px;
+  background: var(--bg-primary);
+  box-shadow: var(--shadow-card);
+}
+
 .hub-strip-left,
 .hub-strip-right {
   display: flex;
