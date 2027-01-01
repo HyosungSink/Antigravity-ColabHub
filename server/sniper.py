@@ -1,10 +1,17 @@
-"""15-300s background GPU/TPU/CPU auto-queue sniper with automatic 429/Retry-After backoff.
+"""Advanced 15-300s background GPU/TPU/CPU auto-queue sniper (P0-3).
 
-Runs independently inside the MCP server process even when the MCP App UI is closed:
-- Supports targeting any connected Keychain account (or active account).
-- Polls at 15-300s intervals; backs off automatically on HTTP 429 / Retry-After / capacity exhaustion.
-- Upon acquisition, warms up the kernel, probes hardware/region telemetry, persists the session,
-  emits an optional native macOS notification, and stops cleanly.
+Upgraded capabilities:
+- Min VRAM Guard (`min_vram_gb`): probes real `nvidia-smi` VRAM after allocation and
+  auto-releases downgraded GPUs (e.g. rejects 40GB A100 when `min_vram_gb=80`) to retry.
+- Multi-Hardware Priority Fallback Queue (`fallback_accelerators`): e.g. `H100 -> A100 -> L4`
+  tried in strict priority order on each round.
+- Multi-Account Rotation (`accounts="all"` or comma-separated list): scans across
+  connected Keychain accounts and stops immediately once any account wins a valid GPU.
+- Anti-Duplicate Allocation Guard: snapshots `list_assignments` before every create call
+  and reconciles after uncertain timeout/connection errors so a slow allocation never
+  causes a duplicate paid GPU.
+- Scheduled Start (`start_at` in `HH:MM` or ISO 8601) & Post-Acquire Init Script (`init_script`).
+- Automatic HTTP 429 / Retry-After exponential backoff capped at 300s + native macOS alerts.
 """
 
 from __future__ import annotations
@@ -20,6 +27,11 @@ from typing import Any, Callable, Optional
 
 from colab_cli.client import shape_display_label
 
+from auth_adapter import (
+    create_colab_client,
+    list_assignments_with_retry,
+    load_credentials_for_account,
+)
 from engine_utils import (
     HIGH_MEM_SUPPORTED_ACCELERATORS,
     build_colab_web_url,
@@ -31,6 +43,7 @@ from settings import (
     MAX_SNIPER_INTERVAL_SEC,
     MIN_SNIPER_INTERVAL_SEC,
     get_active_account_id,
+    list_registered_accounts,
     load_settings,
     resolve_account_id,
     update_settings,
@@ -38,7 +51,7 @@ from settings import (
 
 logger = logging.getLogger("colabhub.sniper")
 
-MAX_SNIPER_LOGS = 40
+MAX_SNIPER_LOGS = 60
 
 
 def _extract_retry_after_seconds(exc: Exception) -> Optional[int]:
@@ -63,6 +76,35 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return "429" in msg or "rate limit" in msg or "too many requests" in msg
 
 
+def _is_uncertain_network_error(exc: Exception) -> bool:
+    """Return True if the error might have occurred AFTER Google created the runtime."""
+    if _is_rate_limit_error(exc):
+        return False
+    resp = getattr(exc, "response", None)
+    status = getattr(resp, "status_code", None) if resp is not None else None
+    if isinstance(status, int) and 400 <= status < 500:
+        return False
+    msg = str(exc or "").lower()
+    if any(k in msg for k in ("capacity", "quota", "unavailable", "ineligible", "too many assignments")):
+        return False
+    return any(
+        k in msg
+        for k in (
+            "timeout",
+            "timed out",
+            "connection",
+            "eof",
+            "reset",
+            "broken pipe",
+            "ssl",
+            "proxy",
+            "502",
+            "503",
+            "504",
+        )
+    ) or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+
+
 def compute_backoff_seconds(
     base_interval: int,
     consecutive_429: int,
@@ -75,6 +117,89 @@ def compute_backoff_seconds(
     exp_wait = base * (2 ** min(max(1, consecutive_429), 4))
     chosen = max(base, exp_wait, int(retry_after or 0))
     return min(MAX_SNIPER_INTERVAL_SEC, chosen)
+
+
+def parse_target_chain(
+    primary_accelerator: str,
+    *,
+    high_mem: bool = False,
+    fallback_accelerators: Any = "",
+) -> list[dict[str, Any]]:
+    """Build ordered, deduplicated hardware target queue (supports `H100,A100:highmem,L4`)."""
+    raw_items: list[str] = [str(primary_accelerator or "L4").strip()]
+    if isinstance(fallback_accelerators, str) and fallback_accelerators.strip():
+        raw_items.extend(re.split(r"[,;>\s]+", fallback_accelerators.strip()))
+    elif isinstance(fallback_accelerators, (list, tuple)):
+        raw_items.extend(str(x).strip() for x in fallback_accelerators if str(x).strip())
+
+    targets: list[dict[str, Any]] = []
+    seen: set[tuple[str, bool]] = set()
+    for idx, token in enumerate(raw_items):
+        cleaned = token.strip()
+        if not cleaned:
+            continue
+        item_hm = high_mem
+        hw_part = cleaned
+        if ":" in cleaned:
+            hw_part, mod = cleaned.split(":", 1)
+            mod_l = mod.strip().lower()
+            if mod_l in ("highmem", "hm", "high-ram", "high_mem"):
+                item_hm = True
+            elif mod_l in ("std", "standard"):
+                item_hm = False
+        variant, accel, _shape = resolve_hardware(hw_part, high_mem=item_hm)
+        hw_name = hardware_label(accel.value)
+        eff_hm = bool(item_hm) and accel in HIGH_MEM_SUPPORTED_ACCELERATORS
+        key = (hw_name, eff_hm)
+        if key in seen:
+            continue
+        seen.add(key)
+        targets.append(
+            {
+                "priority": len(targets) + 1,
+                "accelerator": hw_name,
+                "variant": variant.value,
+                "high_mem": eff_hm,
+                "shape": "High-RAM" if eff_hm else "Standard",
+            }
+        )
+    if not targets:
+        raise ValueError("请指定至少一个有效的目标硬件规格")
+    return targets
+
+
+def parse_scheduled_start(raw: str, *, now: Optional[datetime] = None) -> Optional[datetime]:
+    """Parse `start_at` (`HH:MM` local time or ISO 8601 timestamp) into an aware UTC datetime."""
+    cleaned = (raw or "").strip()
+    if not cleaned:
+        return None
+    local_now = now or datetime.now().astimezone()
+    m_hm = re.fullmatch(r"(\d{1,2}):(\d{2})(?::(\d{2}))?", cleaned)
+    if m_hm:
+        hh, mm, ss = int(m_hm.group(1)), int(m_hm.group(2)), int(m_hm.group(3) or 0)
+        if not (0 <= hh <= 23 and 0 <= mm <= 59 and 0 <= ss <= 59):
+            raise ValueError(f"无效的预约时间：{raw}")
+        cand = local_now.replace(hour=hh, minute=mm, second=ss, microsecond=0)
+        if cand <= local_now:
+            cand = cand + timedelta(days=1)
+        return cand.astimezone(timezone.utc)
+    try:
+        dt = datetime.fromisoformat(cleaned.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=local_now.tzinfo)
+        return dt.astimezone(timezone.utc)
+    except ValueError as exc:
+        raise ValueError(f"预约时间格式无效（请使用 HH:MM 或 ISO 时间）：{raw}") from exc
+
+
+def vram_meets_minimum(actual_vram_gb: Optional[float], min_vram_gb: float) -> bool:
+    """Return True if actual GPU VRAM meets the requested floor (2 GB tolerance for 80GB=79.x reporting)."""
+    if min_vram_gb <= 0:
+        return True
+    if actual_vram_gb is None:
+        return False
+    tolerance = 2.0 if min_vram_gb >= 20.0 else 0.5
+    return float(actual_vram_gb) >= max(0.0, float(min_vram_gb) - tolerance)
 
 
 def _send_macos_notification(title: str, body: str) -> None:
@@ -96,6 +221,22 @@ def _send_macos_notification(title: str, body: str) -> None:
         pass
 
 
+def _default_list_endpoints(account_id: str) -> Optional[set[str]]:
+    """Fetch active cloud endpoint IDs for Anti-Duplicate Allocation Guard."""
+    try:
+        creds, _err, _ = load_credentials_for_account(account=account_id)
+        if creds is None:
+            return None
+        _sess, client = create_colab_client(creds, account_id=account_id)
+        assignments = list_assignments_with_retry(
+            client, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
+        )
+        return {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
+    except Exception as exc:
+        logger.debug("Anti-duplicate endpoint snapshot skipped for %s: %s", account_id, exc)
+        return None
+
+
 class SniperQueueManager:
     """Background GPU/TPU/CPU sniper queue synchronized between MCP tools and MCP App UI."""
 
@@ -105,17 +246,28 @@ class SniperQueueManager:
         *,
         on_acquired: Optional[Callable[[dict[str, Any]], None]] = None,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
+        list_endpoints_fn: Callable[[str], Optional[set[str]]] = _default_list_endpoints,
+        detached_jobs: Any = None,
     ) -> None:
         self._engine = engine
         self._on_acquired = on_acquired
         self._notify_fn = notify_fn
+        self._list_endpoints_fn = list_endpoints_fn
+        self._detached_jobs = detached_jobs
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._run_id = 0
         self._running = False
         self._account_id = ""
         self._account_label = ""
+        self._accounts_pool: list[dict[str, str]] = []
         self._target: Optional[dict[str, Any]] = None
+        self._targets_queue: list[dict[str, Any]] = []
+        self._min_vram_gb: float = 0.0
+        self._vram_rejections: int = 0
+        self._anti_dup_recoveries: int = 0
+        self._scheduled_start_at: str = ""
+        self._init_script: str = ""
         self._interval = 30
         self._attempts = 0
         self._consecutive_429 = 0
@@ -126,12 +278,55 @@ class SniperQueueManager:
         self._acquired_runtime: Optional[dict[str, Any]] = None
         self._logs: list[dict[str, Any]] = []
 
+    def set_detached_jobs(self, detached_jobs: Any) -> None:
+        self._detached_jobs = detached_jobs
+
     def _push_log(self, message: str, level: str = "info") -> None:
         ts = datetime.now().strftime("%H:%M:%S")
         with self._lock:
             self._logs.insert(0, {"time": ts, "level": level, "message": message})
             del self._logs[MAX_SNIPER_LOGS:]
         append_hub_log(level, "sniper", message)
+
+    def _resolve_accounts_pool(
+        self, settings: dict[str, Any], account: str, accounts: Any
+    ) -> list[dict[str, str]]:
+        reg = list_registered_accounts(settings)
+        pool: list[dict[str, str]] = []
+        seen: set[str] = set()
+
+        def _add_aid(aid: str) -> None:
+            if not aid or aid in seen:
+                return
+            seen.add(aid)
+            entry = (settings.get("accounts") or {}).get(aid) or {}
+            lbl = str(entry.get("label") or entry.get("email") or aid)
+            pool.append({"id": aid, "label": lbl})
+
+        raw_multi = (
+            accounts.strip()
+            if isinstance(accounts, str)
+            else ",".join(str(x).strip() for x in (accounts or []) if str(x).strip())
+        )
+        if raw_multi.lower() == "all":
+            for a in reg:
+                _add_aid(a["id"])
+        elif raw_multi:
+            for tok in re.split(r"[,;\s]+", raw_multi):
+                if tok.strip():
+                    aid = resolve_account_id(settings, tok.strip(), strict=True)
+                    if aid:
+                        _add_aid(aid)
+        else:
+            target_aid = resolve_account_id(settings, account, strict=bool((account or "").strip()))
+            if not target_aid:
+                target_aid = get_active_account_id(settings)
+            if target_aid:
+                _add_aid(target_aid)
+
+        if not pool:
+            raise ValueError("尚未登录 Google Colab 账号，请先授权后再启动抢卡队列")
+        return pool
 
     def start(
         self,
@@ -141,32 +336,43 @@ class SniperQueueManager:
         interval: int = 30,
         account: str = "",
         session_name: str = "",
+        fallback_accelerators: Any = "",
+        min_vram_gb: float = 0.0,
+        accounts: Any = "",
+        start_at: str = "",
+        init_script: str = "",
     ) -> dict[str, Any]:
-        variant, accel, shape = resolve_hardware(accelerator, high_mem=high_mem)
-        hw_name = hardware_label(accel.value)
-        effective_hm = bool(high_mem) and accel in HIGH_MEM_SUPPORTED_ACCELERATORS
+        targets = parse_target_chain(
+            accelerator, high_mem=high_mem, fallback_accelerators=fallback_accelerators
+        )
+        primary = targets[0]
         clamped_interval = max(
             MIN_SNIPER_INTERVAL_SEC, min(MAX_SNIPER_INTERVAL_SEC, int(interval or 30))
         )
+        vram_floor = round(max(0.0, min(512.0, float(min_vram_gb or 0.0))), 1)
+        sched_dt = parse_scheduled_start(start_at)
+        clean_init = (init_script or "").strip()
 
         settings = load_settings()
-        target_aid = resolve_account_id(settings, account, strict=bool(account.strip()))
-        if not target_aid:
-            target_aid = get_active_account_id(settings)
-        if not target_aid:
-            raise ValueError("尚未登录 Google Colab 账号，请先授权后再启动抢卡队列")
-        acct_entry = (settings.get("accounts") or {}).get(target_aid) or {}
-        acct_label = str(acct_entry.get("label") or acct_entry.get("email") or target_aid)
+        acct_pool = self._resolve_accounts_pool(settings, account, accounts)
+        primary_acct = acct_pool[0]
 
         def _persist_prefs(s: dict[str, Any]) -> None:
-            s["sniper_accelerator"] = hw_name
-            s["sniper_high_mem"] = effective_hm
+            s["sniper_accelerator"] = primary["accelerator"]
+            s["sniper_high_mem"] = primary["high_mem"]
             s["sniper_interval_sec"] = clamped_interval
 
         try:
             update_settings(_persist_prefs)
         except OSError:
             pass
+
+        chain_label = " → ".join(t["accelerator"] for t in targets)
+        acct_summary = (
+            f"全部 {len(acct_pool)} 个账号轮询"
+            if len(acct_pool) > 1
+            else primary_acct["label"]
+        )
 
         with self._lock:
             self._stop_event.set()
@@ -175,30 +381,60 @@ class SniperQueueManager:
             my_stop = threading.Event()
             self._stop_event = my_stop
             self._running = True
-            self._account_id = target_aid
-            self._account_label = acct_label
+            self._account_id = primary_acct["id"]
+            self._account_label = acct_summary
+            self._accounts_pool = list(acct_pool)
+            self._targets_queue = list(targets)
+            self._min_vram_gb = vram_floor
+            self._vram_rejections = 0
+            self._anti_dup_recoveries = 0
+            self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
+            self._init_script = clean_init
             self._target = {
-                "accelerator": hw_name,
-                "variant": variant.value,
-                "high_mem": effective_hm,
-                "shape": "High-RAM" if effective_hm else "Standard",
+                **primary,
                 "session_name": (session_name or "").strip(),
+                "fallback_chain": [t["accelerator"] for t in targets],
+                "min_vram_gb": vram_floor,
             }
             self._interval = clamped_interval
             self._attempts = 0
             self._consecutive_429 = 0
             self._backoff_seconds = 0
-            self._next_attempt_at = ""
-            self._status_text = f"正在排队申请 {hw_name}（{'高内存' if effective_hm else '标准'}）"
+            self._next_attempt_at = sched_dt.isoformat() if sched_dt else ""
+            self._status_text = (
+                f"已预约开抢（{sched_dt.astimezone().strftime('%H:%M:%S')}）：{chain_label}"
+                if sched_dt
+                else f"正在排队申请 {chain_label}（{'高内存' if primary['high_mem'] else '标准'}）"
+            )
             self._last_error = ""
             self._acquired_runtime = None
 
+        extras: list[str] = []
+        if len(targets) > 1:
+            extras.append(f"回退队列 {chain_label}")
+        if vram_floor > 0:
+            extras.append(f"显存验收 ≥{vram_floor:g}GB")
+        if sched_dt:
+            extras.append(f"预约 {sched_dt.astimezone().strftime('%H:%M:%S')}")
+        if clean_init:
+            extras.append("含抢后初始化脚本")
+        extra_str = (" · " + " · ".join(extras)) if extras else ""
         self._push_log(
-            f"启动排队抢卡：目标 {hw_name} ({'High-RAM' if effective_hm else 'Standard'}) · 账号 {acct_label} · 间隔 {clamped_interval}s"
+            f"启动排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s{extra_str}"
         )
         threading.Thread(
             target=self._worker,
-            args=(my_run_id, my_stop, target_aid, hw_name, effective_hm, clamped_interval, session_name),
+            args=(
+                my_run_id,
+                my_stop,
+                acct_pool,
+                targets,
+                clamped_interval,
+                session_name,
+                vram_floor,
+                sched_dt,
+                clean_init,
+            ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
         ).start()
@@ -211,6 +447,7 @@ class SniperQueueManager:
             self._stop_event.set()
             self._running = False
             self._next_attempt_at = ""
+            self._scheduled_start_at = ""
             self._backoff_seconds = 0
             if was_running:
                 self._status_text = "已手动停止"
@@ -218,94 +455,268 @@ class SniperQueueManager:
             self._push_log("已停止当前排队抢卡任务")
         return {"ok": True, **self.get_status()}
 
+    def _inspect_vram_gb(self, sess: Any, account_id: str) -> Optional[float]:
+        specs = None
+        if hasattr(self._engine, "get_cached_specs"):
+            try:
+                specs = self._engine.get_cached_specs(sess.endpoint, account_id=account_id)
+            except Exception:
+                specs = None
+        if not specs and hasattr(sess, "specs"):
+            specs = getattr(sess, "specs", None)
+        if not specs and hasattr(self._engine, "inspect_runtime"):
+            try:
+                insp = self._engine.inspect_runtime(session=sess.endpoint, account=account_id)
+                specs = insp.get("specs") if isinstance(insp, dict) else None
+            except Exception:
+                specs = None
+        if isinstance(specs, dict):
+            val = specs.get("gpu_vram_total_gb")
+            if isinstance(val, (int, float)) and val > 0:
+                return float(val)
+        return None
+
+    def _run_post_acquire_init(
+        self, init_script: str, sess: Any, account_id: str
+    ) -> dict[str, Any]:
+        if not init_script:
+            return {}
+        try:
+            if self._detached_jobs is not None:
+                job = self._detached_jobs.start_job(
+                    command=init_script,
+                    label="sniper-init",
+                    session=sess.name,
+                    auto_create=False,
+                    account=account_id,
+                )
+                self._push_log(f"已自动启动抢后初始化后台任务：{job['job_id']}", "info")
+                return {"init_job_id": job["job_id"], "init_status": "running"}
+            if hasattr(self._engine, "run_shell"):
+                res = self._engine.run_shell(
+                    command=init_script,
+                    session=sess.name,
+                    auto_create=False,
+                    timeout=90,
+                    account=account_id,
+                )
+                ok = bool(res.get("ok"))
+                self._push_log(
+                    f"抢后初始化脚本执行{'成功' if ok else '出现错误'}",
+                    "success" if ok else "warn",
+                )
+                return {"init_status": "ok" if ok else "error"}
+        except Exception as exc:
+            self._push_log(f"抢后初始化脚本启动失败：{str(exc)[:160]}", "warn")
+            return {"init_status": "error", "init_error": str(exc)[:160]}
+        return {}
+
+    def _try_acquire_once(
+        self,
+        *,
+        acct: dict[str, str],
+        target: dict[str, Any],
+        session_name: str,
+        min_vram_gb: float,
+    ) -> tuple[Optional[Any], Optional[float], Optional[Exception], bool]:
+        """Attempt one allocation with Anti-Duplicate Guard & Min VRAM Guard.
+
+        Returns `(session_or_none, vram_gb, error_or_none, rejected_for_vram)`.
+        """
+        aid = acct["id"]
+        hw_name = target["accelerator"]
+        high_mem = bool(target["high_mem"])
+        before_eps = self._list_endpoints_fn(aid)
+
+        sess = None
+        try:
+            sess = self._engine.create_runtime(
+                accelerator=hw_name,
+                name=session_name,
+                high_mem=high_mem,
+                init_kernel=True,
+                probe_specs=True,
+                account=aid,
+            )
+        except Exception as exc:
+            # Anti-Duplicate Allocation Guard: reconcile before retrying on uncertain timeouts
+            if before_eps is not None and _is_uncertain_network_error(exc):
+                after_eps = self._list_endpoints_fn(aid)
+                if after_eps is not None:
+                    new_eps = sorted(after_eps - before_eps)
+                    if new_eps:
+                        adopted_ep = new_eps[0]
+                        with self._lock:
+                            self._anti_dup_recoveries += 1
+                        self._push_log(
+                            f"防重复开卡对账命中：超时请求已在云端分配 {adopted_ep}（账号 {acct['label']}），直接接管",
+                            "warn",
+                        )
+                        try:
+                            sess, _ = self._engine.resolve_or_create_session(
+                                session=adopted_ep, auto_create=False, account=aid
+                            )
+                            if min_vram_gb > 0 and hasattr(self._engine, "inspect_runtime"):
+                                self._engine.inspect_runtime(session=adopted_ep, account=aid)
+                        except Exception:
+                            return None, None, exc, False
+            if sess is None:
+                return None, None, exc, False
+
+        # Min VRAM Guard (e.g. reject A100 40GB when min_vram_gb=80)
+        vram_gb = self._inspect_vram_gb(sess, aid) if min_vram_gb > 0 else self._inspect_vram_gb(sess, aid)
+        if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
+            with self._lock:
+                self._vram_rejections += 1
+            actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
+            self._push_log(
+                f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
+                "warn",
+            )
+            try:
+                self._engine.stop_runtime(sess.endpoint, account=aid)
+            except Exception as stop_exc:
+                self._push_log(f"自动释放不达标实例失败：{stop_exc}", "warn")
+            return None, vram_gb, RuntimeError(f"显存不达标（{actual_str} < {min_vram_gb:g} GB）"), True
+
+        return sess, vram_gb, None, False
+
     def _worker(
         self,
         run_id: int,
         stop_ev: threading.Event,
-        account_id: str,
-        hw_name: str,
-        high_mem: bool,
+        acct_pool: list[dict[str, str]],
+        targets: list[dict[str, Any]],
         base_interval: int,
         session_name: str,
+        min_vram_gb: float,
+        sched_dt: Optional[datetime],
+        init_script: str,
     ) -> None:
+        # 1. Scheduled start wait (if configured)
+        if sched_dt is not None:
+            while not stop_ev.is_set():
+                rem = (sched_dt - datetime.now(timezone.utc)).total_seconds()
+                if rem <= 0:
+                    break
+                if stop_ev.wait(min(5.0, rem)):
+                    return
+            with self._lock:
+                if run_id != self._run_id:
+                    return
+                self._scheduled_start_at = ""
+            self._push_log("已到达预约时间，正式开始排队抢卡", "info")
+
+        # 2. Main priority-queue & multi-account polling loop
         while not stop_ev.is_set():
             with self._lock:
                 if run_id != self._run_id:
                     return
                 self._attempts += 1
                 attempt_no = self._attempts
-                self._status_text = f"第 {attempt_no} 次尝试申请 {hw_name}…"
                 self._next_attempt_at = ""
 
-            try:
-                sess = self._engine.create_runtime(
-                    accelerator=hw_name,
-                    name=session_name,
-                    high_mem=high_mem,
-                    init_kernel=True,
-                    probe_specs=True,
-                    account=account_id,
-                )
-                acquired = {
-                    "session": sess.name,
-                    "endpoint": sess.endpoint,
-                    "hardware": hardware_label(sess.accelerator),
-                    "shape": shape_display_label(sess.machine_shape),
-                    "account_id": account_id,
-                    "web_url": build_colab_web_url(sess.endpoint),
-                    "acquired_at": datetime.now(timezone.utc).isoformat(),
-                }
-                self._push_log(
-                    f"成功抢到算力：{acquired['hardware']} / {acquired['shape']} -> {sess.name} ({sess.endpoint})",
-                    "success",
-                )
-                self._notify_fn(
-                    "ColabHub 抢卡成功",
-                    f"已成功分配 {acquired['hardware']} ({sess.name})，可直接连接使用！",
-                )
-                with self._lock:
-                    if run_id != self._run_id:
-                        return
-                    self._consecutive_429 = 0
-                    self._backoff_seconds = 0
-                    self._next_attempt_at = ""
-                    self._last_error = ""
-                    self._acquired_runtime = acquired
-                    self._status_text = f"已抢到 {acquired['hardware']} ({sess.name})！"
-                    self._running = False
-                if self._on_acquired is not None:
-                    try:
-                        self._on_acquired(acquired)
-                    except Exception:
-                        pass
-                return
-            except Exception as exc:
-                err_msg = str(exc)
-                is_429 = _is_rate_limit_error(exc)
-                retry_after = _extract_retry_after_seconds(exc)
-                with self._lock:
-                    if run_id != self._run_id:
-                        return
-                    if is_429:
-                        self._consecutive_429 += 1
-                    else:
-                        self._consecutive_429 = 0
-                    wait_sec = compute_backoff_seconds(
-                        base_interval, self._consecutive_429, retry_after=retry_after
-                    )
-                    self._backoff_seconds = wait_sec if (is_429 or retry_after) else 0
-                    next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
-                    self._next_attempt_at = next_dt.isoformat()
-                    self._last_error = err_msg[:260]
-                    backoff_hint = f"（触发 429 退避至 {wait_sec}s）" if is_429 else f"（{wait_sec}s 后重试）"
-                    self._status_text = f"第 {attempt_no} 次未获分配 {backoff_hint}"
+            round_errors: list[str] = []
+            saw_429 = False
+            max_retry_after: Optional[int] = None
 
-                self._push_log(
-                    f"第 {attempt_no} 次失败{(' [429退避 ' + str(wait_sec) + 's]') if is_429 else ''}：{err_msg[:180]}",
-                    "warn" if is_429 else "info",
-                )
-                if stop_ev.wait(float(wait_sec)):
+            # Strict priority order: try highest-priority hardware across accounts before falling back
+            for target in targets:
+                hw_name = target["accelerator"]
+                for acct in acct_pool:
+                    if stop_ev.is_set():
+                        return
+                    with self._lock:
+                        if run_id != self._run_id:
+                            return
+                        self._status_text = (
+                            f"第 {attempt_no} 轮尝试 {hw_name}（{acct['label']}）…"
+                        )
+
+                    sess, vram_gb, exc, rejected_vram = self._try_acquire_once(
+                        acct=acct,
+                        target=target,
+                        session_name=session_name,
+                        min_vram_gb=min_vram_gb,
+                    )
+                    if sess is not None:
+                        init_meta = self._run_post_acquire_init(init_script, sess, acct["id"])
+                        acquired = {
+                            "session": sess.name,
+                            "endpoint": sess.endpoint,
+                            "hardware": hardware_label(sess.accelerator),
+                            "shape": shape_display_label(sess.machine_shape),
+                            "account_id": acct["id"],
+                            "account_label": acct["label"],
+                            "vram_gb": round(vram_gb, 1) if vram_gb is not None else None,
+                            "web_url": build_colab_web_url(sess.endpoint),
+                            "acquired_at": datetime.now(timezone.utc).isoformat(),
+                            **init_meta,
+                        }
+                        vram_note = f" · 显存 {vram_gb:.1f} GB" if vram_gb is not None else ""
+                        self._push_log(
+                            f"成功抢到算力：{acquired['hardware']} / {acquired['shape']}{vram_note} -> {sess.name} ({acct['label']})",
+                            "success",
+                        )
+                        self._notify_fn(
+                            "ColabHub 抢卡成功",
+                            f"已成功分配 {acquired['hardware']}{vram_note} ({sess.name})，可直接连接使用！",
+                        )
+                        with self._lock:
+                            if run_id != self._run_id:
+                                return
+                            self._consecutive_429 = 0
+                            self._backoff_seconds = 0
+                            self._next_attempt_at = ""
+                            self._last_error = ""
+                            self._acquired_runtime = acquired
+                            self._status_text = f"已抢到 {acquired['hardware']}{vram_note} ({sess.name})！"
+                            self._running = False
+                        if self._on_acquired is not None:
+                            try:
+                                self._on_acquired(acquired)
+                            except Exception:
+                                pass
+                        return
+
+                    if exc is not None:
+                        if _is_rate_limit_error(exc):
+                            saw_429 = True
+                            ra = _extract_retry_after_seconds(exc)
+                            if ra is not None:
+                                max_retry_after = max(max_retry_after or 0, ra)
+                        tag = f"{hw_name}/{acct['label']}"
+                        round_errors.append(f"[{tag}] {str(exc)[:140]}")
+                        # If VRAM was rejected for a high-tier card (e.g. A100 40G < 80G), don't immediately downgrade to L4 on the same tick
+                        if rejected_vram and len(targets) == 1:
+                            break
+
+            err_summary = "; ".join(round_errors[:2]) or "未获得分配"
+            with self._lock:
+                if run_id != self._run_id:
                     return
+                if saw_429:
+                    self._consecutive_429 += 1
+                else:
+                    self._consecutive_429 = 0
+                wait_sec = compute_backoff_seconds(
+                    base_interval, self._consecutive_429, retry_after=max_retry_after
+                )
+                self._backoff_seconds = wait_sec if (saw_429 or max_retry_after) else 0
+                next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
+                self._next_attempt_at = next_dt.isoformat()
+                self._last_error = err_summary[:260]
+                backoff_hint = (
+                    f"（触发 429 退避至 {wait_sec}s）" if saw_429 else f"（{wait_sec}s 后重试）"
+                )
+                self._status_text = f"第 {attempt_no} 轮未获分配 {backoff_hint}"
+
+            self._push_log(
+                f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:180]}",
+                "warn" if saw_429 else "info",
+            )
+            if stop_ev.wait(float(wait_sec)):
+                return
 
     def get_status(self) -> dict[str, Any]:
         with self._lock:
@@ -313,7 +724,14 @@ class SniperQueueManager:
                 "running": self._running,
                 "account_id": self._account_id,
                 "account_label": self._account_label,
+                "accounts_count": len(self._accounts_pool) or (1 if self._account_id else 0),
                 "target": dict(self._target) if self._target else None,
+                "targets_queue": list(self._targets_queue),
+                "min_vram_gb": self._min_vram_gb,
+                "vram_rejections": self._vram_rejections,
+                "anti_dup_recoveries": self._anti_dup_recoveries,
+                "scheduled_start_at": self._scheduled_start_at,
+                "has_init_script": bool(self._init_script),
                 "interval": self._interval,
                 "attempts": self._attempts,
                 "consecutive_429": self._consecutive_429,
