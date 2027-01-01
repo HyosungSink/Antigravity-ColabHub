@@ -261,6 +261,28 @@
     }
   }
 
+  function getDeepAttributesText(root) {
+    if (!root) return "";
+    const parts = [];
+    const seen = new Set();
+    const visit = (node) => {
+      if (!node || seen.has(node)) return;
+      seen.add(node);
+      if (node.nodeType === Node.ELEMENT_NODE) {
+        for (const attr of ["aria-label", "title", "data-tooltip", "tooltip"]) {
+          const val = node.getAttribute(attr);
+          if (val && val.trim()) parts.push(val.trim());
+        }
+      }
+      if (node.shadowRoot) visit(node.shadowRoot);
+      for (const child of node.childNodes || []) {
+        if (child.nodeType === Node.ELEMENT_NODE) visit(child);
+      }
+    };
+    visit(root);
+    return parts.join(" ").replace(/\s+/g, " ").trim();
+  }
+
   function getConnectWidgetText() {
     const host =
       document.querySelector("colab-connect-button") ||
@@ -269,10 +291,24 @@
     return getDeepText(host);
   }
 
+  function getConnectWidgetMeta() {
+    const host =
+      document.querySelector("colab-connect-button") ||
+      document.querySelector("#top-toolbar colab-connect-button");
+    if (!host) return { text: "", attrs: "", combined: "" };
+    const text = getDeepText(host);
+    const attrs = getDeepAttributesText(host);
+    const combined = `${text} ${attrs}`.replace(/\s+/g, " ").trim();
+    return { text, attrs, combined };
+  }
+
   function isRuntimeConnected() {
-    const txt = getConnectWidgetText();
-    if (!txt) return { connected: false, isCpu: false, gpuHint: "" };
+    const meta = getConnectWidgetMeta();
+    const txt = meta.text;
+    const combined = meta.combined;
+    if (!combined) return { connected: false, isCpu: false, gpuHint: "" };
     const lower = txt.toLowerCase();
+    const combinedLower = combined.toLowerCase();
     const isBusy =
       lower.includes("connecting") ||
       lower.includes("initializing") ||
@@ -283,19 +319,22 @@
     if (isBusy) return { connected: false, connecting: true, isCpu: false, gpuHint: "" };
 
     const hasSystemMeters =
-      (lower.includes("ram") && (lower.includes("disk") || txt.includes("磁盘"))) ||
-      (txt.includes("内存") && txt.includes("磁盘"));
+      (combinedLower.includes("ram") && (combinedLower.includes("disk") || combined.includes("磁盘"))) ||
+      (combined.includes("内存") && combined.includes("磁盘")) ||
+      combinedLower.includes("connected to") ||
+      combined.includes("已连接到");
     const hasAccelMeters =
-      lower.includes("vram") ||
-      lower.includes("gpu ram") ||
-      txt.includes("gpu 内存") ||
-      txt.includes("显存") ||
-      lower.includes("tpu");
+      combinedLower.includes("vram") ||
+      combinedLower.includes("gpu ram") ||
+      combined.includes("gpu 内存") ||
+      combined.includes("显存") ||
+      combinedLower.includes("tpu");
 
     if (hasSystemMeters || hasAccelMeters) {
-      const m = txt.match(/\b(H100|G4|A100|L4|T4|V5e|V6e|TPU)\b/i);
+      // Check BOTH visible text and aria-label/title attributes (Colab often puts "(L4)" / "(A100)" / "(T4)" in tooltip/aria-label!)
+      const m = combined.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU)\b/i);
       if (m) {
-        return { connected: true, isCpu: false, gpuHint: m[1].toUpperCase() };
+        return { connected: true, isCpu: false, gpuHint: normalizeHwName(m[1]) };
       }
       if (hasAccelMeters) {
         return { connected: true, isCpu: false, gpuHint: "GPU" };
@@ -635,11 +674,48 @@
       const txt = getDeepText(btn).trim().toLowerCase();
       if (["save", "保存", "儲存", "保存する"].includes(txt)) {
         btn.click();
-        await sleep(400);
+        await sleep(450);
+        await confirmRuntimeChangeDialog();
         return { ok: true };
       }
     }
     return { ok: false, reason: "未找到保存按钮" };
+  }
+
+  async function confirmRuntimeChangeDialog() {
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
+      if (
+        txt.includes("captcha") ||
+        txt.includes("sign in") ||
+        txt.includes("登录") ||
+        txt.includes("会话太多") ||
+        txt.includes("too many sessions") ||
+        txt.includes("manage sessions") ||
+        txt.includes("管理会话")
+      ) {
+        continue;
+      }
+      const isChangeConfirm =
+        txt.includes("terminate your current session") ||
+        txt.includes("will terminate") ||
+        txt.includes("终止您当前的会话") ||
+        txt.includes("终止当前会话") ||
+        txt.includes("終止您目前的工作階段") ||
+        txt.includes("change runtime type");
+      if (!isChangeConfirm) continue;
+      const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+      for (const btn of buttons) {
+        if (!isVisible(btn)) continue;
+        const bt = getDeepText(btn).trim().toLowerCase();
+        if (["ok", "yes", "confirm", "continue", "save", "确定", "確定", "是", "继续", "繼續"].includes(bt)) {
+          btn.click();
+          await sleep(400);
+          return true;
+        }
+      }
+    }
+    return false;
   }
 
   async function triggerConnectButton() {
@@ -887,36 +963,377 @@
     });
   }
 
+  function detectManageSessionsDialog() {
+    for (const dlg of getOpenDialogs()) {
+      const txt = getDeepText(dlg).toLowerCase();
+      if (
+        txt.includes("会话太多") ||
+        txt.includes("too many sessions") ||
+        txt.includes("captcha") ||
+        txt.includes("sign in")
+      ) {
+        continue;
+      }
+      const hasManageHeading =
+        txt.includes("活跃会话") ||
+        txt.includes("活动会话") ||
+        txt.includes("管理会话") ||
+        txt.includes("使用中的工作階段") ||
+        txt.includes("active sessions") ||
+        txt.includes("manage sessions") ||
+        txt.includes("アクティブなセッション");
+      const hasTerminateWord =
+        txt.includes("终止") || txt.includes("終止") || txt.includes("terminate") || txt.includes("終了") || txt.includes("종료");
+      if (hasManageHeading && (hasTerminateWord || txt.includes("ram") || txt.includes("内存") || txt.includes(".ipynb"))) {
+        return dlg;
+      }
+    }
+    return null;
+  }
+
+  function findTerminateButtonsInDialog(dlg) {
+    if (!dlg) return [];
+    const raw = queryAllDeep(
+      'button, md-text-button, md-filled-button, md-outlined-button, mwc-button, colab-toolbar-button, [role="button"]',
+      dlg
+    ).filter((el) => isVisible(el));
+    const leaf = raw.filter(
+      (el) => !raw.some((other) => other !== el && isShadowAncestor(el, other))
+    );
+    const out = [];
+    for (const btn of leaf) {
+      const isDisabled = Boolean(
+        btn.disabled || btn.getAttribute("aria-disabled") === "true"
+      );
+      if (isDisabled) continue;
+      const meta = getControlMeta(btn);
+      const t = meta.text.trim().toLowerCase();
+      const lbl = meta.label.toLowerCase();
+      if (
+        t === "终止" ||
+        t === "終止" ||
+        t === "terminate" ||
+        t === "終了" ||
+        t === "종료" ||
+        lbl.includes("terminate session") ||
+        lbl.includes("终止会话")
+      ) {
+        out.push(btn);
+      }
+    }
+    return out;
+  }
+
+  function findSessionRowForButton(btn, dlg) {
+    if (!btn || !dlg) return null;
+    const semantic = btn.closest
+      ? btn.closest('tr, [role="row"], li, [role="listitem"], .session-row, .session, colab-session-row')
+      : null;
+    if (semantic && semantic !== dlg && findTerminateButtonsInDialog(semantic).length === 1) {
+      return semantic;
+    }
+    let cur = btn.parentNode || (btn.getRootNode && btn.getRootNode() instanceof ShadowRoot ? btn.getRootNode().host : null);
+    let best = null;
+    let steps = 0;
+    while (cur && cur !== dlg && steps < 10) {
+      steps++;
+      if (cur.nodeType === Node.ELEMENT_NODE) {
+        const termCount = findTerminateButtonsInDialog(cur).length;
+        if (termCount === 1) {
+          best = cur;
+          const txt = getDeepText(cur).toLowerCase();
+          if (txt.includes(".ipynb") || txt.includes("ram") || txt.includes("内存") || txt.includes("gpu") || txt.includes("磁盘")) {
+            return cur;
+          }
+        } else if (termCount > 1) {
+          break;
+        }
+      }
+      const nextParent = cur.parentNode;
+      if (nextParent) {
+        cur = nextParent;
+      } else {
+        const root = cur.getRootNode ? cur.getRootNode() : null;
+        cur = root instanceof ShadowRoot ? root.host : null;
+      }
+    }
+    return best || btn.parentElement || null;
+  }
+
+  function classifySessionRowForCleanup(rowText, targetHw, allowedTargets) {
+    const raw = String(rowText || "").trim();
+    const lower = raw.toLowerCase();
+    const hwMatches = raw.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V6e|V5e|TPU|CPU)\b/gi) || [];
+    const uniqueHws = [];
+    for (const m of hwMatches) {
+      const n = normalizeHwName(m);
+      if (n && !uniqueHws.includes(n)) uniqueHws.push(n);
+    }
+
+    // NEVER terminate a session explicitly running an allowed target hardware (e.g. H100)
+    const matchedAllowed = uniqueHws.find((h) => isHardwareAllowed(h, targetHw, allowedTargets));
+    if (matchedAllowed) {
+      return { safeToTerminate: false, reason: `target_${matchedAllowed}`, label: matchedAllowed };
+    }
+
+    // Extract notebook name if visible (e.g. Untitled4.ipynb)
+    const nbMatch = raw.match(/([^\s/\\]+\.ipynb)/i);
+    const nbName = nbMatch ? nbMatch[1] : "";
+    const isScratchNotebook =
+      /^(?:copy\s+of\s+)?(?:untitled|未命名|无标题|無標題)\d*\.ipynb$/i.test(nbName) ||
+      /\b(?:untitled|未命名|无标题|無標題)\d*\.ipynb\b/i.test(raw);
+    const docTitleBase = String(document.title || "")
+      .replace(/\s*[-–—]\s*(?:Google\s+)?Colab.*$/i, "")
+      .trim()
+      .toLowerCase();
+    const isCurrentTabSession =
+      lower.includes("当前会话") ||
+      lower.includes("目前的工作階段") ||
+      lower.includes("current session") ||
+      lower.includes("this session") ||
+      Boolean(docTitleBase && nbName && nbName.toLowerCase() === docTitleBase);
+
+    const downgradedHw = uniqueHws.find((h) => !isHardwareAllowed(h, targetHw, allowedTargets)) || "";
+    const compactLabel = [nbName || (isCurrentTabSession ? "当前页" : "会话"), downgradedHw]
+      .filter(Boolean)
+      .join("/");
+
+    // 1. Current sniping tab's own non-target session -> always safe to terminate
+    if (isCurrentTabSession) {
+      return { safeToTerminate: true, reason: downgradedHw ? "current_tab_downgraded" : "current_tab", label: compactLabel || "当前会话" };
+    }
+    // 2. Auto-created scratch notebook (Untitled*.ipynb) -> always safe to terminate
+    if (isScratchNotebook) {
+      return { safeToTerminate: true, reason: downgradedHw ? "scratch_downgraded" : "scratch_notebook", label: compactLabel || nbName };
+    }
+    // 3. Unnamed row showing a downgraded non-target GPU/CPU -> safe to terminate
+    if (!nbName && downgradedHw) {
+      return { safeToTerminate: true, reason: "unnamed_downgraded_hw", label: compactLabel || downgradedHw };
+    }
+    // 4. Different custom-named user notebook (e.g. train_lora.ipynb) -> preserve safely!
+    return { safeToTerminate: false, reason: "protected_named_notebook", label: nbName || "用户会话" };
+  }
+
+  async function confirmTerminateSessionDialog(excludeDlg) {
+    for (const dlg of getOpenDialogs()) {
+      if (dlg === excludeDlg) continue;
+      const txt = getDeepText(dlg).toLowerCase();
+      if (txt.includes("captcha") || txt.includes("sign in") || txt.includes("登录")) {
+        continue;
+      }
+      if (
+        txt.includes("terminate") ||
+        txt.includes("终止") ||
+        txt.includes("終止") ||
+        txt.includes("are you sure") ||
+        txt.includes("确定") ||
+        txt.includes("確定")
+      ) {
+        const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+        for (const btn of buttons) {
+          if (!isVisible(btn)) continue;
+          const bt = getDeepText(btn).trim().toLowerCase();
+          if (["ok", "yes", "terminate", "confirm", "确定", "確定", "是", "终止", "終止"].includes(bt)) {
+            btn.click();
+            await sleep(400);
+            return true;
+          }
+        }
+      }
+    }
+    return false;
+  }
+
+  async function closeManageSessionsDialog(dlg) {
+    if (!dlg) return;
+    const buttons = queryAllDeep("button, md-text-button, md-filled-button, md-icon-button, mwc-button", dlg);
+    for (const btn of buttons) {
+      if (!isVisible(btn)) continue;
+      const meta = getControlMeta(btn);
+      const t = meta.text.trim().toLowerCase();
+      const lbl = meta.label.toLowerCase();
+      if (
+        ["close", "done", "ok", "cancel", "关闭", "關閉", "完成", "确定", "取消", "×", "x"].includes(t) ||
+        lbl.includes("close") ||
+        lbl.includes("关闭")
+      ) {
+        btn.click();
+        await sleep(300);
+        return;
+      }
+    }
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
+    await sleep(250);
+  }
+
+  async function autoCleanManageSessionsDialog(manageDlg, targetHw, allowedTargets) {
+    const terminatedLabels = [];
+    const skippedProtected = [];
+    let foundAllowedTarget = "";
+    const maxKills = 6;
+
+    for (let step = 0; step < maxKills; step++) {
+      const dlgNow = detectManageSessionsDialog() || manageDlg;
+      if (!dlgNow || !isVisible(dlgNow)) break;
+      const buttons = findTerminateButtonsInDialog(dlgNow);
+      if (buttons.length === 0) break;
+
+      let clickedThisPass = false;
+      for (const btn of buttons) {
+        const row = findSessionRowForButton(btn, dlgNow);
+        const rowText = row ? `${getDeepText(row)} ${getDeepAttributesText(row)}` : "";
+        const verdict = classifySessionRowForCleanup(rowText, targetHw, allowedTargets);
+        if (verdict.reason.startsWith("target_")) {
+          foundAllowedTarget = verdict.label;
+          continue;
+        }
+        if (!verdict.safeToTerminate) {
+          if (verdict.label && !skippedProtected.includes(verdict.label)) {
+            skippedProtected.push(verdict.label);
+          }
+          continue;
+        }
+        btn.click();
+        await sleep(350);
+        await confirmTerminateSessionDialog(dlgNow);
+        await sleep(550);
+        terminatedLabels.push(verdict.label || "降级会话");
+        clickedThisPass = true;
+        break;
+      }
+      if (!clickedThisPass) break;
+    }
+
+    await closeManageSessionsDialog(detectManageSessionsDialog() || manageDlg);
+    return {
+      terminatedCount: terminatedLabels.length,
+      terminatedLabels,
+      skippedProtected,
+      foundAllowedTarget,
+    };
+  }
+
   async function handleTooManySessions(tooManyDlg, targetHw, allowedTargets, withPrev) {
     const downgradeToast = detectDowngradeToast();
     const downgradedTo = downgradeToast ? downgradeToast.hardware : "";
     if (downgradeToast && downgradeToast.element) {
       dismissDowngradeToast(downgradeToast.element);
     }
-    // Dismiss "会话太多" via Cancel / 取消 so the notebook tab is never wedged behind the modal
-    dismissInformationalDialog(tooManyDlg.dialog);
-    await sleep(350);
 
-    // If THIS sniping tab itself is attached to an unwanted downgraded runtime, terminate it right now
+    // 1. Try clicking "管理会话 / Manage sessions" to auto-terminate downgraded & Untitled scratch sessions!
+    let autoCleanedSessions = 0;
+    let terminatedLabels = [];
+    let skippedProtected = [];
+    let openedManage = false;
+
+    const dlgButtons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", tooManyDlg.dialog);
+    for (const btn of dlgButtons) {
+      if (!isVisible(btn)) continue;
+      const bt = getDeepText(btn).trim().toLowerCase();
+      if (
+        bt.includes("管理会话") ||
+        bt.includes("管理工作階段") ||
+        bt.includes("manage sessions") ||
+        bt.includes("セッションを管理") ||
+        bt.includes("세션 관리")
+      ) {
+        btn.click();
+        openedManage = true;
+        break;
+      }
+    }
+
+    if (openedManage) {
+      let manageDlg = null;
+      const deadline = Date.now() + 4500;
+      while (Date.now() < deadline) {
+        await sleep(300);
+        const found = detectManageSessionsDialog();
+        if (found) {
+          manageDlg = found;
+          if (findTerminateButtonsInDialog(found).length > 0) {
+            await sleep(250);
+            break;
+          }
+        }
+      }
+      if (manageDlg) {
+        const cleanRes = await autoCleanManageSessionsDialog(manageDlg, targetHw, allowedTargets);
+        autoCleanedSessions = cleanRes.terminatedCount;
+        terminatedLabels = cleanRes.terminatedLabels;
+        skippedProtected = cleanRes.skippedProtected;
+        if (cleanRes.foundAllowedTarget) {
+          return withPrev({
+            status: "connected",
+            gpuHint: cleanRes.foundAllowedTarget,
+            message: `在「管理会话」中检测到目标规格 ${cleanRes.foundAllowedTarget} 已在运行，通知后端接管`,
+          });
+        }
+      }
+    }
+
+    // Dismiss "会话太多" via Cancel / 取消 if it is still open
+    const stillTooMany = detectTooManySessionsDialog();
+    if (stillTooMany) {
+      dismissInformationalDialog(stillTooMany.dialog);
+      await sleep(350);
+    }
+
+    // If THIS sniping tab itself is still attached to an unwanted downgraded runtime, disconnect & delete it
     let releasedCurrentTab = false;
     const connAfter = isRuntimeConnected();
     if (connAfter.connected && !findMatchedAllowedTarget(connAfter, targetHw, allowedTargets)) {
       const disc = await disconnectAndDeleteCurrentRuntime();
       releasedCurrentTab = Boolean(disc.disconnected);
     }
-    const downNote = downgradedTo ? `（同时检测到静默降级为 ${downgradedTo}）` : "";
-    const relNote = releasedCurrentTab ? "，已自动断开当前页降级运行时并通知后端清理" : "，已关闭弹窗并通知后端检查清理降级会话";
+
+    const downNote = downgradedTo ? `（同时检测到降级为 ${downgradedTo}）` : "";
+    let actionNote = "，已关闭弹窗并通知后端检查清理降级会话";
+    if (autoCleanedSessions > 0) {
+      const summary = terminatedLabels.slice(0, 3).join("、");
+      actionNote = `，已在「管理会话」自动终止 ${autoCleanedSessions} 个降级/临时会话（${summary}）`;
+    } else if (releasedCurrentTab) {
+      actionNote = "，已自动断开当前页降级运行时并通知后端清理";
+    } else if (skippedProtected.length > 0) {
+      actionNote = `，检测到用户命名会话（${skippedProtected.slice(0, 2).join("、")}）已安全保留，通知后端检查降级实例`;
+    }
+
     return withPrev({
       status: "too_many_sessions",
       outcome: "miss",
       downgradedTo,
+      autoCleanedSessions,
+      terminatedSummary: terminatedLabels.slice(0, 4).join(", "),
       releasedCurrentTab,
-      backoffSec: 35,
-      message: `Colab 弹出「会话太多」上限提示${downNote}${relNote}`,
+      backoffSec: autoCleanedSessions > 0 || releasedCurrentTab ? 20 : 35,
+      message: `Colab 弹出「会话太多」${downNote}${actionNote}`,
     });
   }
 
-  async function runAttempt(targetHw, highMem, allowedTargets) {
+  function resolveBackendHwHint(backendHints, targetHw, allowedTargets) {
+    if (!backendHints || typeof backendHints !== "object") {
+      return { hasInfo: false, matchedAllowed: "", downgradedHw: "", emptyOnBackend: false };
+    }
+    const active = Array.isArray(backendHints.activeHardwares)
+      ? backendHints.activeHardwares.map(normalizeHwName).filter(Boolean)
+      : [];
+    const downgraded = Array.isArray(backendHints.downgradedHardwares)
+      ? backendHints.downgradedHardwares.map(normalizeHwName).filter(Boolean)
+      : [];
+    const matchedAllowed = active.find((h) => isHardwareAllowed(h, targetHw, allowedTargets)) || "";
+    const downgradedHw =
+      downgraded[0] ||
+      (!matchedAllowed ? active.find((h) => !isHardwareAllowed(h, targetHw, allowedTargets)) || "" : "");
+    const emptyOnBackend = Boolean(backendHints.watching && Number(backendHints.activeCount) === 0 && active.length === 0);
+    return {
+      hasInfo: Boolean(backendHints.watching || active.length > 0 || downgraded.length > 0),
+      matchedAllowed,
+      downgradedHw,
+      emptyOnBackend,
+    };
+  }
+
+  async function runAttempt(targetHw, highMem, allowedTargets, backendHints) {
     // 1. Strict Human Safety Gate first (NEVER touch login/CAPTCHA)
     const gate = detectHumanGate();
     if (gate) return { status: "paused_human", ...gate };
@@ -926,6 +1343,29 @@
     const tooManyFirst = detectTooManySessionsDialog();
     if (tooManyFirst) {
       return await handleTooManySessions(tooManyFirst, targetHw, allowedTargets, (x) => x);
+    }
+
+    // 2b. If an open "管理会话 / Active sessions" dialog is already on screen, auto-clean and close it
+    const existingManageDlg = detectManageSessionsDialog();
+    if (existingManageDlg) {
+      const cleanRes = await autoCleanManageSessionsDialog(existingManageDlg, targetHw, allowedTargets);
+      if (cleanRes.foundAllowedTarget) {
+        return {
+          status: "connected",
+          gpuHint: cleanRes.foundAllowedTarget,
+          message: `在「管理会话」中检测到目标规格 ${cleanRes.foundAllowedTarget} 已在运行，通知后端接管`,
+        };
+      }
+      if (cleanRes.terminatedCount > 0) {
+        return {
+          status: "too_many_sessions",
+          outcome: "miss",
+          autoCleanedSessions: cleanRes.terminatedCount,
+          terminatedSummary: cleanRes.terminatedLabels.slice(0, 4).join(", "),
+          backoffSec: 20,
+          message: `已在「管理会话」自动终止 ${cleanRes.terminatedCount} 个降级/临时会话（${cleanRes.terminatedLabels.slice(0, 3).join("、")}），即将重新抢卡`,
+        };
+      }
     }
 
     // 3. Detect & dismiss any stale "Cannot connect to GPU backend" notice BEFORE conn.connecting,
@@ -956,7 +1396,7 @@
       return out;
     };
 
-    // 4. Inspect current connection AND bottom-left silent GPU downgrade toast
+    // 4. Inspect current connection, downgrade toast, AND backend hardware hints
     const downgradeToast = detectDowngradeToast();
     const conn = isRuntimeConnected();
     const matchedHw = findMatchedAllowedTarget(conn, targetHw, allowedTargets);
@@ -971,14 +1411,17 @@
       };
     }
 
-    // Detect silent downgrade (e.g. requested H100, Colab connected A100/L4/T4 or CPU instead)
+    const bh = resolveBackendHwHint(backendHints, targetHw, allowedTargets);
+
+    // Detect silent downgrade from toast, toolbar tooltip/text, OR backend active hardware telemetry
     const observedDowngradeHw =
       (downgradeToast && downgradeToast.hardware) ||
       (conn.connected && conn.isCpu
         ? "CPU"
         : conn.connected && conn.gpuHint && conn.gpuHint !== "GPU"
         ? normalizeHwName(conn.gpuHint)
-        : "");
+        : "") ||
+      (conn.connected ? bh.downgradedHw : "");
     const isUnwantedDowngrade = Boolean(
       (downgradeToast && (!observedDowngradeHw || !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))) ||
         (conn.connected &&
@@ -989,11 +1432,32 @@
       return await handleUnwantedDowngrade(targetHw, observedDowngradeHw, downgradeToast, withPrev);
     }
 
+    // CRITICAL ANTI-MISCLICK GUARD:
+    // If the tab is ALREADY connected to a generic "GPU" meter (without visible model text after toast faded),
+    // NEVER fall through to openChangeRuntimeDialog() and click wildly on top of a live runtime!
+    if (conn.connected) {
+      if (bh.matchedAllowed) {
+        return withPrev({
+          status: "connected",
+          gpuHint: bh.matchedAllowed,
+          message: `后端已核验网页端连上目标规格 ${bh.matchedAllowed}`,
+        });
+      }
+      if (bh.emptyOnBackend) {
+        // Backend already released the downgraded GPU via API, leaving stale connected meters on this tab -> disconnect cleanly
+        return await handleUnwantedDowngrade(targetHw, "已释放降级卡", downgradeToast, withPrev);
+      }
+      return withPrev({
+        status: "waiting",
+        message: `网页端已连上 GPU（型号核验中），等待 ColabHub 后端确认是否为 ${targetHw}（跳过盲点重选）`,
+      });
+    }
+
     if (conn.connecting) {
       return withPrev({ status: "waiting", message: "Colab 网页端正在分配/连接中，等待结果" });
     }
 
-    // 5. Open Change Runtime Type dialog & select target hardware (do NOT blind-connect if dialog fails)
+    // 5. Open Change Runtime Type dialog & select target hardware (ONLY when cleanly disconnected!)
     const opened = await openChangeRuntimeDialog();
     const dlg = opened ? findActiveRuntimeDialog() : null;
     if (!opened || !dlg) {
@@ -1021,7 +1485,7 @@
 
     // Saving a new runtime type may already trigger auto-connect; click Connect only if not already connecting/connected
     const midConn = isRuntimeConnected();
-    if (!midConn.connecting && !findMatchedAllowedTarget(midConn, targetHw, allowedTargets)) {
+    if (!midConn.connecting && !midConn.connected) {
       const clicked = await triggerConnectButton();
       if (!clicked && !isRuntimeConnected().connecting) {
         return withPrev({ status: "retry", message: "未找到 Connect 按钮（可能正在连接或页面未完全加载）" });
@@ -1131,7 +1595,7 @@
       return false;
     }
     if (msg && msg.type === "COLABHUB_RUN_ATTEMPT") {
-      runAttempt(msg.target, Boolean(msg.highMem), msg.allowedTargets)
+      runAttempt(msg.target, Boolean(msg.highMem), msg.allowedTargets, msg.backendHints)
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ status: "error", message: err?.message || String(err) }));
       return true;

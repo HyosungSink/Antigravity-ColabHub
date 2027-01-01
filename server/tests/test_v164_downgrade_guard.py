@@ -209,41 +209,84 @@ def test_extension_too_many_sessions_heartbeat_triggers_immediate_recovery(tmp_p
     assert hm["total_hits"] == 0
 
 
+def test_extension_state_exposes_backend_downgraded_hardwares(tmp_path: Path):
+    """get_extension_state exposes non-baseline downgraded GPUs so content.js never misclicks when toolbar hides model name."""
+    _setup_account(tmp_path)
+
+    baseline_t4 = _make_assignment("ep-base-t4", "T4", "runtimes/r-base")
+    down_l4 = _make_assignment("ep-new-l4", "L4", "runtimes/r-l4")
+    live_list = [baseline_t4]
+
+    mgr = web_sniper_bridge.WebSniperManager(
+        engine=MagicMock(),
+        list_assignments_fn=lambda _aid: list(live_list),
+        unassign_endpoint_fn=lambda _a, _e, _r: True,
+        auto_start_bridge=False,
+    )
+    mgr.start_watch(accelerator="H100", account="u@example.com")
+    with mgr._lock:
+        mgr._stop_event.set()
+
+    live_list.append(down_l4)
+    st = mgr.get_extension_state()
+    assert st["backend_has_new_gpu"] is False
+    assert st["backend_downgraded_hardwares"] == ["L4"]
+    assert "L4" in st["backend_active_hardwares"]
+    # Pre-existing baseline T4 must NOT be listed in backend_downgraded_hardwares
+    assert "T4" not in st["backend_downgraded_hardwares"]
+
+
 def test_extension_content_and_background_guard_ordering():
-    """Verify extension/content.js checks '会话太多' and backend error dialogs BEFORE conn.connecting, and background.js handles recovery/pause."""
+    """Verify extension/content.js checks '会话太多', Manage Sessions auto-cleanup, and anti-misclick conn.connected guard BEFORE openChangeRuntimeDialog."""
     content_js = (REPO_ROOT / "extension" / "content.js").read_text(encoding="utf-8")
     bg_js = (REPO_ROOT / "extension" / "background.js").read_text(encoding="utf-8")
     manifest = json.loads((REPO_ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
 
-    assert manifest["version"] == "1.6.4"
-    assert 'EXT_VERSION = "1.6.4"' in bg_js
+    assert manifest["version"] == "1.6.5"
+    assert 'EXT_VERSION = "1.6.5"' in bg_js
 
     # Key handlers present in content.js
     for symbol in (
         "function detectTooManySessionsDialog()",
         "function detectDowngradeToast()",
+        "function getConnectWidgetMeta()",
+        "function detectManageSessionsDialog()",
+        "function classifySessionRowForCleanup(",
+        "async function autoCleanManageSessionsDialog(",
+        "async function confirmRuntimeChangeDialog()",
         "async function disconnectAndDeleteCurrentRuntime()",
         "async function handleUnwantedDowngrade(",
         "async function handleTooManySessions(",
+        "function resolveBackendHwHint(",
         "所选的 gpu 类型不可用",
         "会话太多",
         "too many sessions",
+        "管理会话",
         "断开连接并删除运行时",
     ):
         assert symbol in content_js, f"Missing expected symbol/pattern in content.js: {symbol}"
 
-    # Verify ordering inside runAttempt: detectTooManySessionsDialog & detectBackendErrorDialog come BEFORE conn.connecting!
+    # Verify ordering inside runAttempt:
+    # 1. detectTooManySessionsDialog & detectBackendErrorDialog come BEFORE conn.connecting
+    # 2. Anti-misclick `if (conn.connected)` guard comes BEFORE openChangeRuntimeDialog()
     run_body = content_js.split("async function runAttempt(", 1)[1]
     idx_too_many = run_body.index("detectTooManySessionsDialog()")
     idx_stale_err = run_body.index("detectBackendErrorDialog()")
+    idx_conn_guard = run_body.index("if (conn.connected)")
     idx_connecting = run_body.index("if (conn.connecting)")
+    idx_open_change = run_body.index("await openChangeRuntimeDialog()")
     assert idx_too_many < idx_connecting
     assert idx_stale_err < idx_connecting
+    assert idx_conn_guard < idx_open_change
 
-    # Verify background.js passes allowedTargets, triggers cleanup_downgraded, and guards tooManySessionsStreak
+    # Verify background.js passes allowedTargets & backendHints, triggers cleanup_downgraded, and handles autoCleanedSessions
     for symbol in (
         "allowedTargets: targets",
+        "backendHints",
+        "downgradedHardwares",
         "cleanup_downgraded = true",
+        "auto_cleaned_sessions",
+        "autoCleanedSessions",
         "recovered_downgraded",
         "tooManySessionsStreak",
         'reason: "too_many_sessions"',

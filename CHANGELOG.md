@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.6.5 (2027-01-01)
+- **Automatic "Manage Sessions" (`管理会话`) Self-Cleanup & Connected-Downgrade Anti-Misclick Guard (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
+  - Upgraded `"Too many sessions"` (`会话太多`) handling in `extension/content.js` to click **`管理会话` (`Manage sessions`)** and automatically terminate safe-to-clean sessions (current sniping tab's non-target session, `Untitled*.ipynb` / `未命名*.ipynb` scratch sessions, and unnamed downgraded GPU rows) — confirming secondary prompts and closing the dialog cleanly so sniping resumes automatically without manual intervention, while strictly protecting custom-named user notebooks and any session already running an allowed target GPU.
+  - Upgraded `getConnectWidgetMeta()` / `isRuntimeConnected()` to inspect `<colab-connect-button>` `aria-label` / `title` / tooltip attributes in addition to visible text, catching downgraded GPUs (`L4`, `T4`, `A100`) even after Colab's bottom-left snackbar auto-dismisses.
+  - Exposed `backend_downgraded_hardwares` from `WebSniperManager.get_extension_state()` into `extension/background.js` -> `content.js` (`backendHints`), and added an explicit anti-misclick guard (`if (conn.connected)` before `openChangeRuntimeDialog()`) so the extension **never** opens Change Runtime Type or misclicks on top of an already-connected downgraded GPU — immediately disconnecting & deleting it (or waiting for backend confirmation) instead.
+  - Added `confirmRuntimeChangeDialog()` after clicking `Save` in `selectHardwareInDialog()` so Colab's `"Changing runtime type will terminate your current session"` confirmation modal never stalls a round.
+
 ## v1.6.4 (2027-01-01)
 - **Web Sniper Silent GPU Downgrade Auto-Release & "Too Many Sessions" Recovery (`extension/content.js`, `extension/background.js`, `server/web_sniper_bridge.py`)**:
   - Detected Colab Web's silent GPU downgrade snackbar (`"所选的 GPU 类型不可用。您现在已连接到 A100/L4/T4。"` / `"The selected GPU type is unavailable. You are now connected to ..."`) and non-target active runtimes in `extension/content.js`; automatically disconnects and deletes the unwanted downgraded runtime on the sniping tab via `"Disconnect and delete runtime"` (`断开连接并删除运行时`) while still accepting cards listed in the user's configured fallback queue.

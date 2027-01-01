@@ -431,7 +431,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.4"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.6.5"},
                     )
                     return
                 if route == "/pair":
@@ -622,6 +622,7 @@ class WebSniperManager:
         self._backend_active_endpoints: list[str] = []
         self._backend_active_hardwares: list[str] = []
         self._backend_new_hardwares: list[str] = []
+        self._backend_downgraded_hardwares: list[str] = []
         self._backend_has_new_gpu: bool = False
 
         token, port = ensure_bridge_credentials(preferred_port=preferred_port)
@@ -1120,6 +1121,7 @@ class WebSniperManager:
             self._backend_active_endpoints = []
             self._backend_active_hardwares = []
             self._backend_new_hardwares = []
+            self._backend_downgraded_hardwares = []
             self._backend_has_new_gpu = False
             self._status_text = (
                 f"已预约网页抢卡接管（{sched_dt.astimezone().strftime('%H:%M:%S')} 开始 · {chain_label}）"
@@ -1181,6 +1183,7 @@ class WebSniperManager:
             self._backend_active_endpoints = []
             self._backend_active_hardwares = []
             self._backend_new_hardwares = []
+            self._backend_downgraded_hardwares = []
             self._backend_has_new_gpu = False
             if was:
                 self._status_text = "已手动停止网页抢卡监听"
@@ -1825,8 +1828,8 @@ class WebSniperManager:
             "adopting_async": adopting_async,
         }
 
-    def _refresh_backend_runtime_hint(self) -> tuple[list[str], list[str], list[str], bool]:
-        """Short-cached backend runtime check so Chrome extension detects background-tab WS false disconnects."""
+    def _refresh_backend_runtime_hint(self) -> tuple[list[str], list[str], list[str], list[str], bool]:
+        """Short-cached backend runtime check so Chrome extension detects false disconnects and silent downgrades."""
         now = time.monotonic()
         with self._lock:
             if self._backend_cache_mono > 0.0 and (now - self._backend_cache_mono) < 8.0:
@@ -1834,6 +1837,7 @@ class WebSniperManager:
                     list(self._backend_active_endpoints),
                     list(self._backend_active_hardwares),
                     list(self._backend_new_hardwares),
+                    list(self._backend_downgraded_hardwares),
                     self._backend_has_new_gpu,
                 )
             aid = self._account_id or get_active_account_id(load_settings()) or ""
@@ -1846,7 +1850,7 @@ class WebSniperManager:
                 if t.get("accelerator")
             }
         if not aid:
-            return [], [], [], False
+            return [], [], [], [], False
         try:
             assignments = self._list_assignments_fn(aid)
         except Exception:
@@ -1857,11 +1861,13 @@ class WebSniperManager:
                     list(self._backend_active_endpoints),
                     list(self._backend_active_hardwares),
                     list(self._backend_new_hardwares),
+                    list(self._backend_downgraded_hardwares),
                     self._backend_has_new_gpu,
                 )
         eps: list[str] = []
         hws: list[str] = []
         new_hws: list[str] = []
+        downgraded_hws: list[str] = []
         has_new_gpu = False
         for a in assignments:
             ep = str(getattr(a, "endpoint", "") or "")
@@ -1872,25 +1878,23 @@ class WebSniperManager:
             hw = hardware_label(acc_val)
             eps.append(ep)
             hws.append(hw)
-            if (
-                watching
-                and hw != "CPU"
-                and ep not in baseline
-                and ep not in rejected
-                and (not target_hws or hw.upper() in target_hws)
-            ):
-                has_new_gpu = True
-                new_hws.append(hw)
+            if watching and ep not in baseline and ep not in rejected:
+                if target_hws and hw.upper() not in target_hws:
+                    downgraded_hws.append(hw)
+                elif hw != "CPU":
+                    has_new_gpu = True
+                    new_hws.append(hw)
         with self._lock:
             self._backend_cache_mono = now
             self._backend_active_endpoints = eps
             self._backend_active_hardwares = hws
             self._backend_new_hardwares = new_hws
+            self._backend_downgraded_hardwares = downgraded_hws
             self._backend_has_new_gpu = has_new_gpu
-        return eps, hws, new_hws, has_new_gpu
+        return eps, hws, new_hws, downgraded_hws, has_new_gpu
 
     def get_extension_state(self) -> dict[str, Any]:
-        eps, hws, new_hws, has_new_gpu = self._refresh_backend_runtime_hint()
+        eps, hws, new_hws, downgraded_hws, has_new_gpu = self._refresh_backend_runtime_hint()
         with self._lock:
             primary_hw = str(self._targets_queue[0]["accelerator"]) if self._targets_queue else ""
             op_win = evaluate_off_peak_window(
@@ -1925,6 +1929,7 @@ class WebSniperManager:
                 "backend_active_count": len(eps),
                 "backend_active_hardwares": hws,
                 "backend_new_hardwares": new_hws,
+                "backend_downgraded_hardwares": downgraded_hws,
                 "backend_has_new_gpu": has_new_gpu,
             }
 

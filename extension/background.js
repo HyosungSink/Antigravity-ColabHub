@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.6.4";
+const EXT_VERSION = "1.6.5";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -529,11 +529,28 @@ async function syncAndRunTick(forceAttempt = false) {
     }
 
     try {
+      const backendHints = remoteState
+        ? {
+            watching: Boolean(remoteState.watching),
+            activeCount: Number(remoteState.backend_active_count || 0),
+            activeHardwares: Array.isArray(remoteState.backend_active_hardwares)
+              ? remoteState.backend_active_hardwares
+              : [],
+            newHardwares: Array.isArray(remoteState.backend_new_hardwares)
+              ? remoteState.backend_new_hardwares
+              : [],
+            downgradedHardwares: Array.isArray(remoteState.backend_downgraded_hardwares)
+              ? remoteState.backend_downgraded_hardwares
+              : [],
+            hasNewGpu: Boolean(remoteState.backend_has_new_gpu),
+          }
+        : null;
       const reply = await sendAttemptWithInjectFallback(tab.id, {
         type: "COLABHUB_RUN_ATTEMPT",
         target: targetHw,
         highMem,
         allowedTargets: targets,
+        backendHints,
         attempt: nextAttempt,
       });
 
@@ -686,6 +703,9 @@ async function syncAndRunTick(forceAttempt = false) {
           hbBody.cleanup_downgraded = true;
           if (reply.downgradedTo) hbBody.downgraded_to = String(reply.downgradedTo);
           if (reply.released || reply.releasedCurrentTab) hbBody.released_in_browser = true;
+          if (Number(reply.autoCleanedSessions || 0) > 0) {
+            hbBody.auto_cleaned_sessions = Number(reply.autoCleanedSessions);
+          }
           if (isTooMany) hbBody.too_many_sessions = true;
         }
         if (prevMissPayload) {
@@ -698,14 +718,16 @@ async function syncAndRunTick(forceAttempt = false) {
 
       // Smart auto-recovery vs. safe pause for Colab "会话太多 / Too many sessions":
       if (isTooMany) {
+        const browserCleaned = Number(reply.autoCleanedSessions || 0);
         const backendRecovered = Number(hbResp?.recovered_downgraded || 0);
-        const recoveredAny = backendRecovered > 0 || Boolean(reply.releasedCurrentTab);
+        const recoveredAny =
+          browserCleaned > 0 || backendRecovered > 0 || Boolean(reply.releasedCurrentTab);
         const prevStreak = Number(curRt.tooManySessionsStreak || 0);
         const nextStreak = recoveredAny ? 0 : prevStreak + 1;
 
         if (!recoveredAny && nextStreak >= 2) {
           const pauseMsg =
-            "Colab 持续提示「会话太多」且后端未发现可自动清理的降级实例，请在 Chrome 点击「管理会话」终止不需要的旧会话后继续";
+            "Colab 持续提示「会话太多」，且未发现可自动清理的降级或临时会话（仅剩您自定义的命名会话），请在 Chrome 点击「管理会话」确认清理后继续";
           await setConfig({ enabled: false });
           if (myGen === runGeneration) {
             await chrome.alarms.clear(ALARM_TICK);
@@ -742,9 +764,13 @@ async function syncAndRunTick(forceAttempt = false) {
           return;
         }
 
-        const waitSec = recoveredAny ? Math.max(interval, 35) : Math.max(interval, 45);
+        const waitSec = recoveredAny
+          ? Math.max(20, Math.min(interval, Number(reply.backoffSec || 25)))
+          : Math.max(interval, 45);
+        const totalCleaned = browserCleaned + backendRecovered;
+        const cleanDetail = reply.terminatedSummary ? `（${reply.terminatedSummary}）` : "";
         const recMsg = recoveredAny
-          ? `已自动释放${backendRecovered > 0 ? ` ${backendRecovered} 台` : ""}网页降级实例腾出会话槽位，${waitSec}s 后继续抢 ${effTarget}`
+          ? `已自动清理${totalCleaned > 0 ? ` ${totalCleaned} 个` : ""}降级/临时会话${cleanDetail}腾出名额，${waitSec}s 后继续抢 ${effTarget}`
           : `Colab 提示「会话太多」，已关闭弹窗并等待 ${waitSec}s 让会话释放后自动重试（第 ${nextStreak}/2 次）`;
         await updateRuntime(
           {

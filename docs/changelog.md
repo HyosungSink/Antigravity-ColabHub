@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.6.5
+
+- **「会话太多」自动进「管理会话」清理 + 已连降级卡防误点加固（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：
+  - 升级 `会话太多 / Too many sessions` 处理逻辑：不再仅仅点击取消，而是自动进入 **`管理会话`（`Manage sessions`）**，逐行识别并自动点击 **`终止`（`Terminate`）** 清理当前页非目标会话、`Untitled*.ipynb` / `未命名*.ipynb` 临时抢卡会话以及无名降级 GPU 会话，完成后自动关闭弹窗并继续抢卡（严格保护用户自定义命名的独立笔记本会话与已命中目标规格的会话）。
+  - 升级 `colab-connect-button` 解析（`getConnectWidgetMeta()`）：同时读取工具栏 `aria-label` / `title` / `tooltip` 属性，即使左下角降级提示条已自动消失，也能准确识别出当前连上的 `L4` / `T4` / `A100` 并直接断开删除，不再误判为未知 GPU。
+  - 新增后端 `backend_downgraded_hardwares` 透传与前端 **防误点保护**：只要页面处于 `conn.connected` 状态，严禁再进入「更改运行时类型」反复盲点；若后端确认是降级卡或已在云端释放，立刻断开删除当前页运行时再干净重试，并在点击保存后自动处理「更改运行时类型将终止当前会话」确认框。
+
 ## v1.6.4
 
 - **彻底解决网页抢卡静默降级（H100 → A100/L4/T4）与「会话太多」卡死循环（`extension/content.js`、`extension/background.js`、`server/web_sniper_bridge.py`）**：
