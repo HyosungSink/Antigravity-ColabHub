@@ -61,7 +61,7 @@ def _is_pid_alive(pid: int) -> bool:
         return False
     except PermissionError:
         return True
-    except OSError:
+    except (OSError, SystemError, ValueError):
         return False
 
 
@@ -128,6 +128,18 @@ def start_detached_daemon(
     log_path = logs_dir() / "daemon.log"
     daemon_script = str((_SERVER_DIR / "daemon.py").resolve())
 
+    popen_kwargs: dict[str, Any] = {
+        "stdin": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    if sys.platform == "win32":
+        popen_kwargs["creationflags"] = (
+            getattr(subprocess, "DETACHED_PROCESS", 0)
+            | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+        )
+    else:
+        popen_kwargs["start_new_session"] = True
+
     with open(log_path, "a", encoding="utf-8") as log_fh:
         proc = subprocess.Popen(
             [
@@ -140,11 +152,9 @@ def start_detached_daemon(
                 "--max-empty-sweeps",
                 str(max(1, int(max_empty_sweeps))),
             ],
-            stdin=subprocess.DEVNULL,
             stdout=log_fh,
             stderr=log_fh,
-            start_new_session=True,
-            close_fds=True,
+            **popen_kwargs,
         )
 
     # Wait briefly for child to write pid/status
@@ -172,7 +182,7 @@ def stop_detached_daemon() -> dict[str, Any]:
             while time.monotonic() < deadline and _is_pid_alive(pid):
                 time.sleep(0.1)
             if _is_pid_alive(pid):
-                os.kill(pid, signal.SIGKILL)
+                os.kill(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
             stopped = True
         except OSError:
             pass
@@ -210,17 +220,47 @@ def trigger_supervisor_hot_reload(reason: str = "manual") -> dict[str, Any]:
 
 def _acquire_single_instance_lock(lock_path: Path) -> Optional[Any]:
     lock_path.parent.mkdir(parents=True, exist_ok=True)
-    fh = open(lock_path, "w", encoding="utf-8")
+    fh = open(lock_path, "a+b")
     try:
-        import fcntl
+        if sys.platform == "win32":
+            import msvcrt
 
-        fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        fh.write(str(os.getpid()))
-        fh.flush()
+            fh.seek(0, os.SEEK_END)
+            if fh.tell() == 0:
+                fh.write(b"0")
+                fh.flush()
+            fh.seek(0)
+            msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fh.seek(0)
+            fh.truncate()
+            fh.write(str(os.getpid()).encode("ascii"))
+            fh.flush()
         return fh
     except OSError:
-        fh.close()
+        try:
+            fh.close()
+        except OSError:
+            pass
         return None
+
+
+def _release_single_instance_lock(lock_fh: Any) -> None:
+    try:
+        if sys.platform == "win32":
+            import msvcrt
+
+            lock_fh.seek(0)
+            msvcrt.locking(lock_fh.fileno(), msvcrt.LK_UNLCK, 1)
+    except OSError:
+        pass
+    try:
+        lock_fh.close()
+    except OSError:
+        pass
 
 
 def _run_daemon_loop(
@@ -371,10 +411,7 @@ def _run_daemon_loop(
                 daemon_pid_path().unlink()
         except OSError:
             pass
-        try:
-            lock_fh.close()
-        except OSError:
-            pass
+        _release_single_instance_lock(lock_fh)
     return 0
 
 
