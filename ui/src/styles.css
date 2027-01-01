@@ -2150,3 +2150,176 @@ html, body {
   border-color: rgba(34, 197, 94, 0.4);
   color: #22c55e;
 }
+
+
+/* ==================== P0 Watchdog, Detached Jobs, Loss Curve & SSH Forwards ==================== */
+
+.p0-strip {
+  margin-top: 8px;
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--surface-2, rgba(128, 128, 128, 0.06));
+  border: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.p0-strip-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.p0-drawer {
+  padding-top: 8px;
+  border-top: 1px dashed var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.fwd-chip-row {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  align-items: center;
+}
+
+.fwd-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  background: var(--ok-bg);
+  color: var(--ok);
+  border: 1px solid color-mix(in srgb, var(--ok) 30%, transparent);
+}
+
+.fwd-chip button {
+  background: none;
+  border: none;
+  color: inherit;
+  cursor: pointer;
+  padding: 0 2px;
+  font-size: 12px;
+  line-height: 1;
+}
+
+.ssh-cmd-pre {
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 8px 10px;
+  border-radius: 6px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+  overflow-x: auto;
+  white-space: pre-wrap;
+  word-break: break-all;
+  margin: 0;
+}
+
+.sniper-init-col {
+  margin-top: 8px;
+}
+
+.djob-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.djob-row {
+  padding: 10px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--surface-2, rgba(128, 128, 128, 0.05));
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.djob-row.djob-selected {
+  border-color: var(--accent);
+}
+
+.djob-detail-panel {
+  margin-top: 10px;
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.loss-chart-box {
+  padding: 8px 10px;
+  border-radius: 8px;
+  background: var(--bg-tertiary);
+  border: 1px solid var(--border);
+}
+
+.loss-chart-svg {
+  width: 100%;
+  height: 110px;
+  display: block;
+}
+
+.djob-err-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.djob-err-btn {
+  text-align: left;
+  font-family: var(--font-mono);
+  font-size: 11px;
+  padding: 4px 8px;
+  border-radius: 6px;
+  border: 1px solid color-mix(in srgb, var(--danger) 35%, transparent);
+  background: var(--danger-bg);
+  color: var(--danger);
+  cursor: pointer;
+}
+
+.djob-log-box {
+  max-height: 260px;
+  overflow: auto;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--bg-tertiary);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  line-height: 1.45;
+  padding: 6px 0;
+}
+
+.djob-log-line {
+  display: flex;
+  gap: 8px;
+  padding: 1px 10px;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.djob-log-line.is-error-line {
+  background: var(--danger-bg);
+  color: var(--danger);
+}
+
+.djob-log-line.is-jump-target {
+  outline: 1px solid var(--danger);
+}
+
+.djob-ln {
+  min-width: 34px;
+  color: var(--text-tertiary, #888);
+  text-align: right;
+  user-select: none;
+  flex-shrink: 0;
+}

@@ -23,12 +23,19 @@ description: All-in-one Google Colab workbench, GPU sniper, 4-minute background 
 - `mount_colab_drive(action="start", session="", job_id="", mount_path="/content/drive", account="")`: Official Colab `credentials-propagation` Drive mount (`start` → browser Allow → `confirm`).
 - `colab_list_files`, `colab_upload_file`, `colab_download_file`, `colab_delete_file`
 
-### Runtime Lifecycle, Background Keep-Alive & GPU Sniper
+### Runtime Lifecycle, Background Keep-Alive, Watchdog & GPU Sniper
 - `create_colab_runtime`, `inspect_colab_runtime`, `restart_colab_kernel`, `interrupt_colab_kernel`, `stop_colab_runtime`, `get_colab_web_url`
 - `colab_runtime_keepalive(enabled=None, trigger=True, account="")`: Toggle 4-minute cross-account silent WebSocket keep-alive (idle kernels receive `_agy_keepalive = 1`, busy kernels receive `kernel_info_request`), and/or trigger an immediate heartbeat sweep.
-- `colab_sniper_start(accelerator, high_mem=False, interval=30, account="")`: Start background GPU/TPU/CPU auto-queue (15–300s interval, automatic 429 backoff, auto-stops & probes specs on acquisition).
-- `colab_sniper_status()`: Inspect sniper queue attempts, backoff ETA, acquired runtime, and rolling logs.
-- `colab_sniper_stop()`: Stop the active sniper queue immediately.
+- `colab_watchdog(action="status", session="", account="", max_runtime_minutes=None, idle_stop_minutes=None, extend_hours=2.0, spending_cap_cu=None, balance_floor_cu=None, keep_paths=None, keep_dest_dir=None)`: Deploy/extend (+2h)/disable cloud-side Colab VM auto-stop watchdog (survives client close/sleep, checks GPU util & detached jobs, syncs `keep_paths` before stopping) and local CU hard circuit breakers (`spending_cap_cu`, `balance_floor_cu`).
+- `colab_sniper_start(accelerator, high_mem=False, interval=30, account="", fallback_accelerators="", min_vram_gb=0.0, accounts="", start_at="", init_script="")`: Start advanced GPU sniper with Min VRAM Guard (e.g. `min_vram_gb=80` to reject downgraded A100 40GB), multi-GPU priority fallback (`"A100,L4"`), multi-account rotation (`accounts="all"`), Anti-Duplicate timeout reconciliation, scheduled start (`"02:30"`), post-acquire init script, and automatic 429 backoff.
+- `colab_sniper_status()` / `colab_sniper_stop()`: Inspect or stop the active sniper queue.
+
+### Detached Long Jobs (0-Token Telemetry) & Direct SSH / Port Forwarding
+- `colab_job_start(code="", command="", file_path="", label="", session="", accelerator="", high_mem=False, auto_create=True, auto_stop_on_complete=False, account="")`: Launch detached background training/inference jobs directly on the Colab VM (`/tmp/colabhub_jobs/<job_id>/`), returning immediately without hitting the 180s sync timeout.
+- `colab_job_logs(job_id="", tail_lines=120, offset_bytes=0, account="")`: List detached jobs or inspect tail/offset logs with 0-LLM-Token parsed tqdm/Epoch progress, Auto-ETA, Loss/Val-Loss curve series, and error-line highlights.
+- `colab_job_stop(job_id, account="")`: Terminate a detached job process group cleanly.
+- `colab_ssh_config(session="", account="", identity="", write_ssh_config=False, force=False)`: Generate ControlMaster OpenSSH command & `~/.ssh/config` stanza (auto-Ed25519 key, multi-account Keychain + no-TUN proxy bridge).
+- `colab_port_forward(action="list", remote_port=None, local_port=None, session="", account="", label="", force=False)`: Multiplex TensorBoard (`6006`), Gradio (`7860`), vLLM/OpenAI (`8000`), ComfyUI (`8188`), Jupyter (`8888`) or custom ports to `127.0.0.1` over one ControlMaster tunnel.
 
 ## Workflow Tips
 1. Check `get_colab_status(all_accounts=True)` first to confirm CU balance, active runtimes, and proxy/keep-alive health.

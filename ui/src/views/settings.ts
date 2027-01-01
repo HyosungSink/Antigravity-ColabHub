@@ -266,6 +266,61 @@ export function renderSettingsPanel(snap: Snapshot): string {
       </div>
 
       <div class="settings-group">
+        <div class="settings-group-title">成本硬熔断与停机产物同步（Keep Plan）</div>
+        <div class="settings-grid">
+          <div class="field-col">
+            <label class="field-label" for="set-balance-floor">账户余额底线硬熔断 (CU · 0=关闭)</label>
+            <input
+              id="set-balance-floor"
+              class="code-input"
+              type="number"
+              min="0"
+              max="100000"
+              step="5"
+              value="${state.settingsBalanceFloorDraft}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-spending-cap">默认单次会话消费上限 (CU · 0=不限)</label>
+            <input
+              id="set-spending-cap"
+              class="code-input"
+              type="number"
+              min="0"
+              max="100000"
+              step="5"
+              value="${state.settingsSpendingCapDraft}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-keep-paths">停机前自动备份路径（逗号分隔）</label>
+            <input
+              id="set-keep-paths"
+              class="code-input"
+              type="text"
+              placeholder="如 /content/checkpoints, /content/outputs"
+              value="${escapeHtml(state.settingsKeepPathsDraft)}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="set-keep-dest">产物同步目标目录（需挂载 Drive）</label>
+            <input
+              id="set-keep-dest"
+              class="code-input"
+              type="text"
+              placeholder="/content/drive/MyDrive/colabhub_keep"
+              value="${escapeHtml(state.settingsKeepDestDraft)}"
+              ${state.savingSettings ? "disabled" : ""}
+            />
+          </div>
+        </div>
+        <div class="tiny-label">触及余额底线或消费上限时，会先自动同步 Keep Plan 路径到 Google Drive，再自动释放付费 GPU/TPU 止损。单实例定时关机 / +2h 续期可在「概览」实例卡片内操作。</div>
+      </div>
+
+      <div class="settings-group">
         <div class="settings-group-title">闲置预警（关闭保活时生效）、余额预警与执行历史</div>
         <div class="settings-grid settings-grid-3">
           <div class="field-col">

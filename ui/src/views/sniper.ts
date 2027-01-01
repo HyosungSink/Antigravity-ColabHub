@@ -24,10 +24,32 @@ export function renderSniperTab(snap: Snapshot): string {
   const accounts = snap.accounts?.items || [];
 
   const statusPill = isRunning
-    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>排队中 · 第 ${sniper?.attempts || 0} 次</span>`
+    ? `<span class="pill pill-warn"><span class="pulse-dot pulse-warn"></span>${
+        sniper?.scheduled_start_at ? "预约等待中" : `排队中 · 第 ${sniper?.attempts || 0} 轮`
+      }</span>`
     : sniper?.acquired_runtime
     ? `<span class="pill pill-ok">已抢到 ${escapeHtml(sniper.acquired_runtime.hardware)}</span>`
     : `<span class="pill pill-muted">空闲</span>`;
+
+  const guardBadges: string[] = [];
+  if (sniper?.targets_queue && sniper.targets_queue.length > 1) {
+    guardBadges.push(
+      `回退队列: ${sniper.targets_queue.map((t) => t.accelerator).join(" → ")}`
+    );
+  }
+  if (sniper?.min_vram_gb && sniper.min_vram_gb > 0) {
+    guardBadges.push(
+      `显存验收 ≥${sniper.min_vram_gb}GB${
+        sniper.vram_rejections ? `（已拦截降级 ${sniper.vram_rejections} 次）` : ""
+      }`
+    );
+  }
+  if (sniper?.anti_dup_recoveries && sniper.anti_dup_recoveries > 0) {
+    guardBadges.push(`防重复开卡接管 ${sniper.anti_dup_recoveries} 次`);
+  }
+  if (sniper?.accounts_count && sniper.accounts_count > 1) {
+    guardBadges.push(`${sniper.accounts_count} 账号轮询`);
+  }
 
   const backoffHtml =
     isRunning && sniper && sniper.backoff_seconds > 0
@@ -68,14 +90,14 @@ export function renderSniperTab(snap: Snapshot): string {
           </div>`
           )
           .join("")
-      : `<div class="tiny-label">暂无排队日志。启动后即使关闭面板，MCP 服务端仍会在后台持续低频排队并在抢到后自动预热内核与发出 macOS 通知。</div>`;
+      : `<div class="tiny-label">暂无排队日志。支持最低显存验收（防 A100 40G 降级）、多卡优先级回退、超时防重复开卡对账、多账号轮询、预约定时与抢后自动初始化。</div>`;
 
   return `
     <section class="card">
       <div class="card-head">
         <div class="item-top">
           ${ICONS.chip}
-          <span class="card-title">后台排队抢算力（Sniper）</span>
+          <span class="card-title">进阶后台抢算力（Sniper）</span>
         </div>
         ${statusPill}
       </div>
@@ -88,11 +110,17 @@ export function renderSniperTab(snap: Snapshot): string {
           <strong>${escapeHtml(sniper?.status_text || "空闲")}</strong>
           ${
             isRunning && sniper?.next_attempt_at
-              ? `<span class="tiny-label">下次轮询：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}</span>`
+              ? `<span class="tiny-label">${
+                  sniper.scheduled_start_at ? "预约开抢：" : "下次轮询："
+                }${escapeHtml(formatLocalTime(sniper.next_attempt_at))}</span>`
               : ""
           }
         </div>
-        <div class="tiny-label">后台独立运行 · 关窗不中断 · 遇 429 自动退避</div>
+        <div class="tiny-label">${
+          guardBadges.length > 0
+            ? escapeHtml(guardBadges.join(" · "))
+            : "内置防重复开卡对账 · 遇 429 自动退避 · 关窗不中断"
+        }</div>
       </div>
 
       <div class="hw-picker">
@@ -122,6 +150,11 @@ export function renderSniperTab(snap: Snapshot): string {
           <label class="field-label" for="sniper-account-select">目标账号</label>
           <select id="sniper-account-select" class="select-input" ${isRunning || state.sniperBusy ? "disabled" : ""}>
             <option value="" ${!state.sniperAccountDraft ? "selected" : ""}>当前激活账号</option>
+            ${
+              accounts.length > 1
+                ? `<option value="all" ${state.sniperAccountDraft === "all" ? "selected" : ""}>全部 ${accounts.length} 个已登录账号轮询</option>`
+                : ""
+            }
             ${accounts
               .map(
                 (a) =>
@@ -148,9 +181,51 @@ export function renderSniperTab(snap: Snapshot): string {
               <button type="button" class="preset-chip" data-sniper-iv="15" ${isRunning ? "disabled" : ""}>15s</button>
               <button type="button" class="preset-chip" data-sniper-iv="30" ${isRunning ? "disabled" : ""}>30s</button>
               <button type="button" class="preset-chip" data-sniper-iv="60" ${isRunning ? "disabled" : ""}>60s</button>
-              <button type="button" class="preset-chip" data-sniper-iv="120" ${isRunning ? "disabled" : ""}>120s</button>
             </div>
           </div>
+        </div>
+
+        <div class="field-col">
+          <label class="field-label" for="sniper-min-vram-select">最低显存验收 (防降级)</label>
+          <select id="sniper-min-vram-select" class="select-input" ${isRunning || state.sniperBusy ? "disabled" : ""}>
+            <option value="0" ${state.sniperMinVramDraft === 0 ? "selected" : ""}>不限（直接保留）</option>
+            <option value="16" ${state.sniperMinVramDraft === 16 ? "selected" : ""}>≥ 16 GB</option>
+            <option value="24" ${state.sniperMinVramDraft === 24 ? "selected" : ""}>≥ 24 GB (L4/A100+)</option>
+            <option value="40" ${state.sniperMinVramDraft === 40 ? "selected" : ""}>≥ 40 GB (A100+)</option>
+            <option value="80" ${state.sniperMinVramDraft === 80 ? "selected" : ""}>≥ 80 GB (防 A100 40G 降级)</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="settings-grid settings-grid-3 sniper-form-grid">
+        <div class="field-col">
+          <label class="field-label" for="sniper-fallback-input">优先级回退队列（可选）</label>
+          <div class="input-with-presets">
+            <input
+              id="sniper-fallback-input"
+              class="code-input"
+              type="text"
+              placeholder="如 A100,L4,T4"
+              value="${escapeHtml(state.sniperFallbackDraft)}"
+              ${isRunning || state.sniperBusy ? "disabled" : ""}
+            />
+            <div class="preset-mini-row">
+              <button type="button" class="preset-chip" data-sniper-fb="A100,L4" ${isRunning ? "disabled" : ""}>→A100→L4</button>
+              <button type="button" class="preset-chip" data-sniper-fb="L4,T4" ${isRunning ? "disabled" : ""}>→L4→T4</button>
+            </div>
+          </div>
+        </div>
+
+        <div class="field-col">
+          <label class="field-label" for="sniper-start-at-input">预约开抢时间（可选）</label>
+          <input
+            id="sniper-start-at-input"
+            class="code-input"
+            type="text"
+            placeholder="留空立即开抢，或填 02:30"
+            value="${escapeHtml(state.sniperStartAtDraft)}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
         </div>
 
         <div class="field-col">
@@ -167,9 +242,21 @@ export function renderSniperTab(snap: Snapshot): string {
         </div>
       </div>
 
+      <div class="field-col sniper-init-col">
+        <label class="field-label" for="sniper-init-script-input">抢到并验收通过后自动执行初始化脚本（可选，后台脱钩运行）</label>
+        <input
+          id="sniper-init-script-input"
+          class="code-input"
+          type="text"
+          placeholder="如 pip install -q vllm && nvidia-smi"
+          value="${escapeHtml(state.sniperInitScriptDraft)}"
+          ${isRunning || state.sniperBusy ? "disabled" : ""}
+        />
+      </div>
+
       <div class="create-row create-footer">
         <span class="tiny-label">
-          ${sniper?.last_error ? `最近返回：${escapeHtml(sniper.last_error)}` : "抢到后自动预热内核、探测显存/机房并停止排队"}
+          ${sniper?.last_error ? `最近返回：${escapeHtml(sniper.last_error)}` : "抢到后自动探测显存/机房，不达标自动释放重抽，超时自动对账防重复开卡"}
         </span>
         ${
           isRunning
@@ -177,7 +264,7 @@ export function renderSniperTab(snap: Snapshot): string {
                 ${ICONS.stop}<span>${state.sniperBusy ? "停止中..." : "停止抢卡"}</span>
               </button>`
             : `<button id="btn-sniper-start" class="btn btn-primary btn-sm" ${state.sniperBusy ? "disabled" : ""}>
-                <span>${state.sniperBusy ? "启动中..." : `开始排队抢 ${escapeHtml(state.sniperHwDraft)}`}</span>
+                <span>${state.sniperBusy ? "启动中..." : `开始抢 ${escapeHtml(state.sniperHwDraft)}${state.sniperFallbackDraft.trim() ? ` (含回退)` : ""}`}</span>
               </button>`
         }
       </div>
@@ -186,7 +273,7 @@ export function renderSniperTab(snap: Snapshot): string {
     <section class="card">
       <div class="card-head">
         <span class="card-title">排队实时日志</span>
-        <span class="tiny-label">已尝试 ${sniper?.attempts || 0} 次 · 保留最近 40 条</span>
+        <span class="tiny-label">已尝试 ${sniper?.attempts || 0} 轮 · 保留最近 60 条</span>
       </div>
       <div class="sniper-log-box">${logsHtml}</div>
     </section>

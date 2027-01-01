@@ -168,6 +168,11 @@ function openSettingsDrawer() {
   state.settingsPricingUrlDraft = prefs?.pricing_url || "";
   state.settingsIdleAlertDraft = prefs?.idle_alert_minutes ?? 20;
   state.settingsLowBalanceDraft = prefs?.low_balance_threshold ?? 20;
+  state.settingsBalanceFloorDraft = prefs?.balance_floor_cu ?? 0;
+  state.settingsSpendingCapDraft = prefs?.default_spending_cap_cu ?? 0;
+  state.settingsKeepPathsDraft = prefs?.default_keep_paths ?? "";
+  state.settingsKeepDestDraft =
+    prefs?.default_keep_dest_dir || "/content/drive/MyDrive/colabhub_keep";
   state.settingsHistoryLimitDraft = prefs?.console_history_limit ?? 10;
   state.proxyEnabledDraft = proxy?.proxy_enabled ?? prefs?.proxy_enabled ?? false;
   state.proxyUrlDraft = proxy?.proxy_url ?? prefs?.proxy_url ?? "";
@@ -329,6 +334,10 @@ async function handleSaveSettings(
       args.pricing_url = state.settingsPricingUrlDraft.trim();
       args.idle_alert_minutes = Math.round(state.settingsIdleAlertDraft);
       args.low_balance_threshold = state.settingsLowBalanceDraft;
+      args.balance_floor_cu = Math.max(0, Number(state.settingsBalanceFloorDraft || 0));
+      args.default_spending_cap_cu = Math.max(0, Number(state.settingsSpendingCapDraft || 0));
+      args.default_keep_paths = state.settingsKeepPathsDraft.trim();
+      args.default_keep_dest_dir = state.settingsKeepDestDraft.trim();
       args.console_history_limit = Math.round(state.settingsHistoryLimitDraft);
     }
 
@@ -527,13 +536,19 @@ async function handleStartSniper() {
   state.sniperBusy = true;
   render();
   try {
+    const isAllAccounts = state.sniperAccountDraft === "all";
     const res = await app.callServerTool({
       name: "colab_sniper_start",
       arguments: {
         accelerator: state.sniperHwDraft,
         high_mem: state.sniperHighMemDraft,
         interval: iv,
-        account: state.sniperAccountDraft,
+        account: isAllAccounts ? "" : state.sniperAccountDraft,
+        accounts: isAllAccounts ? "all" : "",
+        fallback_accelerators: state.sniperFallbackDraft.trim(),
+        min_vram_gb: Number(state.sniperMinVramDraft || 0),
+        start_at: state.sniperStartAtDraft.trim(),
+        init_script: state.sniperInitScriptDraft.trim(),
       },
     });
     const sc: any = res.structuredContent;
@@ -547,6 +562,223 @@ async function handleStartSniper() {
     showToast(`启动抢卡失败: ${err?.message || err}`, "error");
   } finally {
     state.sniperBusy = false;
+    render();
+  }
+}
+
+async function handleWatchdogAction(
+  action: "configure" | "extend" | "disable",
+  session: string,
+  endpoint: string
+) {
+  if (state.watchdogBusyEndpoint) return;
+  state.watchdogBusyEndpoint = endpoint;
+  render();
+  try {
+    const args: Record<string, unknown> = { action, session };
+    if (action === "configure") {
+      args.max_runtime_minutes = Math.max(0, Math.round(Number(state.watchdogMaxMinDraft || 0)));
+      args.idle_stop_minutes = Math.max(0, Math.round(Number(state.watchdogIdleMinDraft || 0)));
+      args.spending_cap_cu = Math.max(0, Number(state.watchdogSpendCapDraft || 0));
+      args.keep_paths = state.watchdogKeepPathsDraft.trim();
+    } else if (action === "extend") {
+      args.extend_hours = 2;
+    }
+    const res = await app.callServerTool({ name: "colab_watchdog", arguments: args });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "看门狗操作失败", "error");
+    } else {
+      if (action === "configure" || action === "disable") {
+        state.watchdogEditEndpoint = null;
+      }
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`看门狗操作失败: ${err?.message || err}`, "error");
+  } finally {
+    state.watchdogBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleStartDetachedJob() {
+  if (state.detachedJobBusy) return;
+  const code = state.consoleCode.trim();
+  if (!code) {
+    showToast("请先输入要在后台脱钩运行的代码", "error");
+    return;
+  }
+  state.detachedJobBusy = true;
+  render();
+  try {
+    const isSession = state.consoleTarget.startsWith("session:");
+    const args: Record<string, unknown> = {
+      code,
+      auto_stop_on_complete: state.detachedAutoStopDraft,
+    };
+    if (isSession) {
+      args.session = state.consoleTarget.slice("session:".length);
+      args.auto_create = false;
+    } else {
+      args.accelerator = state.consoleTarget.slice("auto:".length) || "CPU";
+      args.auto_create = true;
+    }
+    const res = await app.callServerTool({ name: "colab_job_start", arguments: args });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "启动后台任务失败", "error");
+    } else {
+      applySnapshotFromResult(res);
+      if (sc?.job?.job_id) {
+        state.selectedDetachedJobId = sc.job.job_id;
+        state.detachedJobDetail = sc.job;
+        state.detachedJobLogText = "";
+      }
+    }
+  } catch (err: any) {
+    showToast(`启动后台任务失败: ${err?.message || err}`, "error");
+  } finally {
+    state.detachedJobBusy = false;
+    render();
+  }
+}
+
+async function handlePollDetachedJob(jobId: string) {
+  if (state.detachedJobBusy) return;
+  state.selectedDetachedJobId = jobId;
+  state.detachedJobBusy = true;
+  state.detachedHighlightLine = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_job_logs",
+      arguments: { job_id: jobId, tail_lines: 200 },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "拉取任务日志失败", "error");
+    } else {
+      state.detachedJobDetail = sc;
+      state.detachedJobLogText = String(sc?.log_text || "");
+    }
+  } catch (err: any) {
+    showToast(`拉取任务日志失败: ${err?.message || err}`, "error");
+  } finally {
+    state.detachedJobBusy = false;
+    render();
+  }
+}
+
+async function handleStopDetachedJob(jobId: string) {
+  if (state.detachedJobBusy) return;
+  state.detachedJobBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_job_stop",
+      arguments: { job_id: jobId },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "终止任务失败", "error");
+    } else {
+      applySnapshotFromResult(res);
+      if (sc?.job && state.selectedDetachedJobId === jobId) {
+        state.detachedJobDetail = sc.job;
+      }
+    }
+  } catch (err: any) {
+    showToast(`终止任务失败: ${err?.message || err}`, "error");
+  } finally {
+    state.detachedJobBusy = false;
+    render();
+  }
+}
+
+async function handlePortForwardStart(
+  session: string,
+  endpoint: string,
+  remotePort: number,
+  localPort?: number,
+  label = ""
+) {
+  if (state.sshBusyEndpoint) return;
+  state.sshBusyEndpoint = endpoint;
+  render();
+  try {
+    const args: Record<string, unknown> = {
+      action: "start",
+      session,
+      remote_port: remotePort,
+      label,
+    };
+    if (localPort && localPort > 0) args.local_port = localPort;
+    const res = await app.callServerTool({ name: "colab_port_forward", arguments: args });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "开启端口转发失败", "error");
+    } else {
+      state.sshCustomRemotePortDraft = "";
+      state.sshCustomLocalPortDraft = "";
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`开启端口转发失败: ${err?.message || err}`, "error");
+  } finally {
+    state.sshBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handlePortForwardStop(localPort: number, endpoint: string) {
+  if (state.sshBusyEndpoint) return;
+  state.sshBusyEndpoint = endpoint;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_port_forward",
+      arguments: { action: "stop", local_port: localPort, session: endpoint },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "关闭端口转发失败", "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`关闭端口转发失败: ${err?.message || err}`, "error");
+  } finally {
+    state.sshBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleGetSshConfig(session: string, endpoint: string, writeConfig: boolean) {
+  if (state.sshBusyEndpoint) return;
+  state.sshBusyEndpoint = endpoint;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_ssh_config",
+      arguments: { session, write_ssh_config: writeConfig },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || "生成 SSH 配置失败", "error");
+    } else {
+      state.sshConfigCache[endpoint] = sc;
+      showToast(
+        writeConfig
+          ? `已写入 ~/.ssh/config，可直接运行：${sc.ssh_command}`
+          : `已生成 SSH 命令（支持 ControlMaster 复用）`,
+        "success"
+      );
+    }
+  } catch (err: any) {
+    showToast(`SSH 配置失败: ${err?.message || err}`, "error");
+  } finally {
+    state.sshBusyEndpoint = null;
     render();
   }
 }
@@ -1771,11 +2003,207 @@ function bindEvents() {
     state.sniperHighMemDraft = (e.target as HTMLInputElement).checked;
     render();
   });
+  document.getElementById("sniper-min-vram-select")?.addEventListener("change", (e) => {
+    state.sniperMinVramDraft = Number((e.target as HTMLSelectElement).value || 0);
+  });
+  document.getElementById("sniper-fallback-input")?.addEventListener("input", (e) => {
+    state.sniperFallbackDraft = (e.target as HTMLInputElement).value;
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-sniper-fb]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = btn.dataset.sniperFb || "";
+      state.sniperFallbackDraft = val;
+      const inp = document.getElementById("sniper-fallback-input") as HTMLInputElement | null;
+      if (inp) inp.value = val;
+    });
+  });
+  document.getElementById("sniper-start-at-input")?.addEventListener("input", (e) => {
+    state.sniperStartAtDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("sniper-init-script-input")?.addEventListener("input", (e) => {
+    state.sniperInitScriptDraft = (e.target as HTMLInputElement).value;
+  });
   document.getElementById("btn-sniper-start")?.addEventListener("click", () => {
     void handleStartSniper();
   });
   document.getElementById("btn-sniper-stop")?.addEventListener("click", () => {
     void handleStopSniper();
+  });
+
+  // P0-1 Watchdog handlers
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ep = btn.dataset.wdToggle || "";
+      if (state.watchdogEditEndpoint === ep) {
+        state.watchdogEditEndpoint = null;
+      } else {
+        state.watchdogEditEndpoint = ep;
+        const a = (state.currentSnapshot?.cloud.assignments || []).find((x) => x.endpoint === ep);
+        const wd = a?.watchdog;
+        state.watchdogMaxMinDraft = wd?.max_runtime_minutes ?? 120;
+        state.watchdogIdleMinDraft = wd?.idle_stop_minutes ?? 30;
+        state.watchdogSpendCapDraft = wd?.spending_cap_cu ?? 0;
+        state.watchdogKeepPathsDraft = (wd?.keep_paths || []).join(", ");
+      }
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.watchdogEditEndpoint = null;
+      render();
+    });
+  });
+  document.getElementById("wd-max-min-input")?.addEventListener("input", (e) => {
+    state.watchdogMaxMinDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("wd-idle-min-input")?.addEventListener("input", (e) => {
+    state.watchdogIdleMinDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("wd-spend-cap-input")?.addEventListener("input", (e) => {
+    state.watchdogSpendCapDraft = Number((e.target as HTMLInputElement).value || 0);
+  });
+  document.getElementById("wd-keep-paths-input")?.addEventListener("input", (e) => {
+    state.watchdogKeepPathsDraft = (e.target as HTMLInputElement).value;
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-preset]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const val = Number(btn.dataset.wdPreset || 120);
+      state.watchdogMaxMinDraft = val;
+      const inp = document.getElementById("wd-max-min-input") as HTMLInputElement | null;
+      if (inp) inp.value = String(val);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-save]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.wdSave || "";
+      const ep = btn.dataset.wdEp || "";
+      if (sess && ep) void handleWatchdogAction("configure", sess, ep);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-extend]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.wdExtend || "";
+      const ep = btn.dataset.wdEp || "";
+      if (sess && ep) void handleWatchdogAction("extend", sess, ep);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-wd-disable]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.wdDisable || "";
+      const ep = btn.dataset.wdEp || "";
+      if (sess && ep) void handleWatchdogAction("disable", sess, ep);
+    });
+  });
+
+  // P0-2 Detached jobs & Loss curve handlers
+  document.getElementById("djob-autostop-check")?.addEventListener("change", (e) => {
+    state.detachedAutoStopDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("btn-start-detached-job")?.addEventListener("click", () => {
+    void handleStartDetachedJob();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-djob-poll]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const jid = btn.dataset.djobPoll;
+      if (jid) void handlePollDetachedJob(jid);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-djob-stop]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const jid = btn.dataset.djobStop;
+      if (jid) void handleStopDetachedJob(jid);
+    });
+  });
+  document.getElementById("btn-djob-close-detail")?.addEventListener("click", () => {
+    state.selectedDetachedJobId = null;
+    state.detachedJobDetail = null;
+    state.detachedJobLogText = "";
+    render();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-djob-jump-line]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lno = Number(btn.dataset.djobJumpLine || 0);
+      if (lno > 0) {
+        state.detachedHighlightLine = lno;
+        const el = document.getElementById(`djob-ln-${lno}`);
+        if (el) {
+          el.scrollIntoView({ behavior: "smooth", block: "center" });
+          el.classList.add("is-jump-target");
+        }
+      }
+    });
+  });
+
+  // P0-4 SSH & Local Port Forwarding handlers
+  root.querySelectorAll<HTMLButtonElement>("[data-ssh-toggle]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ep = btn.dataset.sshToggle || "";
+      state.sshPanelEndpoint = state.sshPanelEndpoint === ep ? null : ep;
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-ssh-close]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      state.sshPanelEndpoint = null;
+      render();
+    });
+  });
+  document.getElementById("ssh-custom-rport")?.addEventListener("input", (e) => {
+    state.sshCustomRemotePortDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("ssh-custom-lport")?.addEventListener("input", (e) => {
+    state.sshCustomLocalPortDraft = (e.target as HTMLInputElement).value;
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-fwd-preset-port]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const port = Number(btn.dataset.fwdPresetPort || 0);
+      const label = btn.dataset.fwdPresetLabel || "";
+      const sess = btn.dataset.fwdSession || "";
+      const ep = btn.dataset.fwdEp || "";
+      if (port > 0 && sess && ep) void handlePortForwardStart(sess, ep, port, port, label);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-fwd-custom]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.fwdCustom || "";
+      const ep = btn.dataset.fwdEp || "";
+      const rport = Number(state.sshCustomRemotePortDraft || 0);
+      const lport = Number(state.sshCustomLocalPortDraft || 0) || rport;
+      if (!rport || rport < 1 || rport > 65535) {
+        showToast("请输入有效的远端端口号 (1~65535)", "error");
+        return;
+      }
+      if (sess && ep) void handlePortForwardStart(sess, ep, rport, lport);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-fwd-stop-port]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const lport = Number(btn.dataset.fwdStopPort || 0);
+      const ep = btn.dataset.fwdEp || "";
+      if (lport > 0 && ep) void handlePortForwardStop(lport, ep);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-ssh-get-cfg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.sshGetCfg || "";
+      const ep = btn.dataset.sshEp || "";
+      if (sess && ep) void handleGetSshConfig(sess, ep, false);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-ssh-write-cfg]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const sess = btn.dataset.sshWriteCfg || "";
+      const ep = btn.dataset.sshEp || "";
+      if (sess && ep) void handleGetSshConfig(sess, ep, true);
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-copy-ssh-cmd]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const ep = btn.dataset.copySshCmd || "";
+      const cfg = state.sshConfigCache[ep];
+      if (cfg?.ssh_command) void copyText(cfg.ssh_command, `ssh:${ep}`);
+    });
   });
   document.getElementById("set-proxy-enabled")?.addEventListener("change", (e) => {
     state.proxyEnabledDraft = (e.target as HTMLInputElement).checked;
@@ -1836,6 +2264,18 @@ function bindEvents() {
   });
   document.getElementById("set-low-balance")?.addEventListener("input", (e) => {
     state.settingsLowBalanceDraft = Number((e.target as HTMLInputElement).value);
+  });
+  document.getElementById("set-balance-floor")?.addEventListener("input", (e) => {
+    state.settingsBalanceFloorDraft = Number((e.target as HTMLInputElement).value);
+  });
+  document.getElementById("set-spending-cap")?.addEventListener("input", (e) => {
+    state.settingsSpendingCapDraft = Number((e.target as HTMLInputElement).value);
+  });
+  document.getElementById("set-keep-paths")?.addEventListener("input", (e) => {
+    state.settingsKeepPathsDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("set-keep-dest")?.addEventListener("input", (e) => {
+    state.settingsKeepDestDraft = (e.target as HTMLInputElement).value;
   });
   document.getElementById("set-history-limit")?.addEventListener("input", (e) => {
     state.settingsHistoryLimitDraft = Number((e.target as HTMLInputElement).value);

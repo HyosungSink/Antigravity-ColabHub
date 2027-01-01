@@ -226,6 +226,209 @@ function renderRuntimeSpecsPanel(a: AssignmentItem, isProbing: boolean): string 
   `;
 }
 
+function renderRuntimeWatchdogPanel(a: AssignmentItem): string {
+  const targetKey = a.name || a.endpoint;
+  const wd = a.watchdog;
+  const isEditing = state.watchdogEditEndpoint === a.endpoint;
+  const isBusy = state.watchdogBusyEndpoint === a.endpoint;
+  const hasPolicy = Boolean(
+    wd && (wd.max_runtime_minutes > 0 || wd.idle_stop_minutes > 0 || wd.spending_cap_cu > 0)
+  );
+
+  const summaryBits: string[] = [];
+  if (wd?.remaining_minutes != null && wd.max_runtime_minutes > 0) {
+    const h = Math.floor(wd.remaining_minutes / 60);
+    const m = wd.remaining_minutes % 60;
+    summaryBits.push(`定时自停剩余 ${h > 0 ? `${h}h${m}m` : `${m}m`}`);
+  }
+  if (wd && wd.idle_stop_minutes > 0) {
+    summaryBits.push(`闲置 ${wd.idle_stop_minutes}m 自停`);
+  }
+  if (wd && wd.spending_cap_cu > 0) {
+    summaryBits.push(
+      `消费上限 ${wd.spending_cap_cu} CU (已耗 ${(wd.session_spent_cu ?? 0).toFixed(2)})`
+    );
+  }
+  if (wd?.keep_paths && wd.keep_paths.length > 0) {
+    summaryBits.push(`停前备份 ${wd.keep_paths.length} 项`);
+  }
+
+  const drawerHtml = isEditing
+    ? `
+      <div class="p0-drawer">
+        <div class="settings-grid settings-grid-3">
+          <div class="field-col">
+            <label class="field-label">定时关机 (分钟 · 0=不限)</label>
+            <input id="wd-max-min-input" class="code-input" type="number" min="0" max="1440" step="30" value="${state.watchdogMaxMinDraft}" ${isBusy ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label">闲置自停 (分钟 · 0=关闭)</label>
+            <input id="wd-idle-min-input" class="code-input" type="number" min="0" max="720" step="10" value="${state.watchdogIdleMinDraft}" ${isBusy ? "disabled" : ""} />
+          </div>
+          <div class="field-col">
+            <label class="field-label">单次消费上限 (CU · 0=不限)</label>
+            <input id="wd-spend-cap-input" class="code-input" type="number" min="0" max="100000" step="5" value="${state.watchdogSpendCapDraft}" ${isBusy ? "disabled" : ""} />
+          </div>
+        </div>
+        <div class="field-col">
+          <label class="field-label">停机前同步路径（逗号分隔，自动同步到 Drive Keep Plan）</label>
+          <input id="wd-keep-paths-input" class="code-input" type="text" placeholder="如 /content/checkpoints, /content/outputs" value="${escapeHtml(state.watchdogKeepPathsDraft)}" ${isBusy ? "disabled" : ""} />
+        </div>
+        <div class="p0-strip-row">
+          <div class="preset-mini-row">
+            <button type="button" class="preset-chip" data-wd-preset="120" ${isBusy ? "disabled" : ""}>2h</button>
+            <button type="button" class="preset-chip" data-wd-preset="240" ${isBusy ? "disabled" : ""}>4h</button>
+            <button type="button" class="preset-chip" data-wd-preset="480" ${isBusy ? "disabled" : ""}>8h</button>
+          </div>
+          <div class="controls">
+            ${
+              hasPolicy
+                ? `<button type="button" class="btn btn-ghost btn-sm" data-wd-disable="${escapeHtml(targetKey)}" data-wd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""}>关闭看门狗</button>`
+                : ""
+            }
+            <button type="button" class="btn btn-ghost btn-sm" data-wd-close="1">取消</button>
+            <button type="button" class="btn btn-primary btn-sm" data-wd-save="${escapeHtml(targetKey)}" data-wd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""}>
+              ${isBusy ? "部署中..." : "部署到云端 VM"}
+            </button>
+          </div>
+        </div>
+      </div>
+    `
+    : "";
+
+  if (!hasPolicy && !isEditing) {
+    return "";
+  }
+
+  return `
+    <div class="p0-strip">
+      <div class="p0-strip-row">
+        <span class="tiny-label">
+          <strong>云端看门狗：</strong>${
+            summaryBits.length > 0 ? escapeHtml(summaryBits.join(" · ")) : "未启用（部署后关软件/合盖仍自动停机）"
+          }
+        </span>
+        <div class="controls">
+          ${
+            hasPolicy
+              ? `<button type="button" class="btn btn-secondary btn-sm" data-wd-extend="${escapeHtml(targetKey)}" data-wd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""} title="将云端定时关机截止时间一键顺延 +2 小时">
+                  ${isBusy ? "续期中..." : "+2h 续期"}
+                </button>`
+              : ""
+          }
+          <button type="button" class="link-btn" data-wd-toggle="${escapeHtml(a.endpoint)}">
+            ${isEditing ? "收起" : "调整策略"}
+          </button>
+        </div>
+      </div>
+      ${drawerHtml}
+    </div>
+  `;
+}
+
+function renderRuntimeSshPanel(snap: Snapshot, a: AssignmentItem): string {
+  const targetKey = a.name || a.endpoint;
+  const isOpen = state.sshPanelEndpoint === a.endpoint;
+  const isBusy = state.sshBusyEndpoint === a.endpoint;
+  const forwards = (snap.ssh?.forwards || []).filter(
+    (f) => f.endpoint === a.endpoint || f.session === a.name
+  );
+  const presets = snap.ssh?.presets || [
+    { label: "TensorBoard", port: 6006, desc: "训练可视化" },
+    { label: "Gradio", port: 7860, desc: "Web UI" },
+    { label: "vLLM", port: 8000, desc: "OpenAI API" },
+    { label: "ComfyUI", port: 8188, desc: "工作流" },
+  ];
+  const cachedCfg = state.sshConfigCache[a.endpoint];
+
+  if (!isOpen && forwards.length === 0) {
+    return "";
+  }
+
+  const activeForwardsHtml =
+    forwards.length > 0
+      ? `
+        <div class="fwd-chip-row">
+          <span class="tiny-label">活跃端口转发：</span>
+          ${forwards
+            .map(
+              (f) => `
+              <span class="fwd-chip">
+                <button type="button" data-open-web="${escapeHtml(f.local_url)}" title="在浏览器打开 ${escapeHtml(f.local_url)}">
+                  ${escapeHtml(f.label)} :${f.local_port}→${f.remote_port}
+                </button>
+                <button type="button" data-fwd-stop-port="${f.local_port}" data-fwd-ep="${escapeHtml(a.endpoint)}" title="关闭此转发">×</button>
+              </span>
+            `
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+  const drawerHtml = isOpen
+    ? `
+      <div class="p0-drawer">
+        <div class="p0-strip-row">
+          <span class="tiny-label">一键转发常用端口（单条 ControlMaster 复用，不互踢）：</span>
+          <div class="preset-mini-row">
+            ${presets
+              .map(
+                (p) => `
+                <button
+                  type="button"
+                  class="preset-chip"
+                  data-fwd-preset-port="${p.port}"
+                  data-fwd-preset-label="${escapeHtml(p.label)}"
+                  data-fwd-session="${escapeHtml(targetKey)}"
+                  data-fwd-ep="${escapeHtml(a.endpoint)}"
+                  ${isBusy ? "disabled" : ""}
+                >${escapeHtml(p.label)} :${p.port}</button>
+              `
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="auth-row">
+          <input id="ssh-custom-rport" class="code-input" type="number" min="1" max="65535" placeholder="远端端口 (如 8080)" value="${escapeHtml(state.sshCustomRemotePortDraft)}" ${isBusy ? "disabled" : ""} />
+          <input id="ssh-custom-lport" class="code-input" type="number" min="1" max="65535" placeholder="本机端口 (留空同远端)" value="${escapeHtml(state.sshCustomLocalPortDraft)}" ${isBusy ? "disabled" : ""} />
+          <button type="button" class="btn btn-primary btn-sm" data-fwd-custom="${escapeHtml(targetKey)}" data-fwd-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""}>
+            ${isBusy ? "建连中..." : "开启转发"}
+          </button>
+        </div>
+        <div class="p0-strip-row">
+          <span class="tiny-label">OpenSSH 直连 & Remote-SSH（自动使用 Ed25519 + 免 TUN 代理）：</span>
+          <div class="controls">
+            <button type="button" class="btn btn-secondary btn-sm" data-ssh-get-cfg="${escapeHtml(targetKey)}" data-ssh-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""}>生成 SSH 命令</button>
+            <button type="button" class="btn btn-secondary btn-sm" data-ssh-write-cfg="${escapeHtml(targetKey)}" data-ssh-ep="${escapeHtml(a.endpoint)}" ${isBusy ? "disabled" : ""}>写入 ~/.ssh/config</button>
+            <button type="button" class="btn btn-ghost btn-sm" data-ssh-close="1">收起</button>
+          </div>
+        </div>
+        ${
+          cachedCfg
+            ? `
+              <div class="field-col">
+                <div class="p0-strip-row">
+                  <span class="tiny-label">Host 别名: <code>${escapeHtml(cachedCfg.host_alias)}</code> · 密钥: <code>${escapeHtml(cachedCfg.key_type)}</code>${cachedCfg.written_ssh_config_path ? ` · 已写入 ~/.ssh/config` : ""}</span>
+                  <button type="button" class="link-btn" data-copy-ssh-cmd="${escapeHtml(a.endpoint)}">${state.copiedKey === `ssh:${a.endpoint}` ? "已复制" : "复制命令"}</button>
+                </div>
+                <pre class="ssh-cmd-pre">${escapeHtml(cachedCfg.ssh_command)}</pre>
+              </div>
+            `
+            : ""
+        }
+      </div>
+    `
+    : "";
+
+  return `
+    <div class="p0-strip">
+      ${activeForwardsHtml}
+      ${drawerHtml}
+    </div>
+  `;
+}
+
 function renderCreateDrawer(snap: Snapshot, hwOpts: HardwareOption[]): string {
   const ref = getHardwareRef(snap, state.createHwDraft);
   const effectiveHm = ref.supports_high_mem && state.createHighMemDraft;
@@ -580,6 +783,9 @@ export function renderOverviewTab(snap: Snapshot): string {
                     }
                   </div>
 
+                  ${renderRuntimeWatchdogPanel(a)}
+                  ${renderRuntimeSshPanel(snap, a)}
+
                   <div class="runtime-actions">
                     ${
                       isStopping
@@ -609,6 +815,12 @@ export function renderOverviewTab(snap: Snapshot): string {
                                     ${ICONS.drive}<span>${isDriveBusy || isDriveMounting ? "挂载中..." : isAwaitingDriveAuth ? "待授权" : "挂载 Drive"}</span>
                                   </button>`
                             }
+                            <button class="btn btn-ghost btn-sm" data-wd-toggle="${escapeHtml(a.endpoint)}" title="配置云端自动停机看门狗 / 定时关机 / 消费上限（关软件仍生效）">
+                              <span>看门狗</span>
+                            </button>
+                            <button class="btn btn-ghost btn-sm" data-ssh-toggle="${escapeHtml(a.endpoint)}" title="OpenSSH ControlMaster 直连与本地端口转发 (TensorBoard / Gradio / vLLM / ComfyUI)">
+                              <span>SSH/转发</span>
+                            </button>
                             <button class="btn btn-ghost btn-sm" data-inspect-runtime="${escapeHtml(targetKey)}" ${isProbing ? "disabled" : ""} title="检测实时显存 / 内存 / 磁盘占用">
                               ${ICONS.chip}<span>${isProbing ? "检测中..." : "刷新硬件"}</span>
                             </button>
@@ -828,8 +1040,12 @@ export function renderOverviewTab(snap: Snapshot): string {
           </span>
         </div>
         <div class="hub-strip-right">
-          <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="点击配置免 TUN 独立代理与智能退让">
-            代理: ${escapeHtml(snap.proxy?.effective_mode || "direct")}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
+          <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="点击查看或配置代理路由（支持 Clash TUN / 系统代理 / 免 TUN 端口）">
+            路由: ${escapeHtml(
+              snap.proxy?.effective_mode === "direct" && snap.proxy?.tun_detected && snap.proxy?.tun_interface
+                ? `TUN (${snap.proxy.tun_interface})`
+                : snap.proxy?.effective_mode || "direct"
+            )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
           </button>
           <button id="btn-goto-sniper" class="btn btn-secondary btn-sm">
             ${snap.sniper?.running ? `<span class="pulse-dot pulse-warn"></span>抢卡中 (${snap.sniper.attempts})` : "排队抢卡 →"}

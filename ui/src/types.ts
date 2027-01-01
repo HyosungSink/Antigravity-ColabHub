@@ -120,6 +120,98 @@ export interface AssignmentItem {
   is_idle_alert?: boolean;
   drive_mounted?: string | null;
   drive_mount_job?: DriveMountJobInfo | null;
+  watchdog?: RuntimeWatchdogInfo | null;
+}
+
+export interface RuntimeWatchdogInfo {
+  enabled: boolean;
+  endpoint: string;
+  session: string;
+  max_runtime_minutes: number;
+  remaining_minutes: number | null;
+  deadline_iso: string;
+  idle_stop_minutes: number;
+  spending_cap_cu: number;
+  session_spent_cu?: number;
+  keep_paths: string[];
+  keep_dest_dir: string;
+  vm_pid?: number | null;
+}
+
+export interface WatchdogStatusInfo {
+  balance_floor_cu: number;
+  default_spending_cap_cu: number;
+  default_keep_paths: string;
+  default_keep_dest_dir: string;
+  policies: Record<string, RuntimeWatchdogInfo>;
+  recent_events: KeepAliveEvent[];
+}
+
+export interface DetachedJobTelemetry {
+  progress_pct: number | null;
+  current: number | null;
+  total: number | null;
+  unit: string;
+  rate: string;
+  eta_seconds: number | null;
+  eta_human: string;
+  eta_iso: string;
+  latest_metrics: Record<string, number>;
+  loss_series: Array<{ step: number; loss?: number; val_loss?: number }>;
+  loss_points_total: number;
+  error_lines: Array<{ line: number; text: string }>;
+}
+
+export interface DetachedJobItem {
+  job_id: string;
+  label: string;
+  kind: "python" | "bash" | string;
+  session: string;
+  endpoint: string;
+  account_id?: string;
+  hardware: string;
+  pid?: number | null;
+  log_path: string;
+  status: "running" | "succeeded" | "failed" | "stopped" | "vm_gone" | "missing" | string;
+  exit_code?: number | null;
+  auto_stop_on_complete?: boolean;
+  started_at: string;
+  finished_at?: string;
+  total_bytes?: number;
+  telemetry?: DetachedJobTelemetry | null;
+}
+
+export interface SshForwardItem {
+  session: string;
+  endpoint: string;
+  account_id?: string;
+  hardware: string;
+  local_port: number;
+  remote_port: number;
+  local_url: string;
+  label: string;
+  control_path: string;
+  created_at: string;
+}
+
+export interface SshStatusInfo {
+  forwards: SshForwardItem[];
+  presets: Array<{ label: string; port: number; desc: string }>;
+}
+
+export interface SshConfigInfo {
+  session: string;
+  endpoint: string;
+  hardware: string;
+  host_alias: string;
+  key_path: string;
+  key_type: string;
+  control_path: string;
+  master_alive: boolean;
+  ssh_command: string;
+  full_ssh_command: string;
+  ssh_config_block: string;
+  written_ssh_config_path?: string;
 }
 
 export interface PreferencesInfo {
@@ -130,6 +222,10 @@ export interface PreferencesInfo {
   keep_alive_enabled: boolean;
   idle_alert_minutes: number;
   low_balance_threshold: number;
+  balance_floor_cu?: number;
+  default_spending_cap_cu?: number;
+  default_keep_paths?: string;
+  default_keep_dest_dir?: string;
   console_history_limit: number;
   sniper_interval_sec?: number;
   sniper_accelerator?: string;
@@ -177,13 +273,22 @@ export interface SniperInfo {
   running: boolean;
   account_id: string;
   account_label: string;
+  accounts_count?: number;
   target: {
     accelerator: string;
     variant: string;
     high_mem: boolean;
     shape: string;
     session_name?: string;
+    fallback_chain?: string[];
+    min_vram_gb?: number;
   } | null;
+  targets_queue?: Array<{ priority: number; accelerator: string; shape: string }>;
+  min_vram_gb?: number;
+  vram_rejections?: number;
+  anti_dup_recoveries?: number;
+  scheduled_start_at?: string;
+  has_init_script?: boolean;
   interval: number;
   attempts: number;
   consecutive_429: number;
@@ -334,6 +439,9 @@ export interface Snapshot {
   preferences?: PreferencesInfo;
   alerts?: AlertsInfo;
   keepalive?: KeepAliveInfo;
+  watchdog?: WatchdogStatusInfo;
+  detached_jobs?: DetachedJobItem[];
+  ssh?: SshStatusInfo;
   sniper?: SniperInfo;
   proxy?: ProxyStateInfo;
   console_history?: ConsoleHistoryEntry[];
@@ -388,7 +496,33 @@ export interface AppState {
   settingsPricingUrlDraft: string;
   settingsIdleAlertDraft: number;
   settingsLowBalanceDraft: number;
+  settingsBalanceFloorDraft: number;
+  settingsSpendingCapDraft: number;
+  settingsKeepPathsDraft: string;
+  settingsKeepDestDraft: string;
   settingsHistoryLimitDraft: number;
+
+  // Watchdog, SSH & Port Forwarding per-runtime drawers
+  watchdogEditEndpoint: string | null;
+  watchdogBusyEndpoint: string | null;
+  watchdogMaxMinDraft: number;
+  watchdogIdleMinDraft: number;
+  watchdogSpendCapDraft: number;
+  watchdogKeepPathsDraft: string;
+
+  sshPanelEndpoint: string | null;
+  sshBusyEndpoint: string | null;
+  sshConfigCache: Record<string, SshConfigInfo>;
+  sshCustomRemotePortDraft: string;
+  sshCustomLocalPortDraft: string;
+
+  // Detached long jobs & 0-Token telemetry
+  detachedJobBusy: boolean;
+  selectedDetachedJobId: string | null;
+  detachedJobLogText: string;
+  detachedJobDetail: DetachedJobItem | null;
+  detachedHighlightLine: number | null;
+  detachedAutoStopDraft: boolean;
 
   // Proxy settings drafts & probe states
   proxyEnabledDraft: boolean;
@@ -408,6 +542,10 @@ export interface AppState {
   sniperHighMemDraft: boolean;
   sniperIntervalDraft: number;
   sniperAccountDraft: string;
+  sniperFallbackDraft: string;
+  sniperMinVramDraft: number;
+  sniperStartAtDraft: string;
+  sniperInitScriptDraft: string;
 
   authUrl: string | null;
   authBusy: boolean;

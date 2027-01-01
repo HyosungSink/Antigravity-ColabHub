@@ -9,7 +9,7 @@ import {
   hardwareBadgeClass,
   state,
 } from "../store.js";
-import type { Snapshot } from "../types.js";
+import type { DetachedJobItem, DetachedJobTelemetry, Snapshot } from "../types.js";
 
 function renderConsoleOutput(): string {
   if (state.lastExecError && !state.consoleRunning) {
@@ -346,6 +346,192 @@ function renderFileBrowserCard(snap: Snapshot): string {
   `;
 }
 
+function renderLossCurveSvg(tel: DetachedJobTelemetry | null | undefined): string {
+  const series = tel?.loss_series || [];
+  const trainPts = series.filter((p) => typeof p.loss === "number") as Array<{ step: number; loss: number }>;
+  const valPts = series.filter((p) => typeof p.val_loss === "number") as Array<{ step: number; val_loss: number }>;
+  if (trainPts.length < 2 && valPts.length < 2) {
+    return "";
+  }
+  const allVals = [
+    ...trainPts.map((p) => p.loss),
+    ...valPts.map((p) => p.val_loss),
+  ];
+  const minV = Math.min(...allVals);
+  const maxV = Math.max(...allVals);
+  const span = maxV - minV || 1;
+  const W = 420;
+  const H = 96;
+  const padX = 8;
+  const padY = 10;
+
+  const toPoints = (pts: Array<{ v: number }>) =>
+    pts
+      .map((p, i) => {
+        const x = padX + (pts.length > 1 ? (i / (pts.length - 1)) * (W - padX * 2) : 0);
+        const y = padY + (1 - (p.v - minV) / span) * (H - padY * 2);
+        return `${x.toFixed(1)},${y.toFixed(1)}`;
+      })
+      .join(" ");
+
+  const trainPoly = trainPts.length >= 2
+    ? `<polyline fill="none" stroke="#3b82f6" stroke-width="2" points="${toPoints(trainPts.map((p) => ({ v: p.loss })))}" />`
+    : "";
+  const valPoly = valPts.length >= 2
+    ? `<polyline fill="none" stroke="#f59e0b" stroke-width="2" stroke-dasharray="4 3" points="${toPoints(valPts.map((p) => ({ v: p.val_loss })))}" />`
+    : "";
+
+  return `
+    <div class="loss-chart-box">
+      <div class="p0-strip-row">
+        <span class="tiny-label"><strong>实时 Loss 曲线</strong>（0-Token 本地解析 · ${tel?.loss_points_total ?? series.length} 采样点）</span>
+        <span class="tiny-label">
+          ${trainPts.length ? `<span style="color:#3b82f6">● train</span> ${trainPts[trainPts.length - 1].loss.toFixed(4)}` : ""}
+          ${valPts.length ? ` · <span style="color:#f59e0b">● val</span> ${valPts[valPts.length - 1].val_loss.toFixed(4)}` : ""}
+          · 范围 [${minV.toFixed(3)}, ${maxV.toFixed(3)}]
+        </span>
+      </div>
+      <svg class="loss-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none">
+        ${trainPoly}
+        ${valPoly}
+      </svg>
+    </div>
+  `;
+}
+
+function renderDetachedJobsCard(snap: Snapshot): string {
+  const jobs: DetachedJobItem[] = snap.detached_jobs || [];
+  const selected =
+    state.detachedJobDetail && state.detachedJobDetail.job_id === state.selectedDetachedJobId
+      ? state.detachedJobDetail
+      : jobs.find((j) => j.job_id === state.selectedDetachedJobId) || null;
+
+  const listHtml =
+    jobs.length === 0
+      ? `<div class="tiny-label">暂无云端脱钩后台任务。点击上方「后台脱钩运行」可在 VM <code>/tmp/colabhub_jobs/</code> 长期训练，不受 180s 超时、断网或 Mac 合盖影响，并自动 0-Token 解析 tqdm/Epoch 进度、Auto-ETA 与 Loss 曲线。</div>`
+      : `<div class="djob-list">
+          ${jobs
+            .map((j) => {
+              const tel = j.telemetry;
+              const isSel = j.job_id === state.selectedDetachedJobId;
+              const stClass =
+                j.status === "running"
+                  ? "pill-warn"
+                  : j.status === "succeeded"
+                  ? "pill-ok"
+                  : j.status === "failed"
+                  ? "pill-danger"
+                  : "pill-muted";
+              const metricsText =
+                tel?.latest_metrics && Object.keys(tel.latest_metrics).length > 0
+                  ? Object.entries(tel.latest_metrics)
+                      .map(([k, v]) => `${k}=${v}`)
+                      .join(" · ")
+                  : "";
+              const pct = tel?.progress_pct;
+              return `
+                <div class="djob-row ${isSel ? "djob-selected" : ""}">
+                  <div class="p0-strip-row">
+                    <div class="item-top">
+                      <span class="pill ${stClass}">${escapeHtml(j.status)}</span>
+                      <span class="hw-badge ${hardwareBadgeClass(j.hardware)}">${escapeHtml(j.hardware)}</span>
+                      <strong>${escapeHtml(j.label)}</strong>
+                      <code class="tiny-label">${escapeHtml(j.job_id)}</code>
+                    </div>
+                    <div class="controls">
+                      <button type="button" class="btn btn-secondary btn-sm" data-djob-poll="${escapeHtml(j.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>
+                        ${state.detachedJobBusy && isSel ? "拉取中..." : "查看日志/曲线"}
+                      </button>
+                      ${
+                        j.status === "running"
+                          ? `<button type="button" class="btn btn-outline-danger btn-sm" data-djob-stop="${escapeHtml(j.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>终止</button>`
+                          : ""
+                      }
+                    </div>
+                  </div>
+                  <div class="tiny-label">
+                    实例 ${escapeHtml(j.session)} · 启动于 ${escapeHtml(formatLocalTime(j.started_at))}
+                    ${pct != null ? ` · 进度 <strong>${pct}%</strong>` : ""}
+                    ${tel?.eta_human ? ` · Auto-ETA <strong>${escapeHtml(tel.eta_human)}</strong>` : ""}
+                    ${metricsText ? ` · ${escapeHtml(metricsText)}` : ""}
+                    ${j.auto_stop_on_complete ? ` · 完结自动停机` : ""}
+                  </div>
+                  ${
+                    pct != null
+                      ? `<div class="progress-track"><div class="progress-fill tone-ok" style="width:${Math.min(100, Math.max(0, pct)).toFixed(1)}%"></div></div>`
+                      : ""
+                  }
+                </div>
+              `;
+            })
+            .join("")}
+        </div>`;
+
+  let detailHtml = "";
+  if (selected) {
+    const tel = selected.telemetry;
+    const errSet = new Set((tel?.error_lines || []).map((e) => e.line));
+    const lines = (state.detachedJobLogText || "").split("\n");
+    const errJumpHtml =
+      tel?.error_lines && tel.error_lines.length > 0
+        ? `
+          <div class="djob-err-list">
+            <div class="tiny-label"><strong>报错行高亮（点击直达定位）：</strong></div>
+            ${tel.error_lines
+              .slice(0, 6)
+              .map(
+                (e) =>
+                  `<button type="button" class="djob-err-btn" data-djob-jump-line="${e.line}">L${e.line}: ${escapeHtml(e.text)}</button>`
+              )
+              .join("")}
+          </div>
+        `
+        : "";
+    const logLinesHtml =
+      lines.length > 0 && state.detachedJobLogText
+        ? `<div id="djob-log-box" class="djob-log-box">
+            ${lines
+              .map((ln, idx) => {
+                const lno = idx + 1;
+                const isErr = errSet.has(lno);
+                const isJump = state.detachedHighlightLine === lno;
+                return `<div id="djob-ln-${lno}" class="djob-log-line ${isErr ? "is-error-line" : ""} ${isJump ? "is-jump-target" : ""}"><span class="djob-ln">${lno}</span><span>${escapeHtml(ln)}</span></div>`;
+              })
+              .join("")}
+          </div>`
+        : `<div class="tiny-label">暂无日志输出，点击「查看日志/曲线」刷新。</div>`;
+
+    detailHtml = `
+      <div class="djob-detail-panel">
+        <div class="p0-strip-row">
+          <strong>任务详情：${escapeHtml(selected.job_id)} (${escapeHtml(selected.label)})</strong>
+          <div class="controls">
+            <button type="button" class="btn btn-secondary btn-sm" data-djob-poll="${escapeHtml(selected.job_id)}" ${state.detachedJobBusy ? "disabled" : ""}>刷新日志</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-djob-close-detail">收起</button>
+          </div>
+        </div>
+        ${renderLossCurveSvg(tel)}
+        ${errJumpHtml}
+        ${logLinesHtml}
+      </div>
+    `;
+  }
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.terminal}
+          <span class="card-title">脱钩后台长任务（0-Token 进度 / Loss / Auto-ETA）</span>
+          <span class="count-badge">${jobs.length}</span>
+        </div>
+      </div>
+      ${listHtml}
+      ${detailHtml}
+    </section>
+  `;
+}
+
 export function renderConsoleTab(snap: Snapshot): string {
   const assignments = snap.cloud.assignments || [];
   const hwOpts = buildHardwareOptions(snap);
@@ -414,7 +600,13 @@ export function renderConsoleTab(snap: Snapshot): string {
       </div>
 
       <div class="create-row create-footer">
-        <button id="btn-clear-code" class="btn btn-ghost btn-sm" ${state.consoleRunning ? "disabled" : ""}>清空代码</button>
+        <div class="controls">
+          <button id="btn-clear-code" class="btn btn-ghost btn-sm" ${state.consoleRunning ? "disabled" : ""}>清空代码</button>
+          <label class="checkbox-label" title="后台脱钩任务执行完成后自动释放 Colab VM 停止计费">
+            <input id="djob-autostop-check" type="checkbox" ${state.detachedAutoStopDraft ? "checked" : ""} ${state.detachedJobBusy ? "disabled" : ""} />
+            <span class="tiny-label">后台完结自停</span>
+          </label>
+        </div>
         <div class="controls">
           ${
             state.consoleRunning
@@ -423,6 +615,9 @@ export function renderConsoleTab(snap: Snapshot): string {
                 </button>`
               : ""
           }
+          <button id="btn-start-detached-job" class="btn btn-secondary btn-sm" ${state.detachedJobBusy ? "disabled" : ""} title="提交到云端 VM /tmp/colabhub_jobs/ 脱钩后台运行，不受 180s 超时与断网影响">
+            <span>${state.detachedJobBusy ? "提交中..." : "后台脱钩运行"}</span>
+          </button>
           <button id="btn-run-console" class="btn btn-primary btn-sm" ${state.consoleRunning ? "disabled" : ""}>
             ${state.consoleRunning ? "实时运行中..." : `${ICONS.play}<span>运行代码</span>`}
           </button>
@@ -433,6 +628,7 @@ export function renderConsoleTab(snap: Snapshot): string {
       ${renderConsoleHistory(snap)}
     </section>
 
+    ${renderDetachedJobsCard(snap)}
     ${renderFileBrowserCard(snap)}
   `;
 }

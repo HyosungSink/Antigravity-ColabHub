@@ -47,6 +47,7 @@ from colab_engine import (  # noqa: E402
     hardware_label,
 )
 from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
+from detached_jobs import DetachedJobManager  # noqa: E402
 from drive_mount import DEFAULT_MOUNT_PATH, DriveMountManager  # noqa: E402
 from formatters import (  # noqa: E402
     format_exec_summary,
@@ -85,6 +86,7 @@ from runtime_manager import (  # noqa: E402
 from settings import (  # noqa: E402
     ALLOWED_POLL_INTERVALS,
     MAX_CONSOLE_HISTORY_LIMIT,
+    MAX_COST_LIMIT_CU,
     MAX_IDLE_ALERT_MINUTES,
     MAX_LOW_BALANCE_THRESHOLD,
     MAX_MONTHLY_GRANT_UNITS,
@@ -108,10 +110,16 @@ from settings import (  # noqa: E402
     validate_pricing_url,
 )
 from sniper import SniperQueueManager  # noqa: E402
+from ssh_tunnel import SshTunnelManager  # noqa: E402
 from updater import (  # noqa: E402
     check_and_notify_on_startup,
     check_for_updates,
     install_update,
+)
+from watchdog import (  # noqa: E402
+    WatchdogManager,
+    normalize_keep_dest_dir,
+    normalize_keep_paths,
 )
 
 logging.basicConfig(
@@ -142,6 +150,9 @@ drive_mount_manager = DriveMountManager(
 )
 
 keepalive_manager = KeepAliveManager()
+detached_job_manager = DetachedJobManager(engine=engine)
+watchdog_manager = WatchdogManager(engine=engine)
+ssh_tunnel_manager = SshTunnelManager(engine=engine)
 
 OTHER_ACCOUNTS_CACHE_TTL_SEC = 45.0
 _other_accounts_cache_lock = threading.Lock()
@@ -156,9 +167,47 @@ def _invalidate_accounts_cache(account_id: Optional[str] = None) -> None:
             _other_accounts_cache.clear()
 
 
+def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list[Any]) -> None:
+    """Enforce Spending Cap / Balance Floor / Deadlines during 4-min background sweeps."""
+    try:
+        sess, _client = create_colab_client(creds, account_id=account_id)
+        raw_ccu = fetch_raw_ccu_info(
+            sess, timeout=6.0, creds=creds, account_id=account_id, max_retries=1, total_budget=8.0
+        )
+        usage_dict = {
+            "balance": raw_ccu.get("currentBalance"),
+            "rate_hourly": raw_ccu.get("consumptionRateHourly"),
+        }
+        items = [
+            {
+                "endpoint": a.endpoint,
+                "name": a.endpoint,
+                "hardware": hardware_label(a.accelerator.value),
+                "rate_hourly": (
+                    float(raw_ccu.get("consumptionRateHourly")) / max(1, len(assignments))
+                    if isinstance(raw_ccu.get("consumptionRateHourly"), (int, float))
+                    else None
+                ),
+            }
+            for a in assignments
+        ]
+        res = watchdog_manager.evaluate_cost_breakers(
+            items, usage_dict, account_id=account_id
+        )
+        for trig in res.get("triggered") or []:
+            if trig.get("stopped"):
+                ssh_tunnel_manager.stop_endpoint(str(trig.get("endpoint") or ""))
+                _invalidate_accounts_cache(account_id)
+    except Exception as exc:
+        logger.debug("Background cost breaker sweep skipped for %s: %s", account_id, exc)
+
+
+keepalive_manager.set_cost_breaker_hook(_background_cost_breaker_hook)
+
 sniper_manager = SniperQueueManager(
     engine=engine,
     on_acquired=lambda _acq: _invalidate_accounts_cache(),
+    detached_jobs=detached_job_manager,
 )
 
 
@@ -683,6 +732,21 @@ def _collect_snapshot(
         prefs,
         account_id=viewed_aid,
     )
+    wd_eval = watchdog_manager.evaluate_cost_breakers(
+        cloud.get("assignments") or [],
+        cloud.get("usage"),
+        account_id=viewed_aid or "",
+    )
+    wd_notice = None
+    if wd_eval.get("triggered"):
+        stopped_eps = [t["endpoint"] for t in wd_eval["triggered"] if t.get("stopped")]
+        for ep in stopped_eps:
+            ssh_tunnel_manager.stop_endpoint(ep)
+        if stopped_eps:
+            cloud["assignments"] = [
+                a for a in (cloud.get("assignments") or []) if a.get("endpoint") not in stopped_eps
+            ]
+            wd_notice = f"看门狗/成本熔断已自动停机：{', '.join(stopped_eps)}"
     accounts_overview = _collect_accounts_overview(
         settings,
         viewed_account_id=viewed_aid,
@@ -697,11 +761,14 @@ def _collect_snapshot(
         "preferences": prefs,
         "alerts": alerts,
         "keepalive": keepalive_manager.get_status(),
+        "watchdog": watchdog_manager.get_status(),
+        "detached_jobs": detached_job_manager.list_jobs(account=viewed_aid or "", limit=15),
+        "ssh": ssh_tunnel_manager.get_status(),
         "sniper": sniper_manager.get_status(),
         "proxy": proxy_state,
         "console_history": get_console_history(settings),
         "update": update_info,
-        "notice": notice or auto_notice,
+        "notice": notice or wd_notice or auto_notice,
     }
 
 
@@ -904,6 +971,8 @@ async def inspect_colab_runtime(session: str = "", account: str = "") -> types.C
 async def stop_colab_runtime(endpoint_or_name: str, account: str = "") -> types.CallToolResult:
     try:
         label = await asyncio.to_thread(engine.stop_runtime, endpoint_or_name, account=account)
+        watchdog_manager.clear_endpoint(endpoint_or_name)
+        ssh_tunnel_manager.stop_endpoint(endpoint_or_name)
         _invalidate_accounts_cache()
         snap = await asyncio.to_thread(
             _collect_snapshot, f"已停止并释放实例 {label}", False, False, account
@@ -1005,8 +1074,8 @@ async def colab_runtime_keepalive(
 
 @mcp.tool(
     name="colab_sniper_start",
-    title="Start GPU Sniper Queue",
-    description="Start background auto-queue sniping for a Google Colab GPU/TPU/CPU (15-300s polling with automatic 429 exponential/Retry-After backoff, synchronized with the ColabHub dashboard).",
+    title="Start Advanced GPU Sniper Queue",
+    description="Start background auto-queue sniping with Min VRAM Guard (e.g. min_vram_gb=80 to reject downgraded A100 40GB), multi-hardware priority fallback queue (e.g. fallback_accelerators='A100,L4'), multi-account rotation (accounts='all'), Anti-Duplicate allocation guard, scheduled start (HH:MM or ISO), post-acquire init script, and automatic 429 backoff.",
     meta=MODEL_AND_APP_META,
 )
 async def colab_sniper_start(
@@ -1015,6 +1084,11 @@ async def colab_sniper_start(
     interval: int = 30,
     account: str = "",
     session_name: str = "",
+    fallback_accelerators: str = "",
+    min_vram_gb: float = 0.0,
+    accounts: str = "",
+    start_at: str = "",
+    init_script: str = "",
 ) -> types.CallToolResult:
     try:
         res = await asyncio.to_thread(
@@ -1024,6 +1098,11 @@ async def colab_sniper_start(
             interval=interval,
             account=account,
             session_name=session_name,
+            fallback_accelerators=fallback_accelerators,
+            min_vram_gb=min_vram_gb,
+            accounts=accounts,
+            start_at=start_at,
+            init_script=init_script,
         )
         snap = await asyncio.to_thread(_collect_snapshot, res["status_text"], False, False, account)
         return types.CallToolResult(
@@ -1065,6 +1144,328 @@ async def colab_sniper_stop() -> types.CallToolResult:
         content=[types.TextContent(type="text", text="Sniper queue stopped.")],
         structuredContent={"ok": True, "sniper": res, "snapshot": snap},
     )
+
+
+# ==================== Cloud Watchdog, Detached Jobs & SSH Port Forwarding ====================
+
+
+@mcp.tool(
+    name="colab_watchdog",
+    title="Cloud Auto-Stop Watchdog & Cost Circuit Breaker",
+    description="Deploy/configure/extend/disable the cloud-side Colab VM auto-stop watchdog (survives client close/sleep, supports max_runtime_minutes with one-click +2h extend, idle_stop_minutes checking real GPU util & detached jobs, pre-shutdown keep_paths artifact sync) and local CU hard circuit breakers (spending_cap_cu, balance_floor_cu).",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_watchdog(
+    action: Literal["status", "configure", "extend", "disable"] = "status",
+    session: str = "",
+    account: str = "",
+    max_runtime_minutes: Optional[int] = None,
+    idle_stop_minutes: Optional[int] = None,
+    extend_hours: float = 2.0,
+    spending_cap_cu: Optional[float] = None,
+    balance_floor_cu: Optional[float] = None,
+    keep_paths: Optional[str] = None,
+    keep_dest_dir: Optional[str] = None,
+) -> types.CallToolResult:
+    act = (action or "status").strip().lower()
+    try:
+        if act == "status":
+            st = watchdog_manager.get_status()
+            txt = (
+                f"Watchdog: {len(st['policies'])} active runtime policy(s) | "
+                f"balance_floor={st['balance_floor_cu']} CU | default_spending_cap={st['default_spending_cap_cu']} CU"
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=txt)],
+                structuredContent={"ok": True, "watchdog": st},
+            )
+        if act == "configure":
+            res = await asyncio.to_thread(
+                watchdog_manager.configure,
+                session=session,
+                account=account,
+                max_runtime_minutes=max_runtime_minutes,
+                idle_stop_minutes=idle_stop_minutes,
+                spending_cap_cu=spending_cap_cu,
+                balance_floor_cu=balance_floor_cu,
+                keep_paths=keep_paths,
+                keep_dest_dir=keep_dest_dir,
+            )
+            notice = f"看门狗配置已应用（{res.get('session') or '全局成本熔断'}）"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "result": res, "snapshot": snap},
+            )
+        if act == "extend":
+            res = await asyncio.to_thread(
+                watchdog_manager.extend,
+                session=session,
+                account=account,
+                extend_hours=extend_hours,
+            )
+            rem = (res.get("policy") or {}).get("remaining_minutes")
+            notice = f"[{res['session']}] 定时关机已延长 +{extend_hours:g}h（当前剩余 {rem} 分钟）"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "result": res, "snapshot": snap},
+            )
+        if act == "disable":
+            res = await asyncio.to_thread(
+                watchdog_manager.disable,
+                session=session,
+                account=account,
+            )
+            notice = f"[{res['session']}] 已关闭云端自动停机看门狗"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, "result": res, "snapshot": snap},
+            )
+        return _error_result(f"不支持的看门狗操作：{action}")
+    except Exception as exc:
+        return _error_result(f"看门狗操作失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_job_start",
+    title="Start Detached Long-Running Colab Job",
+    description="Launch a detached background Python script, local file, or Bash command directly on a Colab VM (/tmp/colabhub_jobs/<job_id>/). Returns job_id immediately (never times out on multi-hour training) and survives WebSocket disconnects and Mac sleep.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_job_start(
+    code: str = "",
+    command: str = "",
+    file_path: str = "",
+    label: str = "",
+    session: str = "",
+    accelerator: str = "",
+    high_mem: bool = False,
+    auto_create: bool = True,
+    auto_stop_on_complete: bool = False,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            detached_job_manager.start_job,
+            code=code,
+            command=command,
+            file_path=file_path,
+            label=label,
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            auto_stop_on_complete=auto_stop_on_complete,
+            account=account,
+        )
+        mark_endpoint_active(str(res.get("endpoint") or ""))
+        notice = f"已启动云端脱钩后台任务 {res['job_id']}（{res['session']} / {res['hardware']}，PID {res.get('pid')}）"
+        snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+        return types.CallToolResult(
+            content=[
+                types.TextContent(
+                    type="text",
+                    text=f"{notice}\n日志文件：{res['log_path']}\n使用 colab_job_logs(job_id='{res['job_id']}') 随时查看 0-Token 进度/Auto-ETA/Loss 与尾部日志。",
+                )
+            ],
+            structuredContent={"ok": True, "job": res, "snapshot": snap},
+        )
+    except Exception as exc:
+        return _error_result(f"启动云端后台任务失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_job_logs",
+    title="Inspect Detached Colab Job Logs & 0-Token Telemetry",
+    description="Inspect a detached Colab background job (or list all detached jobs when job_id is omitted): returns live status, tail/offset logs, 0-LLM-Token parsed tqdm/Epoch progress, Auto-ETA, Loss/Val-Loss series, and highlighted error lines.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_job_logs(
+    job_id: str = "",
+    tail_lines: int = 120,
+    offset_bytes: int = 0,
+    account: str = "",
+) -> types.CallToolResult:
+    try:
+        if not (job_id or "").strip():
+            jobs = detached_job_manager.list_jobs(account=account, limit=20)
+            lines = [f"Detached Colab Jobs ({len(jobs)}):"]
+            for j in jobs:
+                tel = j.get("telemetry") or {}
+                pct = f" {tel['progress_pct']}%" if tel.get("progress_pct") is not None else ""
+                eta = f" ETA {tel['eta_human']}" if tel.get("eta_human") else ""
+                lines.append(
+                    f"- {j['job_id']} [{j['status']}] ({j['session']}/{j['hardware']}){pct}{eta} — {j['label']}"
+                )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="\n".join(lines))],
+                structuredContent={"ok": True, "jobs": jobs},
+            )
+        res = await asyncio.to_thread(
+            detached_job_manager.get_job_logs,
+            job_id=job_id,
+            tail_lines=tail_lines,
+            offset_bytes=offset_bytes,
+            account=account,
+        )
+        tel = res.get("telemetry") or {}
+        bits = [f"Job {res['job_id']} [{res['status']}] ({res['session']}/{res['hardware']})"]
+        if tel.get("progress_pct") is not None:
+            p_str = f"Progress: {tel['progress_pct']}%"
+            if tel.get("current") is not None and tel.get("total") is not None:
+                p_str += f" ({tel['current']}/{tel['total']})"
+            if tel.get("eta_human"):
+                p_str += f" · ETA {tel['eta_human']}"
+            bits.append(p_str)
+        if tel.get("latest_metrics"):
+            m_str = ", ".join(f"{k}={v}" for k, v in tel["latest_metrics"].items())
+            bits.append(f"Metrics: {m_str}")
+        if tel.get("error_lines"):
+            bits.append(f"Errors ({len(tel['error_lines'])}): L{tel['error_lines'][0]['line']} {tel['error_lines'][0]['text']}")
+        log_preview = (res.get("log_text") or "").strip()
+        summary = "\n".join(bits) + (f"\n\n--- Log Tail ---\n{log_preview[-6000:]}" if log_preview else "\n(暂无输出)")
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=summary)],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"查询后台任务日志失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_job_stop",
+    title="Stop Detached Colab Job",
+    description="Terminate a detached background job process group (SIGTERM -> SIGKILL) on the Colab VM without stopping the VM itself.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_job_stop(job_id: str, account: str = "") -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            detached_job_manager.stop_job, job_id=job_id, account=account
+        )
+        notice = f"已终止后台任务 {res['job_id']}（{res['session']}）"
+        snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=notice)],
+            structuredContent={"ok": True, "job": res, "snapshot": snap},
+        )
+    except Exception as exc:
+        return _error_result(f"停止后台任务失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_ssh_config",
+    title="Get Colab Direct SSH & Remote-SSH Config",
+    description="Generate ready-to-use OpenSSH command and `~/.ssh/config` Host block with ControlMaster multiplexing, multi-account Keychain + no-TUN proxy ProxyCommand, and automatic Ed25519 key provisioning (never RSA). Pass write_ssh_config=True to upsert directly into `~/.ssh/config`.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_ssh_config(
+    session: str = "",
+    account: str = "",
+    identity: str = "",
+    write_ssh_config: bool = False,
+    force: bool = False,
+) -> types.CallToolResult:
+    try:
+        res = await asyncio.to_thread(
+            ssh_tunnel_manager.get_ssh_config,
+            session=session,
+            account=account,
+            identity=identity,
+            write_ssh_config=write_ssh_config,
+            force=force,
+        )
+        msg = (
+            f"SSH Ready for {res['session']} ({res['hardware']})\n"
+            f"Command: {res['ssh_command']}\n"
+            + (f"Written to: {res['written_ssh_config_path']}\n" if res.get("written_ssh_config_path") else "")
+            + f"\n~/.ssh/config block:\n{res['ssh_config_block']}"
+        )
+        return types.CallToolResult(
+            content=[types.TextContent(type="text", text=msg)],
+            structuredContent=res,
+        )
+    except Exception as exc:
+        return _error_result(f"生成 SSH 配置失败：{exc}")
+
+
+@mcp.tool(
+    name="colab_port_forward",
+    title="Manage Multiplexed Colab Local Port Forwards",
+    description="Forward remote Colab VM ports (TensorBoard 6006, Gradio 7860, vLLM/OpenAI 8000, ComfyUI 8188, Jupyter 8888, etc.) to 127.0.0.1 over a single OpenSSH ControlMaster connection (no HTTP 429 session conflicts).",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_port_forward(
+    action: Literal["list", "start", "stop", "stop_all"] = "list",
+    remote_port: Optional[int] = None,
+    local_port: Optional[int] = None,
+    session: str = "",
+    account: str = "",
+    label: str = "",
+    force: bool = False,
+) -> types.CallToolResult:
+    act = (action or "list").strip().lower()
+    try:
+        if act == "list":
+            fwds = await asyncio.to_thread(ssh_tunnel_manager.list_forwards, session=session)
+            txt = (
+                "Active port forwards:\n"
+                + "\n".join(
+                    f"- {f['label']}: {f['local_url']} -> {f['session']}:{f['remote_port']}"
+                    for f in fwds
+                )
+                if fwds
+                else "当前无活跃端口转发"
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=txt)],
+                structuredContent={"ok": True, "forwards": fwds, "ssh": ssh_tunnel_manager.get_status()},
+            )
+        if act == "start":
+            if remote_port is None:
+                return _error_result("请指定要转发的远端端口 remote_port（如 6006 / 7860 / 8000 / 8188）")
+            res = await asyncio.to_thread(
+                ssh_tunnel_manager.start_forward,
+                remote_port=int(remote_port),
+                local_port=int(local_port) if local_port else None,
+                session=session,
+                account=account,
+                label=label,
+                force=force,
+            )
+            fwd = res["forward"]
+            notice = f"已开启端口转发：{fwd['label']} ({fwd['local_url']} → {fwd['session']}:{fwd['remote_port']})"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, **res, "snapshot": snap},
+            )
+        if act == "stop":
+            res = await asyncio.to_thread(
+                ssh_tunnel_manager.stop_forward,
+                local_port=int(local_port) if local_port else None,
+                remote_port=int(remote_port) if remote_port else None,
+                session=session,
+            )
+            notice = f"已关闭 {len(res.get('removed') or [])} 条端口转发"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, **res, "snapshot": snap},
+            )
+        if act == "stop_all":
+            res = await asyncio.to_thread(ssh_tunnel_manager.stop_all)
+            notice = "已关闭所有本地端口转发与 ControlMaster 隧道"
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": True, **res, "snapshot": snap},
+            )
+        return _error_result(f"不支持的端口转发操作：{action}")
+    except Exception as exc:
+        return _error_result(f"端口转发操作失败：{exc}")
 
 
 # ==================== Direct Execution, Notebooks, Files & Drive ====================
@@ -1529,6 +1930,10 @@ async def app_settings(
     pricing_url: Optional[str] = None,
     idle_alert_minutes: Optional[int] = None,
     low_balance_threshold: Optional[float] = None,
+    balance_floor_cu: Optional[float] = None,
+    default_spending_cap_cu: Optional[float] = None,
+    default_keep_paths: Optional[str] = None,
+    default_keep_dest_dir: Optional[str] = None,
     console_history_limit: Optional[int] = None,
     dismiss_version: str = "",
 ) -> types.CallToolResult:
@@ -1586,6 +1991,18 @@ async def app_settings(
                 s["low_balance_threshold"] = round(
                     max(0.0, min(MAX_LOW_BALANCE_THRESHOLD, float(low_balance_threshold))), 2
                 )
+            if balance_floor_cu is not None:
+                s["balance_floor_cu"] = round(
+                    max(0.0, min(MAX_COST_LIMIT_CU, float(balance_floor_cu))), 2
+                )
+            if default_spending_cap_cu is not None:
+                s["default_spending_cap_cu"] = round(
+                    max(0.0, min(MAX_COST_LIMIT_CU, float(default_spending_cap_cu))), 2
+                )
+            if default_keep_paths is not None:
+                s["default_keep_paths"] = ", ".join(normalize_keep_paths(default_keep_paths))
+            if default_keep_dest_dir is not None:
+                s["default_keep_dest_dir"] = normalize_keep_dest_dir(default_keep_dest_dir)
             if console_history_limit is not None:
                 lim = max(MIN_CONSOLE_HISTORY_LIMIT, min(MAX_CONSOLE_HISTORY_LIMIT, int(console_history_limit)))
                 s["console_history_limit"] = lim
