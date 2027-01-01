@@ -33,6 +33,7 @@ logger = logging.getLogger("colabhub.daemon")
 
 DEFAULT_DAEMON_INTERVAL_SEC = 240
 DEFAULT_MAX_EMPTY_SWEEPS = 3
+DAEMON_SNIPER_TAKEOVER_GRACE_SEC = 12.0  # Avoid hijacking sniper during ~1s MCP hot-reloads
 
 
 def daemon_pid_path() -> Path:
@@ -783,10 +784,15 @@ def _run_daemon_loop(
             keepalive_mgr.set_cost_breaker_hook(_hook)
 
         last_keepalive_mono = 0.0
+        mcp_offline_since_mono: Optional[float] = None
         while not stop_requested["flag"]:
             active_cnt = 0
             had_sweep_error = False
             mcp_alive = is_mcp_server_alive()
+            if mcp_alive:
+                mcp_offline_since_mono = None
+            elif mcp_offline_since_mono is None:
+                mcp_offline_since_mono = time.monotonic()
             offline_state = _inspect_offline_work_state()
 
             # 1. Single-owner handoff for Sniper, DriveFS Reverse SSH, and SSH Port Forwards
@@ -794,9 +800,19 @@ def _run_daemon_loop(
                 try:
                     if not mcp_alive:
                         # Antigravity is closed: daemon seamlessly takes over active offline workflows
+                        # Wait a brief grace window before taking over Sniper so ~1s MCP hot-reloads never cause double-firing
+                        offline_elapsed = (
+                            (time.monotonic() - mcp_offline_since_mono)
+                            if mcp_offline_since_mono is not None
+                            else 0.0
+                        )
                         if sniper_mgr is not None:
                             sniper_st = sniper_mgr.get_status()
-                            if offline_state["sniper_running"] and not sniper_st.get("running"):
+                            if (
+                                offline_state["sniper_running"]
+                                and not sniper_st.get("running")
+                                and offline_elapsed >= DAEMON_SNIPER_TAKEOVER_GRACE_SEC
+                            ):
                                 sniper_mgr.restore_from_disk()
                         if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
                             drive_mgr.refresh_expiring_shims(include_dfs_ssh=True, reload_from_disk=True)
@@ -882,6 +898,18 @@ def _run_daemon_loop(
                 if dry_run
                 else _compute_daemon_sleep_seconds(wd_mgr, interval_sec)
             )
+            if (
+                not dry_run
+                and not mcp_alive
+                and offline_state["sniper_running"]
+                and not sniper_taking_over
+                and mcp_offline_since_mono is not None
+            ):
+                grace_rem = DAEMON_SNIPER_TAKEOVER_GRACE_SEC - (
+                    time.monotonic() - mcp_offline_since_mono
+                )
+                if grace_rem > 0:
+                    next_sleep = min(next_sleep, grace_rem + 0.15)
             sleep_until = time.monotonic() + next_sleep
             while not stop_requested["flag"] and time.monotonic() < sleep_until:
                 # Wake promptly if MCP Server state flips while offline work is queued

@@ -75,6 +75,57 @@ logger = logging.getLogger("colabhub.sniper")
 MAX_SNIPER_LOGS = 60
 MAX_SNIPER_RESUME_AGE_SEC = 12 * 3600  # Auto-resume active queues across reloads/restarts within 12h
 MAX_OFFPEAK_RESUME_AGE_SEC = 48 * 3600  # Extended window for scheduled / off-peak overnight waiting
+MAX_PRECONDITION_COOLDOWN_SEC = 1800  # Up to 30m cooldown so repeated probes don't renew Google soft-throttling
+
+
+def _format_cooldown_human(seconds: int) -> str:
+    sec = max(0, int(seconds or 0))
+    if sec >= 120 and sec % 60 == 0:
+        return f"{sec}s（{sec // 60} 分钟）"
+    return f"{sec}s"
+
+
+def _parse_resume_wait_dt(
+    raw: dict[str, Any],
+    fallback_interval: int,
+    *,
+    now: Optional[datetime] = None,
+) -> Optional[datetime]:
+    """Compute remaining carry-over cooldown deadline from persisted state across reloads/handoffs."""
+    now_dt = now or datetime.now(timezone.utc)
+    max_horizon = now_dt + timedelta(seconds=MAX_PRECONDITION_COOLDOWN_SEC + 60)
+
+    def _parse_iso(val: Any) -> Optional[datetime]:
+        text = str(val or "").strip()
+        if not text:
+            return None
+        try:
+            dt = datetime.fromisoformat(text.replace("Z", "+00:00"))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt
+        except ValueError:
+            return None
+
+    best_dt: Optional[datetime] = None
+    next_dt = _parse_iso(raw.get("next_attempt_at"))
+    if next_dt is not None and now_dt < next_dt <= max_horizon:
+        best_dt = next_dt
+
+    last_started = _parse_iso(raw.get("last_attempt_started_at"))
+    if last_started is not None and last_started <= now_dt:
+        age_sec = (now_dt - last_started).total_seconds()
+        if 0.0 <= age_sec <= MAX_PRECONDITION_COOLDOWN_SEC:
+            carry_wait = max(
+                int(fallback_interval or MIN_SNIPER_INTERVAL_SEC),
+                int(raw.get("backoff_seconds") or 0),
+            )
+            carry_wait = min(MAX_PRECONDITION_COOLDOWN_SEC, max(MIN_SNIPER_INTERVAL_SEC, carry_wait))
+            cand = last_started + timedelta(seconds=carry_wait)
+            if cand > now_dt and (best_dt is None or cand > best_dt):
+                best_dt = min(cand, max_horizon)
+
+    return best_dt
 
 
 def _sniper_state_path() -> Path:
@@ -102,6 +153,10 @@ def _iter_exception_chain(exc: Optional[BaseException]) -> list[BaseException]:
 def _is_public_api_stockout(exc: BaseException) -> bool:
     """Return True if any exception in the chain represents a Public API gRPC code 8 (RESOURCE_EXHAUSTED) stock-out."""
     chain = _iter_exception_chain(exc)
+    # Outer FAILED_PRECONDITION (gRPC code 9 / HTTP 412) is a soft-throttle/precondition refusal even when
+    # Google's inner backend text contains "generic::resource_exhausted [NO_RUNTIMES]". Never misclassify it as code 8 stockout.
+    if isinstance(exc, Exception) and _is_precondition_error(exc):
+        return False
     # Explicit HTTP 429 or rate-limit / too-many-requests MUST NEVER be classified as per-card stockout
     # (even when Google's 429 JSON body also contains "RESOURCE_EXHAUSTED").
     for cur in chain:
@@ -216,8 +271,20 @@ def _is_precondition_error(exc: Exception) -> bool:
             for hk, hv in hdrs.items():
                 if str(hk).lower() == "x-colabhub-grpc-code" and str(hv).strip() == "9":
                     return True
+            reason_low = str(getattr(resp, "reason", "") or "").lower()
+            if "failed_precondition" in reason_low:
+                return True
+        body_low = str(getattr(cur, "response_body", "") or "").lower()
+        if body_low:
+            if "failed_precondition" in body_low:
+                return True
+            if re.search(r'"code"\s*:\s*9\b', body_low) and ('"error"' in body_low or '"done"' in body_low):
+                return True
+        raw_low = str(getattr(cur, "raw_error_detail", "") or "").lower()
+        if "failed_precondition" in raw_low:
+            return True
         low = str(cur or "").lower()
-        if "failed_precondition" in low or "412" in low or "too many" in low:
+        if "failed_precondition" in low or bool(re.search(r"\b412\b", low)) or "too many" in low:
             return True
     return False
 
@@ -238,16 +305,18 @@ def _is_explicit_too_many_error(exc: Exception, raw_detail: str) -> bool:
 
 
 def compute_precondition_cooldown_seconds(base_interval: int, consecutive_zero_active: int) -> int:
-    """Progressive cooldown when Google returns FAILED_PRECONDITION while API reports 0 active runtimes."""
+    """Progressive cooldown when Google returns FAILED_PRECONDITION while API reports 0 active runtimes.
+
+    Escalates 30s -> 60s -> 120s -> 300s (5m) -> 600s (10m) -> 900s (15m) -> 1800s (30m) so repeated
+    probes don't keep renewing Google Colab's dynamic soft-cooldown window.
+    """
     base = max(MIN_SNIPER_INTERVAL_SEC, min(MAX_SNIPER_INTERVAL_SEC, int(base_interval or 30)))
     streak = max(0, int(consecutive_zero_active or 0))
     if streak <= 1:
         return base
-    if streak == 2:
-        return min(MAX_SNIPER_INTERVAL_SEC, max(base, 60))
-    if streak == 3:
-        return min(MAX_SNIPER_INTERVAL_SEC, max(base, 120))
-    return min(MAX_SNIPER_INTERVAL_SEC, max(base, 180))
+    tiers = (60, 120, 300, 600, 900, MAX_PRECONDITION_COOLDOWN_SEC)
+    target = tiers[min(streak - 2, len(tiers) - 1)]
+    return min(MAX_PRECONDITION_COOLDOWN_SEC, max(base, target))
 
 
 def _format_sniper_attempt_error(
@@ -256,17 +325,14 @@ def _format_sniper_attempt_error(
     """Turn raw HTTP/gRPC exceptions into concise, readable Chinese sniper logs without hiding Google's raw reason."""
     msg = str(exc or "").strip()
     low = msg.lower()
-    if _is_public_api_stockout(exc) or any(
-        k in low for k in ("resource_exhausted", "no backend", "currently unavailable", "capacity")
-    ):
-        return f"当前暂无 {hw_name} 库存（RESOURCE_EXHAUSTED）"
     if _is_rate_limit_error(exc):
         ra = _extract_retry_after_seconds(exc)
         return f"触发 Google 速率限制 HTTP 429{f'（建议冷却 {ra}s）' if ra else ''}"
     if _is_precondition_error(exc):
         raw_detail = _extract_raw_error_detail(exc)
+        raw_low = raw_detail.lower()
         zero_hint = (
-            "；API 当前查得活跃实例为 0，可能是 Colab 网页端残留会话或短期分配冷却"
+            "；API 当前查得活跃实例为 0，可能是近期高频开关卡触发动态冷却或 Colab 网页端残留会话"
             if active_count == 0
             else ""
         )
@@ -274,7 +340,16 @@ def _format_sniper_attempt_error(
             detail_part = f"（Google 原始返回：{raw_detail}）" if raw_detail else ""
             return f"账号已达同时运行实例数量上限{detail_part}{zero_hint}"
         detail_part = raw_detail or msg[:140] or "FAILED_PRECONDITION"
+        if active_count == 0 and any(k in raw_low for k in ("resource_exhausted", "no_runtimes")):
+            return (
+                f"Google 前置条件拦截（FAILED_PRECONDITION / 412 · 疑似动态冷却或软限流）："
+                f"{detail_part}{zero_hint}"
+            )
         return f"Google 前置条件拦截（FAILED_PRECONDITION / 412）：{detail_part}{zero_hint}"
+    if _is_public_api_stockout(exc) or any(
+        k in low for k in ("resource_exhausted", "no backend", "currently unavailable", "capacity")
+    ):
+        return f"当前暂无 {hw_name} 库存（RESOURCE_EXHAUSTED）"
     if "/tun/m/assign" in low and any(k in low for k in ("503", "502", "504", "timed out", "timeout")):
         return "旧通道 /tun/m/assign 超时 503（建议初始化 Public API v1beta 或切「网页抢卡」）"
     if "timed out" in low or "timeout" in low:
@@ -284,7 +359,7 @@ def _format_sniper_attempt_error(
 
 def _is_uncertain_network_error(exc: Exception) -> bool:
     """Return True if the error might have occurred AFTER Google created the runtime."""
-    if _is_rate_limit_error(exc) or _is_public_api_stockout(exc):
+    if _is_rate_limit_error(exc) or _is_precondition_error(exc) or _is_public_api_stockout(exc):
         return False
     chain = _iter_exception_chain(exc)
     for cur in chain:
@@ -340,13 +415,15 @@ def compute_backoff_seconds(
     consecutive_429: int,
     retry_after: Optional[int] = None,
 ) -> int:
-    """Compute next wait interval honoring Retry-After and exponential backoff capped at 300s."""
+    """Compute next wait interval honoring Retry-After (up to 30m) and exponential backoff."""
     base = max(MIN_SNIPER_INTERVAL_SEC, min(MAX_SNIPER_INTERVAL_SEC, int(base_interval)))
     if consecutive_429 <= 0 and not retry_after:
         return base
     exp_wait = base * (2 ** min(max(1, consecutive_429), 4))
-    chosen = max(base, exp_wait, int(retry_after or 0))
-    return min(MAX_SNIPER_INTERVAL_SEC, chosen)
+    ra_val = int(retry_after or 0)
+    cap = MAX_PRECONDITION_COOLDOWN_SEC if ra_val > MAX_SNIPER_INTERVAL_SEC else MAX_SNIPER_INTERVAL_SEC
+    chosen = max(base, exp_wait, ra_val)
+    return min(cap, chosen)
 
 
 def parse_target_chain(
@@ -584,6 +661,7 @@ class SniperQueueManager:
         self._active_engine = ""
         self._attempt_started_at = ""
         self._attempt_started_mono = 0.0
+        self._last_attempt_started_at = ""
         self._status_text = "空闲"
         self._last_error = ""
         self._acquired_runtime: Optional[dict[str, Any]] = None
@@ -664,6 +742,10 @@ class SniperQueueManager:
                 "interval": self._interval,
                 "attempts": self._attempts,
                 "consecutive_429": self._consecutive_429,
+                "consecutive_zero_precondition": self._consecutive_zero_precondition,
+                "backoff_seconds": self._backoff_seconds,
+                "next_attempt_at": self._next_attempt_at,
+                "last_attempt_started_at": self._last_attempt_started_at,
                 "active_engine": self._active_engine,
                 "status_text": self._status_text,
                 "last_error": self._last_error,
@@ -730,6 +812,10 @@ class SniperQueueManager:
             self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
             self._anti_dup_recoveries = max(0, int(raw.get("anti_dup_recoveries") or 0))
             self._consecutive_429 = max(0, int(raw.get("consecutive_429") or 0))
+            self._consecutive_zero_precondition = max(0, int(raw.get("consecutive_zero_precondition") or 0))
+            self._backoff_seconds = max(0, int(raw.get("backoff_seconds") or 0))
+            self._next_attempt_at = str(raw.get("next_attempt_at") or "")
+            self._last_attempt_started_at = str(raw.get("last_attempt_started_at") or "")
             self._active_engine = str(raw.get("active_engine") or "")
             self._last_error = scrub_secrets(str(raw.get("last_error") or ""), use_cache_only=True)
             self._status_text = str(raw.get("status_text") or "空闲")
@@ -877,6 +963,11 @@ class SniperQueueManager:
         acct_summary = (
             f"全部 {len(acct_pool)} 个账号轮询" if len(acct_pool) > 1 else acct_pool[0]["label"]
         )
+        resume_wait_dt = _parse_resume_wait_dt(raw, clamped_interval)
+        effective_next_dt = max(
+            (dt for dt in (sched_dt, resume_wait_dt) if dt is not None),
+            default=None,
+        )
 
         with self._lock:
             self._stop_event.set()
@@ -906,18 +997,32 @@ class SniperQueueManager:
                 "min_vram_gb": vram_floor,
             }
             self._interval = clamped_interval
-            self._backoff_seconds = 0
-            self._next_attempt_at = sched_dt.isoformat() if sched_dt else ""
+            self._next_attempt_at = effective_next_dt.isoformat() if effective_next_dt else ""
             self._attempt_started_at = ""
             self._attempt_started_mono = 0.0
             prev_attempts = self._attempts
+            carry_precond = self._consecutive_zero_precondition
+            carry_429 = self._consecutive_429
             owner_note = "独立守护进程接管" if self._yield_when_fn is not None else "插件重载/重启后已自动恢复"
+            rem_cd_sec = (
+                max(0, int(round((resume_wait_dt - datetime.now(timezone.utc)).total_seconds())))
+                if resume_wait_dt is not None
+                else 0
+            )
+            cd_bits: list[str] = []
+            if rem_cd_sec > 1:
+                cd_bits.append(f"继承冷却剩余 {rem_cd_sec}s")
+            if carry_precond > 0:
+                cd_bits.append(f"连续前置条件拦截 {carry_precond} 轮")
+            elif carry_429 > 0:
+                cd_bits.append(f"连续 429 退避 {carry_429} 轮")
+            cd_suffix = f"；{'，'.join(cd_bits)}" if cd_bits else ""
             self._status_text = (
-                f"{owner_note}排队申请 {chain_label}（接续第 {prev_attempts + 1} 轮）"
+                f"{owner_note}排队申请 {chain_label}（接续第 {prev_attempts + 1} 轮{cd_suffix}）"
             )
 
         self._push_log(
-            f"{owner_note}排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s（接续第 {prev_attempts + 1} 轮）",
+            f"{owner_note}排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s（接续第 {prev_attempts + 1} 轮{cd_suffix}）",
             "info",
         )
         if not self._save_state(expected_run_id=my_run_id):
@@ -943,6 +1048,7 @@ class SniperQueueManager:
                 init_label,
                 eff_off_peak_mode,
                 True,
+                resume_wait_dt,
             ),
             name=f"colabhub-sniper-{my_run_id}",
             daemon=True,
@@ -1187,6 +1293,7 @@ class SniperQueueManager:
             self._active_engine = ""
             self._attempt_started_at = ""
             self._attempt_started_mono = 0.0
+            self._last_attempt_started_at = ""
             self._status_text = (
                 f"已预约开抢（{sched_dt.astimezone().strftime('%H:%M:%S')}）：{chain_label}"
                 if sched_dt
@@ -1767,6 +1874,7 @@ class SniperQueueManager:
         init_label: str = "",
         off_peak_mode: str = "off",
         resumed: bool = False,
+        resume_wait_dt: Optional[datetime] = None,
     ) -> None:
         proc_lock_fh: Any = None
         if self._use_process_lock:
@@ -1814,17 +1922,36 @@ class SniperQueueManager:
                                 release_sniper_lock(proc_lock_fh)
                                 return
                             disk_attempts = max(0, int(fresh.get("attempts") or 0))
-                            if disk_attempts > self._attempts:
-                                self._attempts = disk_attempts
-                                if isinstance(fresh.get("logs"), list):
-                                    self._logs = [
-                                        r for r in fresh["logs"]
-                                        if isinstance(r, dict) and isinstance(r.get("message"), str)
-                                    ][:MAX_SNIPER_LOGS]
-                                if isinstance(fresh.get("card_miss_streak"), dict):
-                                    self._card_miss_streak = {
-                                        str(k): int(v) for k, v in fresh["card_miss_streak"].items()
-                                    }
+                            if disk_attempts >= self._attempts:
+                                if disk_attempts > self._attempts:
+                                    self._attempts = disk_attempts
+                                    if isinstance(fresh.get("logs"), list):
+                                        self._logs = [
+                                            r for r in fresh["logs"]
+                                            if isinstance(r, dict) and isinstance(r.get("message"), str)
+                                        ][:MAX_SNIPER_LOGS]
+                                    if isinstance(fresh.get("card_miss_streak"), dict):
+                                        self._card_miss_streak = {
+                                            str(k): int(v) for k, v in fresh["card_miss_streak"].items()
+                                        }
+                                self._consecutive_429 = max(
+                                    self._consecutive_429, int(fresh.get("consecutive_429") or 0)
+                                )
+                                self._consecutive_zero_precondition = max(
+                                    self._consecutive_zero_precondition,
+                                    int(fresh.get("consecutive_zero_precondition") or 0),
+                                )
+                                self._backoff_seconds = max(
+                                    self._backoff_seconds, int(fresh.get("backoff_seconds") or 0)
+                                )
+                                if fresh.get("last_attempt_started_at"):
+                                    self._last_attempt_started_at = str(fresh["last_attempt_started_at"])
+                                fresh_wait = _parse_resume_wait_dt(fresh, base_interval)
+                                if fresh_wait is not None and (
+                                    resume_wait_dt is None or fresh_wait > resume_wait_dt
+                                ):
+                                    resume_wait_dt = fresh_wait
+                                    self._next_attempt_at = resume_wait_dt.isoformat()
                             if not fresh.get("running"):
                                 self._running = False
                                 self._status_text = str(fresh.get("status_text") or self._status_text)
@@ -1860,6 +1987,27 @@ class SniperQueueManager:
                         return
                     self._scheduled_start_at = ""
                 self._push_log("已到达预约时间，正式开始排队抢卡", "info")
+
+            # 1b. Carry-over cooldown wait on reload / daemon handoff (prevents resetting backoff to 30s)
+            if resumed and resume_wait_dt is not None:
+                rem_cd = (resume_wait_dt - datetime.now(timezone.utc)).total_seconds()
+                if rem_cd > 1.0:
+                    with self._lock:
+                        if run_id != self._run_id:
+                            return
+                        self._next_attempt_at = resume_wait_dt.isoformat()
+                        self._status_text = (
+                            f"继承冷却等待中（剩余 {int(round(rem_cd))}s · 接续第 {self._attempts + 1} 轮）"
+                        )
+                    w = self._wait_interruptible(stop_ev, rem_cd)
+                    if w == "stop":
+                        return
+                    if w == "yield":
+                        self._save_state(expected_run_id=run_id)
+                        with self._lock:
+                            if run_id == self._run_id:
+                                self._running = False
+                        return
 
             eff_off_peak_mode = normalize_off_peak_mode(off_peak_mode)
             primary_hw = targets[0]["accelerator"] if targets else ""
@@ -2014,9 +2162,11 @@ class SniperQueueManager:
                             self._active_engine = engine_label
                             self._attempt_started_mono = attempt_t0
                             self._attempt_started_at = attempt_iso
+                            self._last_attempt_started_at = attempt_iso
                             self._status_text = (
                                 f"第 {attempt_no} 轮：正在经 {engine_label} 申请 {hw_name}（{acct['label']}）…"
                             )
+                        self._save_state(expected_run_id=run_id)
                         self._push_log(
                             f"第 {attempt_no} 轮开始：经 {engine_label} 申请 {hw_name}（{acct['label']}）…",
                             "info",
@@ -2199,7 +2349,7 @@ class SniperQueueManager:
                             wait_sec = precond_wait
                             precondition_cooldown_note = (
                                 f"连续 {self._consecutive_zero_precondition} 轮在 0 台活跃实例下触发 Google 前置条件拦截（FAILED_PRECONDITION），"
-                                f"自动延长冷却至 {wait_sec}s（建议检查 Colab 网页端「管理会话」或稍候再试）"
+                                f"自动延长冷却至 {_format_cooldown_human(wait_sec)}（避免续期动态冷却；也可检查 Colab 网页端「管理会话」）"
                             )
                     self._backoff_seconds = (
                         wait_sec if (saw_429 or max_retry_after or precond_wait > effective_base) else 0
@@ -2303,6 +2453,7 @@ class SniperQueueManager:
                 "interval": self._interval,
                 "attempts": self._attempts,
                 "consecutive_429": self._consecutive_429,
+                "consecutive_zero_precondition": self._consecutive_zero_precondition,
                 "backoff_seconds": self._backoff_seconds,
                 "next_attempt_at": self._next_attempt_at,
                 "active_engine": self._active_engine,

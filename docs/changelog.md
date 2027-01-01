@@ -1,5 +1,14 @@
 # 更新日志
 
+## v1.7.7
+
+- **修复 `FAILED_PRECONDITION` 软限流误判、提升冷却上限至 30 分钟并持久化退避状态（`server/sniper.py`、`server/daemon.py`、`ui/src/views/sniper.ts`）**：
+  - **修正 `code=9 (FAILED_PRECONDITION / 412)` 夹带内层 `generic::resource_exhausted` 的分类冲突**：`_is_public_api_stockout()` 不再把外层 `412 / code=9` 误判为普通 `code=8` 缺货，`_format_sniper_attempt_error()` 优先输出 `FAILED_PRECONDITION` 原始 Google 返回与疑似动态冷却提示，彻底消除同一轮既报“暂无库存”又报“前置条件拦截”的文案割裂。
+  - **将 0 活跃实例前置条件冷却上限由 180 秒提升至 30 分钟（`1800s`）**：连续触发时按 `30s → 60s → 120s → 300s (5m) → 600s (10m) → 900s (15m) → 1800s (30m)` 逐级退避（同时允许 `Retry-After` 最高遵循至 `1800s`），避免每 3 分钟反复顶撞续期 Google 动态风控窗口。
+  - **跨插件重载 / 守护进程交接持久化退避状态与剩余冷却**：在 `sniper_state.json` 持久化 `consecutive_zero_precondition`、`backoff_seconds`、`next_attempt_at` 与 `last_attempt_started_at`，恢复与锁交接时完整继承计数并继续等完剩余冷却时间，不再归零打回 `30s` 密集重打。
+  - **避免 1 秒热重载触发守护进程抢占与重复发包**：`server/daemon.py` 新增 `12s` 接管宽限期（`DAEMON_SNIPER_TAKEOVER_GRACE_SEC`），仅在 Antigravity 真正关闭超过 12 秒后才由独立守护进程接管抢卡队列。
+  - **前端冷却提示条精准区分 412 与 429**：抢卡页告警横幅现区分展示 `412 FAILED_PRECONDITION` 动态冷却与 `HTTP 429` 速率退避。
+
 ## v1.7.6
 
 - **首页状态条与算力配额标题栏合并为单行（`ui/src/views/overview.ts`、`ui/src/styles.css`）**：

@@ -104,12 +104,15 @@ def test_public_api_code9_explicit_too_many_preserves_raw_detail(monkeypatch: py
 
 
 def test_precondition_cooldown_progression_and_silent_notify():
-    """Progressive cooldown escalates 30 -> 60 -> 120 -> 180s on consecutive 0-active FAILED_PRECONDITION."""
+    """Progressive cooldown escalates 30 -> 60 -> 120 -> 300 -> 600 -> 900 -> 1800s on consecutive 0-active FAILED_PRECONDITION."""
     assert sniper.compute_precondition_cooldown_seconds(30, 1) == 30
     assert sniper.compute_precondition_cooldown_seconds(30, 2) == 60
     assert sniper.compute_precondition_cooldown_seconds(30, 3) == 120
-    assert sniper.compute_precondition_cooldown_seconds(30, 4) == 180
-    assert sniper.compute_precondition_cooldown_seconds(30, 9) == 180
+    assert sniper.compute_precondition_cooldown_seconds(30, 4) == 300
+    assert sniper.compute_precondition_cooldown_seconds(30, 5) == 600
+    assert sniper.compute_precondition_cooldown_seconds(30, 6) == 900
+    assert sniper.compute_precondition_cooldown_seconds(30, 7) == 1800
+    assert sniper.compute_precondition_cooldown_seconds(30, 12) == 1800
     # Respect larger user-configured base interval
     assert sniper.compute_precondition_cooldown_seconds(90, 2) == 90
 

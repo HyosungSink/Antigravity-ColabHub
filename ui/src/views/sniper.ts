@@ -915,15 +915,32 @@ function renderCliSniper(snap: Snapshot): string {
     guardBadges.push(t("独立守护进程就绪（关软件不中断）", "Daemon handoff ready"));
   }
 
+  const fmtCooldownLabel = (sec: number): string =>
+    sec >= 120 && sec % 60 === 0
+      ? t(`${sec}s（${sec / 60} 分钟）`, `${sec}s (${sec / 60}m)`)
+      : `${sec}s`;
+
+  const isPrecondCooldown =
+    Boolean(sniper) &&
+    (sniper?.consecutive_429 || 0) === 0 &&
+    (sniper?.consecutive_zero_precondition || 0) >= 2;
+
   const backoffHtml =
     isRunning && sniper && sniper.backoff_seconds > 0
       ? `<div class="alert-banner alert-warn">
           <div class="alert-banner-text">
             ${ICONS.alert}
-            <span>${t(
-              `已触发 HTTP 429 自动退避（当前冷却 <strong>${sniper.backoff_seconds}s</strong>，下次尝试：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}）`,
-              `HTTP 429 backoff active (cooldown <strong>${sniper.backoff_seconds}s</strong>, next retry: ${escapeHtml(formatLocalTime(sniper.next_attempt_at))})`
-            )}</span>
+            <span>${
+              isPrecondCooldown
+                ? t(
+                    `触发 Google 前置条件拦截（412 FAILED_PRECONDITION · 连续 ${sniper.consecutive_zero_precondition} 轮），已延长冷却至 <strong>${fmtCooldownLabel(sniper.backoff_seconds)}</strong> 以免续期动态限流（下次尝试：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}）`,
+                    `Google FAILED_PRECONDITION (412) cooldown active (${sniper.consecutive_zero_precondition} consecutive rounds): backing off to <strong>${fmtCooldownLabel(sniper.backoff_seconds)}</strong> (next retry: ${escapeHtml(formatLocalTime(sniper.next_attempt_at))})`
+                  )
+                : t(
+                    `已触发 HTTP 429 自动退避（当前冷却 <strong>${fmtCooldownLabel(sniper.backoff_seconds)}</strong>，下次尝试：${escapeHtml(formatLocalTime(sniper.next_attempt_at))}）`,
+                    `HTTP 429 backoff active (cooldown <strong>${fmtCooldownLabel(sniper.backoff_seconds)}</strong>, next retry: ${escapeHtml(formatLocalTime(sniper.next_attempt_at))})`
+                  )
+            }</span>
           </div>
         </div>`
       : "";

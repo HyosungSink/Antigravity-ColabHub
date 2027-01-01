@@ -433,6 +433,12 @@ def test_sniper_and_web_sniper_disk_persistence_and_auto_resume(
     saved = json.loads(state_file.read_text(encoding="utf-8"))
     assert saved["running"] is True
     assert saved["attempts"] >= 1
+    assert saved.get("next_attempt_at")
+
+    # Simulate 35s elapsed so Round 2 is due immediately upon resume (carry-over wait is tested separately in v1.7.7)
+    saved["next_attempt_at"] = "2020-01-01T00:00:00+00:00"
+    saved["last_attempt_started_at"] = "2020-01-01T00:00:00+00:00"
+    state_file.write_text(json.dumps(saved), encoding="utf-8")
 
     # Fresh SniperQueueManager after hot reload auto-resumes from attempt #2 and preserves logs!
     second_round_done = threading.Event()

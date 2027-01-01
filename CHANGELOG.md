@@ -1,5 +1,13 @@
 # Changelog
 
+## v1.7.7 (2027-01-01)
+- **Fix `FAILED_PRECONDITION` Soft-Throttle Misclassification, Raise Cooldown Cap to 30m, and Persist Backoff Across Reloads (`server/sniper.py`, `server/daemon.py`, `ui/src/views/sniper.ts`, `ui/src/types.ts`)**:
+  - **Stop Mislabeling `gRPC code=9 (FAILED_PRECONDITION / HTTP 412)` as Plain Stockout**: `_is_public_api_stockout()` now returns `False` for outer `FAILED_PRECONDITION` (`code=9` / `412`) even when Google's inner backend text contains `generic::resource_exhausted ... [NO_RUNTIMES]`, and `_format_sniper_attempt_error()` prioritizes `429` and `FAILED_PRECONDITION` ahead of `code=8` stockout so logs show the true raw Google rejection and dynamic-cooldown warning instead of contradictory "no inventory" text.
+  - **Extend Dynamic Cooldown Ceiling from 180s to 30 Minutes (`1800s`)**: `compute_precondition_cooldown_seconds()` now escalates `30s -> 60s -> 120s -> 300s (5m) -> 600s (10m) -> 900s (15m) -> 1800s (30m)` on consecutive 0-active `FAILED_PRECONDITION` rejections (and `compute_backoff_seconds()` honors explicit `Retry-After` headers up to `1800s`), preventing 3-minute probes from continuously renewing Google's soft-cooldown window.
+  - **Persist Cooldown Streak & Remaining Wait Window Across Hot-Reloads and Daemon Handoffs**: Persists `consecutive_zero_precondition`, `backoff_seconds`, `next_attempt_at`, and `last_attempt_started_at` in `sniper_state.json`, reconciles them on lock takeover, and waits out the remaining cooldown (`resume_wait_dt`) on `restore_from_disk()` instead of resetting back to 30s and immediately firing.
+  - **Prevent Daemon False Takeover During ~1s MCP Hot-Reloads**: Added a `12s` grace period (`DAEMON_SNIPER_TAKEOVER_GRACE_SEC`) in `server/daemon.py` before the standalone daemon hijacks the sniper queue when MCP briefly restarts, eliminating reload double-firing.
+  - **Accurate Sniper Cooldown Banner**: Exposed `consecutive_zero_precondition` in `sniper.get_status()` so `ui/src/views/sniper.ts` accurately distinguishes `412 FAILED_PRECONDITION` dynamic cooldown from HTTP `429` backoff.
+
 ## v1.7.6 (2027-01-01)
 - **Single-Row Merged Overview Header (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
   - Merged the **Hub Status Strip** (4m background keep-alive toggle, Ping Now, heartbeat count, Public API badge, Quiet Hours, proxy route, live GPU Sniper pill) directly into the **Compute Quota Overview** card header row alongside the account title and auto-refresh indicator, eliminating the redundant sparse status bar above the card while wrapping cleanly on narrow panes.

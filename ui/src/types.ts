@@ -642,6 +642,7 @@ export interface SniperInfo {
   interval: number;
   attempts: number;
   consecutive_429: number;
+  consecutive_zero_precondition?: number;
   backoff_seconds: number;
   next_attempt_at: string;
   active_engine?: string;
