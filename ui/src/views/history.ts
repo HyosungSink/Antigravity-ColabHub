@@ -143,6 +143,23 @@ export function renderHistoryTab(snap: Snapshot): string {
     </div>
   `;
 
+  const fmtYmd = (d: Date) =>
+    `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+  const nowDate = new Date();
+  const todayStr = fmtYmd(nowDate);
+  const d7Str = fmtYmd(new Date(nowDate.getTime() - 6 * 86400 * 1000));
+  const d30Str = fmtYmd(new Date(nowDate.getTime() - 29 * 86400 * 1000));
+  const activeDatePreset =
+    !state.ledgerHistoryDateFrom && !state.ledgerHistoryDateTo
+      ? "all"
+      : state.ledgerHistoryDateFrom === todayStr && state.ledgerHistoryDateTo === todayStr
+      ? "today"
+      : state.ledgerHistoryDateFrom === d7Str && state.ledgerHistoryDateTo === todayStr
+      ? "7d"
+      : state.ledgerHistoryDateFrom === d30Str && state.ledgerHistoryDateTo === todayStr
+      ? "30d"
+      : "custom";
+
   const filterBarHtml = `
     <div class="usage-filter-bar">
       ${
@@ -168,18 +185,22 @@ export function renderHistoryTab(snap: Snapshot): string {
           .join("")}
       </select>
       <div class="usage-date-presets">
-        <button type="button" class="preset-chip ${!state.ledgerHistoryDateFrom && !state.ledgerHistoryDateTo ? "sniper-chip-active" : ""}" data-ledger-date-preset="all">${escapeHtml(t("全部", "All"))}</button>
-        <button type="button" class="preset-chip" data-ledger-date-preset="today">${escapeHtml(t("今天", "Today"))}</button>
-        <button type="button" class="preset-chip" data-ledger-date-preset="7d">${escapeHtml(t("近7天", "7d"))}</button>
-        <button type="button" class="preset-chip" data-ledger-date-preset="30d">${escapeHtml(t("近30天", "30d"))}</button>
+        <button type="button" class="preset-chip ${activeDatePreset === "all" ? "sniper-chip-active" : ""}" data-ledger-date-preset="all">${escapeHtml(t("全部", "All"))}</button>
+        <button type="button" class="preset-chip ${activeDatePreset === "today" ? "sniper-chip-active" : ""}" data-ledger-date-preset="today">${escapeHtml(t("今天", "Today"))}</button>
+        <button type="button" class="preset-chip ${activeDatePreset === "7d" ? "sniper-chip-active" : ""}" data-ledger-date-preset="7d">${escapeHtml(t("近7天", "7d"))}</button>
+        <button type="button" class="preset-chip ${activeDatePreset === "30d" ? "sniper-chip-active" : ""}" data-ledger-date-preset="30d">${escapeHtml(t("近30天", "30d"))}</button>
       </div>
-      <input id="ledger-date-from" type="date" class="text-input input-xs usage-date-input" value="${escapeHtml(state.ledgerHistoryDateFrom)}" title="${escapeHtml(t("起始日期", "From date"))}" />
-      <span class="tiny-label">–</span>
-      <input id="ledger-date-to" type="date" class="text-input input-xs usage-date-input" value="${escapeHtml(state.ledgerHistoryDateTo)}" title="${escapeHtml(t("结束日期", "To date"))}" />
+      <div class="usage-date-range">
+        <input id="ledger-date-from" type="date" class="text-input input-xs usage-date-input" value="${escapeHtml(state.ledgerHistoryDateFrom)}" title="${escapeHtml(t("起始日期", "From date"))}" />
+        <span class="tiny-label">–</span>
+        <input id="ledger-date-to" type="date" class="text-input input-xs usage-date-input" value="${escapeHtml(state.ledgerHistoryDateTo)}" title="${escapeHtml(t("结束日期", "To date"))}" />
+      </div>
       <input id="ledger-search-input" type="text" class="text-input input-xs usage-search-input" value="${escapeHtml(state.ledgerHistorySearch)}" placeholder="${escapeHtml(t("搜会话 / GPU型号 / 地区...", "Search session / GPU / region..."))}" />
-      <button id="btn-ledger-apply" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryLoading ? "disabled" : ""}>${escapeHtml(state.ledgerHistoryLoading ? t("查询中...", "Loading...") : t("查询", "Filter"))}</button>
-      <button id="btn-ledger-export-csv" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryExporting ? "disabled" : ""}>${escapeHtml(t("导出 CSV", "Export CSV"))}</button>
-      <button id="btn-ledger-export-json" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryExporting ? "disabled" : ""}>${escapeHtml(t("导出 JSON", "Export JSON"))}</button>
+      <div class="usage-filter-actions">
+        <button id="btn-ledger-apply" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryLoading ? "disabled" : ""}>${escapeHtml(state.ledgerHistoryLoading ? t("查询中...", "Loading...") : t("查询", "Filter"))}</button>
+        <button id="btn-ledger-export-csv" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryExporting ? "disabled" : ""}>${escapeHtml(t("导出 CSV", "Export CSV"))}</button>
+        <button id="btn-ledger-export-json" type="button" class="btn btn-secondary btn-xs" ${state.ledgerHistoryExporting ? "disabled" : ""}>${escapeHtml(t("导出 JSON", "Export JSON"))}</button>
+      </div>
     </div>
   `;
 
@@ -224,97 +245,134 @@ export function renderHistoryTab(snap: Snapshot): string {
     state.ledgerHistoryError
       ? `<div class="tiny-label tone-danger">${escapeHtml(state.ledgerHistoryError)}</div>`
       : rows.length === 0
-      ? `<div class="tiny-label">${escapeHtml(
+      ? `<div class="usage-table-empty">${escapeHtml(
           state.ledgerHistoryLoading
             ? t("正在加载机器使用记录...", "Loading machine usage history...")
             : t("暂无匹配的机器使用记录，运行并释放云端实例后会自动入账。", "No matching machine usage records yet.")
         )}</div>`
-      : `<div class="ledger-table">
-          ${rows
-            .map((s) => {
-              const durStr = formatDur(s.duration_seconds || 0);
-              const regionText = s.location_label || s.zone || s.region || "";
-              const precLbl = s.start_precision ? precisionLabels[s.start_precision] || "" : "";
+      : `<div class="usage-table-wrap">
+          <table class="usage-table">
+            <thead>
+              <tr>
+                <th>${escapeHtml(t("机型 / 会话", "Hardware / Session"))}</th>
+                <th>${escapeHtml(t("使用时间", "Time Window"))}</th>
+                <th class="col-num">${escapeHtml(t("时长", "Duration"))}</th>
+                <th class="col-num">${escapeHtml(t("消耗 (CU)", "CU Spend"))}</th>
+                <th>${escapeHtml(t("硬件与负载峰值", "Hardware & Peak Load"))}</th>
+                <th class="col-status">${escapeHtml(t("停机原因", "Stop Reason"))}</th>
+              </tr>
+            </thead>
+            <tbody>
+              ${rows
+                .map((s) => {
+                  const durStr = formatDur(s.duration_seconds || 0);
+                  const regionText = s.location_label || s.zone || s.region || "";
+                  const precLbl = s.start_precision ? precisionLabels[s.start_precision] || "" : "";
 
-              const telemParts: string[] = [];
-              if (s.gpu_name) {
-                telemParts.push(
-                  s.gpu_vram_total_gb
-                    ? `${s.gpu_name} (${s.gpu_vram_total_gb} GB)`
-                    : s.gpu_name
-                );
-              } else if (s.gpu_vram_total_gb) {
-                telemParts.push(`VRAM ${s.gpu_vram_total_gb} GB`);
-              }
-              if (s.peak_vram_used_gb != null) {
-                telemParts.push(
-                  s.gpu_vram_total_gb
-                    ? t(
-                        `峰值显存 ${s.peak_vram_used_gb}/${s.gpu_vram_total_gb} GB`,
-                        `Peak VRAM ${s.peak_vram_used_gb}/${s.gpu_vram_total_gb} GB`
-                      )
-                    : t(`峰值显存 ${s.peak_vram_used_gb} GB`, `Peak VRAM ${s.peak_vram_used_gb} GB`)
-                );
-              }
-              if (s.peak_gpu_util_pct != null) {
-                telemParts.push(
-                  s.avg_gpu_util_pct != null
-                    ? t(
-                        `GPU 利用率 峰值 ${s.peak_gpu_util_pct}% / 均值 ${s.avg_gpu_util_pct}%`,
-                        `GPU Util Peak ${s.peak_gpu_util_pct}% / Avg ${s.avg_gpu_util_pct}%`
-                      )
-                    : t(`GPU 峰值 ${s.peak_gpu_util_pct}%`, `GPU Peak ${s.peak_gpu_util_pct}%`)
-                );
-              }
-              if (s.peak_gpu_temp_c != null) {
-                telemParts.push(t(`峰值温度 ${s.peak_gpu_temp_c}°C`, `Peak ${s.peak_gpu_temp_c}°C`));
-              }
-              if (s.peak_ram_used_gb != null) {
-                telemParts.push(
-                  s.ram_total_gb
-                    ? t(
-                        `峰值 RAM ${s.peak_ram_used_gb}/${s.ram_total_gb} GB`,
-                        `Peak RAM ${s.peak_ram_used_gb}/${s.ram_total_gb} GB`
-                      )
-                    : t(`峰值 RAM ${s.peak_ram_used_gb} GB`, `Peak RAM ${s.peak_ram_used_gb} GB`)
-                );
-              }
+                  const hwTitle = s.gpu_name
+                    ? s.gpu_vram_total_gb
+                      ? `${s.gpu_name} (${s.gpu_vram_total_gb} GB)`
+                      : s.gpu_name
+                    : s.gpu_vram_total_gb
+                    ? `VRAM ${s.gpu_vram_total_gb} GB`
+                    : "";
 
-              const actualNote =
-                s.actual_drop_cu != null && s.actual_drop_cu > 0
-                  ? ` · ${t(`实测扣减 ${s.actual_drop_cu.toFixed(2)}`, `Actual drop ${s.actual_drop_cu.toFixed(2)}`)}`
-                  : "";
-
-              return `
-                <div class="ledger-row usage-row">
-                  <div class="item-top usage-row-head">
-                    <span class="hw-badge ${hardwareBadgeClass(s.hardware)}">${escapeHtml(s.hardware)}</span>
-                    <strong>${escapeHtml(s.session)}</strong>
-                    ${s.shape && s.shape !== "Standard" ? `<span class="tag">${escapeHtml(s.shape)}</span>` : ""}
-                    <span class="tag">${escapeHtml(stopLabels[s.stop_reason] || s.stop_reason)}</span>
-                    ${regionText ? `<span class="tag usage-region-tag">${escapeHtml(regionText)}</span>` : ""}
-                    ${precLbl ? `<span class="tag usage-source-tag">${escapeHtml(precLbl)}</span>` : ""}
-                  </div>
-                  ${
-                    telemParts.length > 0
-                      ? `<div class="usage-telemetry-strip">${escapeHtml(telemParts.join(" · "))}</div>`
-                      : ""
+                  const metricParts: string[] = [];
+                  if (s.peak_vram_used_gb != null) {
+                    metricParts.push(
+                      s.gpu_vram_total_gb
+                        ? t(`显存 ${s.peak_vram_used_gb}/${s.gpu_vram_total_gb}G`, `VRAM ${s.peak_vram_used_gb}/${s.gpu_vram_total_gb}G`)
+                        : t(`显存 ${s.peak_vram_used_gb}G`, `VRAM ${s.peak_vram_used_gb}G`)
+                    );
                   }
-                  <div class="tiny-label usage-row-meta">
-                    <span>${escapeHtml(formatRangeTs(s.started_at, s.ended_at))}</span>
-                    <span>· ${escapeHtml(durStr)}</span>
-                    <span>· <strong>${s.spent_cu.toFixed(2)} CU</strong> (${escapeHtml(
-                      t(
-                        `活跃 ${s.active_cu.toFixed(2)} / 闲置 ${s.idle_cu.toFixed(2)}`,
-                        `Active ${s.active_cu.toFixed(2)} / Idle ${s.idle_cu.toFixed(2)}`
-                      )
-                    )}${escapeHtml(actualNote)})</span>
-                    ${accts.length > 1 && s.account_id ? `<span>· ${escapeHtml(s.account_id)}</span>` : ""}
-                  </div>
-                </div>
-              `;
-            })
-            .join("")}
+                  if (s.peak_gpu_util_pct != null) {
+                    metricParts.push(
+                      s.avg_gpu_util_pct != null
+                        ? `GPU ${s.peak_gpu_util_pct}%/${s.avg_gpu_util_pct}%`
+                        : `GPU ${s.peak_gpu_util_pct}%`
+                    );
+                  }
+                  if (s.peak_gpu_temp_c != null) {
+                    metricParts.push(`${s.peak_gpu_temp_c}°C`);
+                  }
+                  if (s.peak_ram_used_gb != null) {
+                    metricParts.push(
+                      s.ram_total_gb
+                        ? `RAM ${s.peak_ram_used_gb}/${s.ram_total_gb}G`
+                        : `RAM ${s.peak_ram_used_gb}G`
+                    );
+                  }
+
+                  const hwCellHtml =
+                    hwTitle || metricParts.length > 0
+                      ? `${hwTitle ? `<div class="usage-hw-main">${escapeHtml(hwTitle)}</div>` : ""}${
+                          metricParts.length > 0
+                            ? `<div class="usage-hw-metrics">${escapeHtml(metricParts.join(" · "))}</div>`
+                            : ""
+                        }`
+                      : `<span class="usage-empty-dash">—</span>`;
+
+                  const subMetaParts: string[] = [];
+                  if (regionText) subMetaParts.push(regionText);
+                  if (accts.length > 1 && s.account_id) subMetaParts.push(s.account_id);
+
+                  const actualNote =
+                    s.actual_drop_cu != null && s.actual_drop_cu > 0
+                      ? ` · ${t(`实测 ${s.actual_drop_cu.toFixed(2)}`, `Δ${s.actual_drop_cu.toFixed(2)}`)}`
+                      : "";
+
+                  const reasonLbl = stopLabels[s.stop_reason] || s.stop_reason;
+                  const reasonCls =
+                    s.stop_reason === "running"
+                      ? "pill pill-ok"
+                      : s.stop_reason === "cost_breaker" ||
+                        s.stop_reason === "spending_cap" ||
+                        s.stop_reason === "balance_floor" ||
+                        s.stop_reason === "watchdog_deadline" ||
+                        s.stop_reason === "watchdog_idle" ||
+                        s.stop_reason === "quiet_hours"
+                      ? "pill pill-warn"
+                      : s.stop_reason === "reclaimed_or_external" ||
+                        s.stop_reason === "web_disconnect"
+                      ? "tag usage-reason-muted"
+                      : "tag";
+
+                  return `
+                    <tr>
+                      <td class="col-session">
+                        <div class="usage-cell-main">
+                          <span class="hw-badge ${hardwareBadgeClass(s.hardware)}">${escapeHtml(s.hardware)}</span>
+                          <span class="usage-session-name" title="${escapeHtml(s.session)}">${escapeHtml(s.session)}</span>
+                          ${s.shape && s.shape !== "Standard" ? `<span class="tag">${escapeHtml(s.shape)}</span>` : ""}
+                        </div>
+                        ${
+                          subMetaParts.length > 0
+                            ? `<div class="usage-cell-sub">${escapeHtml(subMetaParts.join(" · "))}</div>`
+                            : ""
+                        }
+                      </td>
+                      <td class="col-time">
+                        <div class="usage-time-main">${escapeHtml(formatRangeTs(s.started_at, s.ended_at))}</div>
+                        ${precLbl ? `<div class="usage-cell-sub">${escapeHtml(precLbl)}</div>` : ""}
+                      </td>
+                      <td class="col-num col-dur">${escapeHtml(durStr)}</td>
+                      <td class="col-num col-cu">
+                        <div class="usage-cu-main"><strong>${s.spent_cu.toFixed(2)}</strong> <span class="tiny-label">CU</span></div>
+                        <div class="usage-cell-sub">${escapeHtml(
+                          t(
+                            `活 ${s.active_cu.toFixed(2)} / 闲 ${s.idle_cu.toFixed(2)}`,
+                            `Act ${s.active_cu.toFixed(2)} / Idl ${s.idle_cu.toFixed(2)}`
+                          )
+                        )}${escapeHtml(actualNote)}</div>
+                      </td>
+                      <td class="col-hw">${hwCellHtml}</td>
+                      <td class="col-status"><span class="${reasonCls}">${escapeHtml(reasonLbl)}</span></td>
+                    </tr>
+                  `;
+                })
+                .join("")}
+            </tbody>
+          </table>
         </div>`;
 
   const pagerHtml = state.ledgerHistoryHasMore

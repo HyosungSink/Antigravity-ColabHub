@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.7.3 (2027-01-01)
+- **Machine Usage History Data Table & Filter Bar Polish (`ui/src/views/history.ts`, `ui/src/styles.css`)**:
+  - Replaced the centered stacked card rows in **Usage & Billing** with a full-width, structured 6-column data table (**Hardware / Session**, **Time Window**, **Duration**, **CU Spend**, **Hardware & Peak Load**, **Stop Reason**) featuring tabular-nums alignment, truncated long endpoint IDs with hover tooltips, sticky-style header tint, hover row highlighting, and semantic stop-reason badges.
+  - Styled `.text-input` / `.input-xs` date and search controls, aligned filter-bar height to `28px`, fixed date-preset active state highlighting (`All` / `Today` / `7d` / `30d`), and fixed `.usage-totals-strip` to use valid `--card-tray-bg` / `--card-border` theme tokens.
+
 ## v1.7.2 (2027-01-01)
 - **Dedicated Usage & Billing Tab and Streamlined Overview (`ui/src/views/history.ts`, `ui/src/views/overview.ts`, `ui/src/views/console.ts`, `ui/src/app.ts`, `ui/src/types.ts`, `ui/src/styles.css`)**:
   - Added a dedicated 4th top-level tab **Usage & Billing (`使用记录与账单`)** powered by `ui/src/views/history.ts`, separating the 14-day CU Billing Ledger (with 4 KPI tiles and stacked Active/Idle bar chart) and the always-expanded unlimited **Machine Usage History** viewer (chip/account/stop-reason/date/keyword filters, matched totals, hardware & load telemetry peaks, `+50`/`+200` pagination, and CSV/JSON export) out of the Overview page.
