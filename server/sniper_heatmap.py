@@ -229,7 +229,12 @@ def next_off_peak_start(
 
     If `now_dt` is already inside the requested window, returns `now_dt` (UTC).
     """
-    local_now = (now_dt if now_dt is not None else datetime.now().astimezone()).astimezone()
+    if now_dt is None:
+        local_now = datetime.now().astimezone()
+    elif now_dt.tzinfo is None:
+        local_now = now_dt.astimezone()
+    else:
+        local_now = now_dt
     utc_now = local_now.astimezone(timezone.utc)
     want_prime = str(mode or "offpeak").strip().lower() in ("prime", "prime_offpeak", "golden")
 
@@ -282,7 +287,12 @@ def evaluate_off_peak_window(
     Fuses UTC-anchored EU/US diurnal demand curves with the user's own 7-day rolling heatmap
     (upgrading any locally proven >=20% hit-rate hour to `prime_offpeak`).
     """
-    local_now = (now_dt if now_dt is not None else datetime.now().astimezone()).astimezone()
+    if now_dt is None:
+        local_now = datetime.now().astimezone()
+    elif now_dt.tzinfo is None:
+        local_now = now_dt.astimezone()
+    else:
+        local_now = now_dt
     utc_now = local_now.astimezone(timezone.utc)
     tz = local_now.tzinfo or timezone.utc
     hw = (hardware or "").strip().upper()

@@ -1,5 +1,8 @@
 # Changelog
 
+## v1.6.1 (2027-01-01)
+- Preserved caller-supplied timezone (`now_dt.tzinfo`) in `evaluate_off_peak_window()` and `next_off_peak_start()` on UTC CI runners.
+
 ## v1.6.0 (2027-01-01)
 - **Off-Peak Smart Sniping & Global GPU Supply Tide (`server/sniper_heatmap.py`, `server/sniper.py`, `server/web_sniper_bridge.py`, `server/agent_tools.py`, `ui/src/views/sniper.ts`)**:
   - Added timezone-aware GCP/Colab diurnal supply window intelligence (`evaluate_off_peak_window`, `compute_adaptive_interval`, `next_off_peak_start`) anchored in UTC and automatically formatted for the user's local timezone (e.g. Beijing `07:00–10:00` + weekends as Prime Off-Peak, `04:00–16:00` as Off-Peak, and `16:00–04:00` as EU/US Work Peak), fused with self-learning 7-day rolling heatmap overrides (auto-boosting any locally proven `>=20%` hit-rate hour to Prime Off-Peak).
