@@ -3,24 +3,80 @@
 from __future__ import annotations
 
 import base64
+import hashlib
+import logging
 import os
+import shutil
 import tempfile
 import uuid
 import zipfile
 from pathlib import Path
-from typing import Any
+from typing import Any, Optional
 
 from colab_cli.contents import ContentsClient
 
 from engine_utils import normalize_remote_path
 from proxy_tunnel import sync_process_proxy_env
+from secrets_vault import scrub_secrets
+from settings import collect_preferences, load_settings
 from updater import safe_extract_zip
 
+logger = logging.getLogger("colabhub.file_transfer")
+
 MAX_DIRECT_UPLOAD_BYTES = 20 * 1024 * 1024
+MAX_EDITABLE_TEXT_BYTES = 512 * 1024
+
+
+def _local_tree_size_bytes(path: Path, cap_bytes: int) -> int:
+    if path.is_file():
+        try:
+            return path.stat().st_size
+        except OSError:
+            return 0
+    total = 0
+    for root, dirs, files in os.walk(path):
+        dirs[:] = [d for d in dirs if d not in (".git", "__pycache__", "node_modules", ".venv")]
+        for fn in files:
+            fp = Path(root) / fn
+            if fp.is_symlink() or not fp.is_file():
+                continue
+            try:
+                total += fp.stat().st_size
+            except OSError:
+                continue
+            if total >= cap_bytes:
+                return total
+    return total
+
+
+def _decode_contents_payload_bytes(data: dict[str, Any]) -> bytes:
+    fmt = str(data.get("format") or "").lower()
+    content = data.get("content")
+    if fmt == "base64":
+        return base64.b64decode(content or "")
+    if fmt == "json":
+        import json
+
+        return json.dumps(content, indent=2, ensure_ascii=False).encode("utf-8")
+    if isinstance(content, str):
+        return content.encode("utf-8")
+    return b""
 
 
 class FileTransferMixin:
-    """Mixin implementing Jupyter Contents REST API file/directory transfers."""
+    """Mixin implementing hybrid Jupyter Contents REST API + ControlMaster rsync file transfers and remote text editing."""
+
+    _ssh_tunnel_mgr: Any = None
+
+    def set_ssh_tunnel_manager(self, mgr: Any) -> None:
+        self._ssh_tunnel_mgr = mgr
+
+    def _rsync_threshold_bytes(self) -> int:
+        mb = collect_preferences(load_settings()).get("rsync_threshold_mb", 16)
+        return max(1, int(mb)) * 1024 * 1024
+
+    def _can_use_rsync(self) -> bool:
+        return bool(self._ssh_tunnel_mgr is not None and shutil.which("rsync") and shutil.which("ssh"))
 
     def _ensure_remote_dir(self, contents: ContentsClient, remote_dir: str) -> None:
         parts = [p for p in remote_dir.strip("/").split("/") if p]
@@ -92,8 +148,9 @@ class FileTransferMixin:
         high_mem: bool = False,
         auto_create: bool = True,
         account: str = "",
+        use_rsync: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Upload a local file OR entire local directory to the Colab VM."""
+        """Upload a local file OR entire local directory to the Colab VM (auto-uses ControlMaster rsync for large transfers)."""
         lp = Path(local_path).expanduser()
         if not lp.exists():
             raise FileNotFoundError(f"本地路径不存在：{local_path}")
@@ -108,6 +165,13 @@ class FileTransferMixin:
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
         sync_process_proxy_env()
         contents = ContentsClient(s)
+
+        threshold = self._rsync_threshold_bytes()
+        est_size = _local_tree_size_bytes(lp, threshold + 1)
+        want_rsync = (
+            (use_rsync is True)
+            or (use_rsync is None and est_size >= threshold and self._can_use_rsync())
+        )
 
         if lp.is_file():
             target_remote = (
@@ -125,6 +189,34 @@ class FileTransferMixin:
                         target_remote = f"{target_remote.rstrip('/')}/{lp.name}"
                 except Exception:
                     pass
+
+            if want_rsync and self._ssh_tunnel_mgr is not None:
+                try:
+                    rs_res = self._ssh_tunnel_mgr.rsync_transfer(
+                        s,
+                        direction="upload",
+                        local_path=lp,
+                        remote_abs_path="/" + target_remote,
+                        is_dir=False,
+                        account=account,
+                    )
+                    return {
+                        "ok": True,
+                        "kind": "file",
+                        "transport": "rsync",
+                        "elapsed_seconds": rs_res.get("elapsed_seconds"),
+                        "local_path": str(lp),
+                        "remote_path": "/" + target_remote,
+                        "size_bytes": lp.stat().st_size,
+                        "session": s.name,
+                        "endpoint": s.endpoint,
+                        "auto_created": was_created,
+                    }
+                except Exception as exc:
+                    if use_rsync is True:
+                        raise
+                    logger.warning("rsync upload fallback to Contents API: %s", exc)
+
             parent = "/".join(target_remote.split("/")[:-1])
             if parent and parent != "content":
                 self._ensure_remote_dir(contents, parent)
@@ -132,6 +224,7 @@ class FileTransferMixin:
             return {
                 "ok": True,
                 "kind": "file",
+                "transport": "contents_api",
                 "local_path": str(lp),
                 "remote_path": "/" + target_remote,
                 "size_bytes": lp.stat().st_size,
@@ -147,6 +240,33 @@ class FileTransferMixin:
         )
         if not target_dir:
             raise ValueError("目标远端目录不能为根目录 '/'")
+
+        if want_rsync and self._ssh_tunnel_mgr is not None:
+            try:
+                rs_res = self._ssh_tunnel_mgr.rsync_transfer(
+                    s,
+                    direction="upload",
+                    local_path=lp,
+                    remote_abs_path="/" + target_dir,
+                    is_dir=True,
+                    account=account,
+                )
+                return {
+                    "ok": True,
+                    "kind": "directory",
+                    "transport": "rsync",
+                    "elapsed_seconds": rs_res.get("elapsed_seconds"),
+                    "local_path": str(lp),
+                    "remote_path": "/" + target_dir,
+                    "session": s.name,
+                    "endpoint": s.endpoint,
+                    "auto_created": was_created,
+                }
+            except Exception as exc:
+                if use_rsync is True:
+                    raise
+                logger.warning("rsync dir upload fallback to Contents API: %s", exc)
+
         tmp_zip_name = f".colab_upload_{uuid.uuid4().hex[:8]}.zip"
         remote_zip = f"content/{tmp_zip_name}"
         file_count = 0
@@ -261,8 +381,9 @@ class FileTransferMixin:
         local_path: str = "",
         session: str = "",
         account: str = "",
+        use_rsync: Optional[bool] = None,
     ) -> dict[str, Any]:
-        """Download a remote file or directory from the Colab VM to local disk."""
+        """Download a remote file or directory from the Colab VM (auto-uses ControlMaster rsync for large files/dirs)."""
         remote_norm = normalize_remote_path(remote_path)
         if not remote_norm or remote_norm == "/":
             raise ValueError("禁止打包下载整个根文件系统 '/'，请指定具体子目录（如 /content/outputs）")
@@ -282,12 +403,51 @@ class FileTransferMixin:
         contents = ContentsClient(s)
 
         meta = contents.list_dir(remote_norm)
-        if meta.get("type") != "directory":
+        threshold = self._rsync_threshold_bytes()
+        remote_size = int(meta.get("size") or 0) if isinstance(meta.get("size"), (int, float)) else 0
+        is_dir = meta.get("type") == "directory"
+        want_rsync = (
+            (use_rsync is True)
+            or (
+                use_rsync is None
+                and self._can_use_rsync()
+                and (is_dir or remote_size >= threshold)
+            )
+        )
+
+        if want_rsync and self._ssh_tunnel_mgr is not None:
+            try:
+                rs_res = self._ssh_tunnel_mgr.rsync_transfer(
+                    s,
+                    direction="download",
+                    local_path=lp,
+                    remote_abs_path="/" + remote_norm,
+                    is_dir=is_dir,
+                    account=account,
+                )
+                return {
+                    "ok": True,
+                    "kind": "directory" if is_dir else "file",
+                    "transport": "rsync",
+                    "elapsed_seconds": rs_res.get("elapsed_seconds"),
+                    "remote_path": "/" + remote_norm,
+                    "local_path": str(lp),
+                    "size_bytes": lp.stat().st_size if (not is_dir and lp.exists()) else remote_size,
+                    "session": s.name,
+                    "endpoint": s.endpoint,
+                }
+            except Exception as exc:
+                if use_rsync is True:
+                    raise
+                logger.warning("rsync download fallback to Contents API: %s", exc)
+
+        if not is_dir:
             lp.parent.mkdir(parents=True, exist_ok=True)
             contents.download(remote_norm, str(lp))
             return {
                 "ok": True,
                 "kind": "file",
+                "transport": "contents_api",
                 "remote_path": "/" + remote_norm,
                 "local_path": str(lp),
                 "size_bytes": lp.stat().st_size,
@@ -335,6 +495,129 @@ class FileTransferMixin:
             "kind": "directory",
             "remote_path": "/" + remote_norm,
             "local_path": str(lp),
+            "session": s.name,
+            "endpoint": s.endpoint,
+        }
+
+    def read_remote_text_file(
+        self,
+        remote_path: str,
+        *,
+        session: str = "",
+        account: str = "",
+        max_bytes: int = MAX_EDITABLE_TEXT_BYTES,
+    ) -> dict[str, Any]:
+        """Read a small remote text file (e.g. .py/.yaml/.json/.log) with SHA-256 fingerprint for optimistic editing."""
+        remote_norm = normalize_remote_path(remote_path)
+        if not remote_norm or remote_norm == "/":
+            raise ValueError("请指定具体的远端文件路径")
+        s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
+        s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+        sync_process_proxy_env()
+        contents = ContentsClient(s)
+
+        meta = contents._request("GET", remote_norm, params={"content": "0"})
+        if isinstance(meta, dict) and meta.get("type") == "directory":
+            raise ValueError(f"/{remote_norm} 是目录，无法作为文本文件打开")
+        size_est = int(meta.get("size") or 0) if isinstance(meta, dict) and isinstance(meta.get("size"), (int, float)) else 0
+        limit = max(4096, min(int(max_bytes), 2 * 1024 * 1024))
+        if size_est > limit:
+            raise ValueError(
+                f"文件过大 ({size_est / 1024:.1f} KB > 限制 {limit / 1024:.0f} KB)，请下载后在本地查看或编辑"
+            )
+
+        data = contents._request("GET", remote_norm, params={"content": "1"})
+        raw_bytes = _decode_contents_payload_bytes(data if isinstance(data, dict) else {})
+        if len(raw_bytes) > limit:
+            raise ValueError(
+                f"文件过大 ({len(raw_bytes) / 1024:.1f} KB > 限制 {limit / 1024:.0f} KB)，请下载后在本地查看"
+            )
+        if b"\x00" in raw_bytes[:8192]:
+            raise ValueError("检测到二进制内容（包含 NUL 字节），不支持在线文本查看/编辑")
+        try:
+            text = raw_bytes.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise ValueError(f"文件不是有效的 UTF-8 文本：{exc}") from exc
+
+        sha256 = hashlib.sha256(raw_bytes).hexdigest()
+        return {
+            "ok": True,
+            "remote_path": "/" + remote_norm,
+            "name": Path(remote_norm).name,
+            "content": scrub_secrets(text),
+            "sha256": sha256,
+            "size_bytes": len(raw_bytes),
+            "last_modified": (data.get("last_modified") if isinstance(data, dict) else None),
+            "session": s.name,
+            "endpoint": s.endpoint,
+        }
+
+    def write_remote_text_file(
+        self,
+        remote_path: str,
+        content: str,
+        *,
+        expected_sha256: str = "",
+        force: bool = False,
+        session: str = "",
+        account: str = "",
+    ) -> dict[str, Any]:
+        """Write UTF-8 text to a remote file with optional SHA-256 optimistic-lock conflict guard."""
+        remote_norm = normalize_remote_path(remote_path)
+        if not remote_norm or remote_norm == "/":
+            raise ValueError("请指定具体的远端文件路径")
+        raw_new = (content if isinstance(content, str) else str(content)).encode("utf-8")
+        if len(raw_new) > 2 * 1024 * 1024:
+            raise ValueError("在线编辑写入限制 2 MB 以内，更大文件请使用上传功能")
+
+        s, _ = self.resolve_or_create_session(session=session, auto_create=False, account=account)  # type: ignore[attr-defined]
+        s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
+        sync_process_proxy_env()
+        contents = ContentsClient(s)
+
+        exp = (expected_sha256 or "").strip().lower()
+        if exp and not force:
+            try:
+                cur_data = contents._request("GET", remote_norm, params={"content": "1"})
+                cur_bytes = _decode_contents_payload_bytes(cur_data if isinstance(cur_data, dict) else {})
+                cur_sha = hashlib.sha256(cur_bytes).hexdigest()
+                if cur_sha != exp:
+                    return {
+                        "ok": False,
+                        "conflict": True,
+                        "remote_path": "/" + remote_norm,
+                        "expected_sha256": exp,
+                        "remote_sha256": cur_sha,
+                        "remote_size_bytes": len(cur_bytes),
+                        "error": "保存被拦截：远端文件在此期间已被修改（SHA-256 冲突）。请重新加载最新内容，或点击「强制覆盖保存」。",
+                    }
+            except FileNotFoundError:
+                pass
+            except Exception as exc:
+                # If file did not exist (HTTP 404) allow creation; otherwise surface conflict check failure.
+                if "404" not in str(exc):
+                    raise
+
+        parent = "/".join(remote_norm.split("/")[:-1])
+        if parent and parent != "content":
+            self._ensure_remote_dir(contents, parent)
+
+        payload = {
+            "name": Path(remote_norm).name,
+            "path": remote_norm,
+            "type": "file",
+            "format": "base64",
+            "content": base64.b64encode(raw_new).decode("ascii"),
+            "chunk": 1,
+        }
+        contents._request("PUT", remote_norm, json_data=payload)
+        new_sha = hashlib.sha256(raw_new).hexdigest()
+        return {
+            "ok": True,
+            "conflict": False,
+            "remote_path": "/" + remote_norm,
+            "sha256": new_sha,
+            "size_bytes": len(raw_new),
             "session": s.name,
             "endpoint": s.endpoint,
         }

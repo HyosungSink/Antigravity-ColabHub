@@ -288,6 +288,179 @@ class SshTunnelManager:
             append_hub_log("info", "ssh", f"ControlMaster started for {session_state.name} ({control_path})")
             return control_path, priv_key
 
+    def build_interactive_ssh_argv(
+        self,
+        session_state: Any,
+        *,
+        account: str = "",
+        identity: str = "",
+    ) -> list[str]:
+        """Build an interactive `ssh -tt` argv reusing the endpoint's ControlMaster tunnel."""
+        ssh_bin = self._require_ssh_binary()
+        control_path, priv_key = self._ensure_master(
+            session_state, account=account, identity=identity
+        )
+        return [
+            ssh_bin,
+            "-tt",
+            "-S",
+            str(control_path),
+            "-i",
+            str(priv_key),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+            SSH_TARGET_HOST,
+        ]
+
+    def build_multiplexed_ssh_e_cmd(
+        self,
+        session_state: Any,
+        *,
+        account: str = "",
+        identity: str = "",
+    ) -> str:
+        """Build an `rsync -e` transport command string reusing ControlMaster."""
+        ssh_bin = self._require_ssh_binary()
+        control_path, priv_key = self._ensure_master(
+            session_state, account=account, identity=identity
+        )
+        parts = [
+            shlex.quote(ssh_bin),
+            "-S",
+            shlex.quote(str(control_path)),
+            "-i",
+            shlex.quote(str(priv_key)),
+            "-o",
+            "StrictHostKeyChecking=no",
+            "-o",
+            "UserKnownHostsFile=/dev/null",
+            "-o",
+            "LogLevel=ERROR",
+        ]
+        return " ".join(parts)
+
+    def _detect_rsync_resume_flags(self, rsync_bin: str) -> list[str]:
+        """Select resume flags compatible with both macOS stock openrsync and GNU rsync 3.x."""
+        try:
+            ver = self._run_cmd(
+                [rsync_bin, "--version"],
+                capture_output=True,
+                text=True,
+                timeout=5,
+                check=False,
+            )
+            out = (ver.stdout or "") + (ver.stderr or "")
+            if "openrsync" not in out.lower() and re.search(r"rsync\s+version\s+3\.", out):
+                return ["--partial", "--append-verify"]
+        except Exception:
+            pass
+        return ["--partial", "--inplace"]
+
+    def rsync_transfer(
+        self,
+        session_state: Any,
+        *,
+        direction: str,
+        local_path: Path,
+        remote_abs_path: str,
+        is_dir: bool = False,
+        account: str = "",
+        timeout: float = 3600.0,
+    ) -> dict[str, Any]:
+        """High-speed resumable rsync transfer over the endpoint's ControlMaster SSH tunnel."""
+        rsync_bin = shutil.which("rsync")
+        if not rsync_bin:
+            raise RuntimeError("本机未找到 rsync 命令")
+        ssh_e = self.build_multiplexed_ssh_e_cmd(session_state, account=account)
+        resume_flags = self._detect_rsync_resume_flags(rsync_bin)
+
+        clean_remote = "/" + (remote_abs_path or "content").lstrip("/")
+        quoted_remote = f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote)}"
+
+        excludes = [
+            "--exclude=.git",
+            "--exclude=__pycache__",
+            "--exclude=node_modules",
+            "--exclude=.venv",
+        ]
+        cmd = [rsync_bin, "-az", *resume_flags, "-e", ssh_e]
+        if is_dir:
+            cmd.extend(excludes)
+
+        if direction == "upload":
+            # Ensure remote parent (or target dir) exists over the multiplexed SSH master.
+            target_mkdir = clean_remote if is_dir else (os.path.dirname(clean_remote) or "/content")
+            ssh_bin = self._require_ssh_binary()
+            control_path = build_control_socket_path(session_state.endpoint)
+            self._run_cmd(
+                [
+                    ssh_bin,
+                    "-S",
+                    str(control_path),
+                    "-o",
+                    "StrictHostKeyChecking=no",
+                    "-o",
+                    "UserKnownHostsFile=/dev/null",
+                    "-o",
+                    "LogLevel=ERROR",
+                    SSH_TARGET_HOST,
+                    f"mkdir -p {shlex.quote(target_mkdir)}",
+                ],
+                capture_output=True,
+                text=True,
+                timeout=15,
+                check=False,
+            )
+            src = str(local_path).rstrip("/") + "/" if is_dir else str(local_path)
+            dst = (
+                f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote.rstrip('/') + '/')}"
+                if is_dir
+                else quoted_remote
+            )
+            cmd.extend([src, dst])
+        elif direction == "download":
+            if is_dir:
+                local_path.mkdir(parents=True, exist_ok=True)
+                src = f"{SSH_TARGET_HOST}:{shlex.quote(clean_remote.rstrip('/') + '/')}"
+                dst = str(local_path).rstrip("/") + "/"
+            else:
+                local_path.parent.mkdir(parents=True, exist_ok=True)
+                src = quoted_remote
+                dst = str(local_path)
+            cmd.extend([src, dst])
+        else:
+            raise ValueError(f"Unsupported rsync direction: {direction}")
+
+        run_kwargs: dict[str, Any] = {
+            "capture_output": True,
+            "text": True,
+            "timeout": timeout,
+            "check": False,
+        }
+        if self._run_cmd is subprocess.run:
+            try:
+                from proxy_tunnel import build_child_proxy_env
+
+                run_kwargs["env"] = build_child_proxy_env()
+            except Exception:
+                pass
+        t0 = time.monotonic()
+        proc = self._run_cmd(cmd, **run_kwargs)
+        elapsed = round(time.monotonic() - t0, 2)
+        if proc.returncode != 0:
+            err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
+            raise RuntimeError(f"rsync 隧道传输失败：{err[:260]}")
+        return {
+            "ok": True,
+            "transport": "rsync",
+            "elapsed_seconds": elapsed,
+            "resume_flags": resume_flags,
+        }
+
     def get_ssh_config(
         self,
         *,
