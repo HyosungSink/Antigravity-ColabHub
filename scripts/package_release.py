@@ -11,7 +11,7 @@ import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-INCLUDE_DIRS = ("assets", "rules", "server", "skills", "ui/dist")
+INCLUDE_DIRS = ("assets", "extension", "rules", "server", "skills", "ui/dist")
 INCLUDE_FILES = ("plugin.json", "mcp_config.json", "README.md", "CHANGELOG.md", "LICENSE", "NOTICE")
 EXCLUDE_NAMES = {".git", ".venv", "__pycache__", ".pytest_cache", "node_modules", ".DS_Store", "client_secret.json"}
 

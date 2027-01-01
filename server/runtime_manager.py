@@ -281,6 +281,55 @@ class RuntimeManagerMixin:
         store.add(s)
         return s
 
+    def adopt_web_assignment(
+        self,
+        assignment: ListedAssignment,
+        *,
+        preferred_name: str = "",
+        inject_secrets: bool = True,
+        probe_specs: bool = True,
+        account: str = "",
+    ) -> tuple[SessionState, Optional[dict[str, Any]]]:
+        """Adopt a browser-allocated Colab assignment into ColabHub with optional secret injection & specs probe."""
+        sync_process_proxy_env()
+        aid = self._resolve_account_scope(account)
+        s = self._adopt_assignment(
+            assignment, preferred_name=preferred_name, account_id=aid
+        )
+        self._set_active_session_name(s.name, account_id=aid)
+
+        specs: Optional[dict[str, Any]] = None
+        env_prelude = build_env_prelude(merge_vault_env()) if inject_secrets else ""
+        if env_prelude or probe_specs:
+            store = self._state_store(aid)
+            last_exc: Optional[Exception] = None
+            # Freshly connected browser VMs can take 1-3s before the Jupyter proxy accepts kernel API calls.
+            for attempt in range(3):
+                try:
+                    specs = self._bootstrap_new_runtime(
+                        s=s,
+                        store=store,
+                        work_dir="/content",
+                        env_prelude=env_prelude,
+                        packages=None,
+                        startup_code="",
+                        probe_specs=probe_specs,
+                        account_id=aid,
+                    )
+                    last_exc = None
+                    break
+                except Exception as exc:
+                    last_exc = exc
+                    if attempt < 2:
+                        time.sleep(2.0)
+            if last_exc is not None:
+                logger.warning(
+                    "Adopted browser runtime %s, but initial probe/bootstrap reported warning: %s",
+                    s.endpoint,
+                    last_exc,
+                )
+        return s, specs
+
     def create_runtime(
         self,
         accelerator: str = "CPU",

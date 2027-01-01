@@ -136,6 +136,7 @@ from watchdog import (  # noqa: E402
     normalize_keep_dest_dir,
     normalize_keep_paths,
 )
+from web_sniper_bridge import WebSniperManager  # noqa: E402
 
 logging.basicConfig(
     level=logging.INFO,
@@ -236,6 +237,14 @@ sniper_manager = SniperQueueManager(
     engine=engine,
     on_acquired=lambda _acq: _invalidate_accounts_cache(),
     detached_jobs=detached_job_manager,
+)
+
+web_sniper_manager = WebSniperManager(
+    engine=engine,
+    watchdog_manager=watchdog_manager,
+    detached_jobs=detached_job_manager,
+    on_acquired=lambda _acq: _invalidate_accounts_cache(),
+    auto_start_bridge=False,
 )
 
 
@@ -810,6 +819,7 @@ def _collect_snapshot(
         "detached_jobs": active_jobs_list,
         "ssh": ssh_tunnel_manager.get_status(),
         "sniper": sniper_manager.get_status(),
+        "web_sniper": web_sniper_manager.get_status(),
         "proxy": proxy_state,
         "console_history": get_console_history(settings),
         "update": update_info,
@@ -1190,6 +1200,132 @@ async def colab_sniper_stop() -> types.CallToolResult:
         content=[types.TextContent(type="text", text="Sniper queue stopped.")],
         structuredContent={"ok": True, "sniper": res, "snapshot": snap},
     )
+
+
+@mcp.tool(
+    name="colab_web_sniper",
+    title="Route 1 Browser Web Sniper & Auto-Adopt Bridge",
+    description="Manage Route 1 browser-side GPU sniping (native Colab Web allocation weight) with ColabHub's local 127.0.0.1 authenticated Webhook & Chrome MV3 companion extension bridge. Supports starting/stopping Web Adopt watch, immediately adopting any running browser Colab VM (adopt_now), resuming after human browser verification (resume), and rotating the local bridge token (rotate_token). Automatically probes real VRAM, injects OS Keychain secrets in-memory, attaches Cloud VM Watchdog, and runs init_script.",
+    meta=MODEL_AND_APP_META,
+)
+async def colab_web_sniper(
+    action: Literal["status", "start", "stop", "adopt_now", "resume", "rotate_token"] = "status",
+    accelerator: str = "A100",
+    fallback_accelerators: str = "",
+    high_mem: bool = False,
+    min_vram_gb: float = 0.0,
+    auto_reject_low_vram: bool = False,
+    poll_interval: int = 8,
+    extension_interval: int = 30,
+    account: str = "",
+    session_name: str = "",
+    start_at: str = "",
+    init_script: str = "",
+    max_runtime_minutes: Optional[int] = None,
+    idle_stop_minutes: Optional[int] = None,
+    spending_cap_cu: Optional[float] = None,
+    keep_paths: str = "",
+    keep_local_dir: str = "",
+) -> types.CallToolResult:
+    act = (action or "status").strip().lower()
+    try:
+        await asyncio.to_thread(web_sniper_manager.ensure_bridge_running)
+        if act == "status":
+            st = web_sniper_manager.get_status()
+            txt = (
+                f"Web Sniper (Route 1): {st['status_text']} | watching={st['watching']} | "
+                f"bridge={st['bridge_url']} | ext={st['extension_state']} | webhook_hits={st['webhook_hits']}"
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=txt)],
+                structuredContent={"ok": True, "web_sniper": st},
+            )
+        if act == "start":
+            res = await asyncio.to_thread(
+                web_sniper_manager.start_watch,
+                accelerator=accelerator,
+                fallback_accelerators=fallback_accelerators,
+                high_mem=high_mem,
+                min_vram_gb=min_vram_gb,
+                auto_reject_low_vram=auto_reject_low_vram,
+                poll_interval=poll_interval,
+                extension_interval=extension_interval,
+                account=account,
+                session_name=session_name,
+                start_at=start_at,
+                init_script=init_script,
+                max_runtime_minutes=max_runtime_minutes,
+                idle_stop_minutes=idle_stop_minutes,
+                spending_cap_cu=spending_cap_cu,
+                keep_paths=keep_paths,
+                keep_local_dir=keep_local_dir,
+            )
+            snap = await asyncio.to_thread(
+                _collect_snapshot, res["status_text"], False, False, account
+            )
+            txt = (
+                f"Route 1 Web Adopt started: {res['status_text']}\n"
+                f"Local Webhook URL (compatible with colab-gpu-grabber): {res['webhook_url']}\n"
+                f"Companion Chrome Extension dir: {res['extension_dir']}"
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=txt)],
+                structuredContent={"ok": True, "web_sniper": res, "snapshot": snap},
+            )
+        if act == "stop":
+            res = await asyncio.to_thread(web_sniper_manager.stop_watch)
+            snap = await asyncio.to_thread(
+                _collect_snapshot, "已停止路线 1 网页抢卡接管监听", False, False, account
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="Route 1 Web Adopt watch stopped.")],
+                structuredContent={"ok": True, "web_sniper": res, "snapshot": snap},
+            )
+        if act == "adopt_now":
+            res = await asyncio.to_thread(
+                web_sniper_manager.adopt_now,
+                account=account,
+                session_name=session_name,
+                min_vram_gb=min_vram_gb,
+                auto_reject_low_vram=auto_reject_low_vram,
+                init_script=init_script,
+                max_runtime_minutes=max_runtime_minutes,
+                idle_stop_minutes=idle_stop_minutes,
+                spending_cap_cu=spending_cap_cu,
+                keep_paths=keep_paths,
+                keep_local_dir=keep_local_dir,
+            )
+            notice = (
+                f"已接管网页实例：{res['adopted']['hardware']} ({res['adopted']['session']})"
+                if res.get("adopted")
+                else "实测显存低于阈值，已按策略释放降级实例"
+            )
+            snap = await asyncio.to_thread(_collect_snapshot, notice, False, False, account)
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=notice)],
+                structuredContent={"ok": bool(res.get("ok")), "web_sniper": res, "snapshot": snap},
+            )
+        if act == "resume":
+            res = await asyncio.to_thread(web_sniper_manager.resume_after_human)
+            snap = await asyncio.to_thread(
+                _collect_snapshot, "已确认完成浏览器验证，恢复网页抢卡监听", False, False, account
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text="Resumed Web Sniper after human verification.")],
+                structuredContent={"ok": True, "web_sniper": res, "snapshot": snap},
+            )
+        if act == "rotate_token":
+            res = await asyncio.to_thread(web_sniper_manager.rotate_token)
+            snap = await asyncio.to_thread(
+                _collect_snapshot, "已轮换本地 Web 桥接 Token，请更新扩展或 Webhook URL", False, False, account
+            )
+            return types.CallToolResult(
+                content=[types.TextContent(type="text", text=f"Rotated bridge token. New Webhook URL: {res['webhook_url']}")],
+                structuredContent={"ok": True, "web_sniper": res, "snapshot": snap},
+            )
+        return _error_result(f"不支持的网页抢卡操作：{action}")
+    except Exception as exc:
+        return _error_result(f"网页抢卡操作失败：{exc}")
 
 
 # ==================== Cloud Watchdog, Detached Jobs & SSH Port Forwarding ====================
@@ -2424,6 +2560,8 @@ async def app_upload_file(
 
 
 def main() -> None:
+    import atexit
+
     parser = argparse.ArgumentParser(add_help=False)
     parser.add_argument("--data-dir", dest="data_dir", default=None)
     args, _ = parser.parse_known_args()
@@ -2431,6 +2569,11 @@ def main() -> None:
     if data_dir:
         set_data_dir(data_dir)
     sync_process_proxy_env()
+    try:
+        web_sniper_manager.ensure_bridge_running()
+        atexit.register(web_sniper_manager.shutdown)
+    except Exception as exc:
+        logger.warning("Local Web Sniper bridge startup warning: %s", exc)
     keepalive_manager.start()
     check_and_notify_on_startup()
     mcp.run(transport="stdio")
