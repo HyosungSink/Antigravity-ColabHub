@@ -19,6 +19,7 @@ from colab_cli.runtime import ColabRuntime
 from colab_cli.state import SessionState, StateStore
 from colab_cli.utils import is_terminal_error, render_display_data
 from proxy_tunnel import sync_process_proxy_env
+from secrets_vault import merge_vault_env, scrub_secrets
 
 from engine_utils import (
     TITLE_REGEX,
@@ -101,18 +102,18 @@ class KernelExecutorMixin:
                     except Exception as exc:
                         logger.warning("Failed saving output image: %s", exc)
             elif otype == "error":
-                tb = [strip_ansi(line) for line in (out.get("traceback") or [])]
+                tb = [scrub_secrets(strip_ansi(line)) for line in (out.get("traceback") or [])]
                 errors.append(
                     {
                         "ename": out.get("ename", "Error"),
-                        "evalue": strip_ansi(str(out.get("evalue", ""))),
+                        "evalue": scrub_secrets(strip_ansi(str(out.get("evalue", "")))),
                         "traceback": "\n".join(tb) if tb else "",
                     }
                 )
 
-        stdout_full = strip_ansi("".join(stdout_parts))
-        stderr_full = strip_ansi("".join(stderr_parts))
-        display_full = "\n".join(display_parts)
+        stdout_full = scrub_secrets(strip_ansi("".join(stdout_parts)))
+        stderr_full = scrub_secrets(strip_ansi("".join(stderr_parts)))
+        display_full = scrub_secrets("\n".join(display_parts))
 
         stdout_text, stdout_trunc = truncate_text(stdout_full)
         stderr_text, stderr_trunc = truncate_text(stderr_full)
@@ -235,7 +236,7 @@ class KernelExecutorMixin:
         if not source_code.strip():
             raise ValueError("请提供要执行的 code 或 file_path")
 
-        full_code = build_env_prelude(env) + source_code
+        full_code = build_env_prelude(merge_vault_env(env)) + source_code
         t0 = time.monotonic()
         s, was_created = self.resolve_or_create_session(  # type: ignore[attr-defined]
             session=session,

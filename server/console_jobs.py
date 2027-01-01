@@ -11,6 +11,7 @@ from datetime import datetime, timezone
 from typing import Any, Callable, Optional
 
 from colab_engine import ColabEngine, hardware_label, strip_ansi
+from secrets_vault import scrub_secrets
 
 logger = logging.getLogger("colabhub.jobs")
 
@@ -123,7 +124,7 @@ class ConsoleJobManager:
                 if job.status == "starting":
                     job.status = "running"
                 if otype == "stream":
-                    text = strip_ansi(str(out.get("text") or ""))
+                    text = scrub_secrets(strip_ansi(str(out.get("text") or "")))
                     if out.get("name") == "stderr":
                         job.stderr = _append_capped(job.stderr, text)
                     else:
@@ -135,14 +136,14 @@ class ConsoleJobManager:
                         plain = "".join(plain)
                     if plain:
                         job.display = _append_capped(
-                            job.display, strip_ansi(str(plain)) + "\n"
+                            job.display, scrub_secrets(strip_ansi(str(plain))) + "\n"
                         )
                 elif otype == "error":
-                    tb = [strip_ansi(line) for line in (out.get("traceback") or [])]
+                    tb = [scrub_secrets(strip_ansi(line)) for line in (out.get("traceback") or [])]
                     job.errors.append(
                         {
                             "ename": out.get("ename", "Error"),
-                            "evalue": strip_ansi(str(out.get("evalue", ""))),
+                            "evalue": scrub_secrets(strip_ansi(str(out.get("evalue", "")))),
                             "traceback": "\n".join(tb) if tb else "",
                         }
                     )

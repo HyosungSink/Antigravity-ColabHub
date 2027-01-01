@@ -38,6 +38,7 @@ from engine_utils import (
     resolve_hardware,
 )
 from proxy_tunnel import sync_process_proxy_env
+from secrets_vault import merge_vault_env
 from settings import (
     get_account_settings,
     get_mutable_account_bucket,
@@ -305,7 +306,7 @@ class RuntimeManagerMixin:
             or f"{('cpu' if accel == Accelerator.NONE else accel.value.lower())}-{uuid.uuid4().hex[:5]}"
         )
 
-        env_prelude = build_env_prelude(env)
+        env_prelude = build_env_prelude(merge_vault_env(env))
         clean_pkgs = [str(p).strip() for p in (packages or []) if str(p).strip()]
         clean_workdir = (work_dir or "").strip() or "/content"
         if not clean_workdir.startswith("/"):

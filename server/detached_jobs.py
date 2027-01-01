@@ -26,6 +26,7 @@ from typing import Any, Optional
 
 from engine_utils import hardware_label, strip_ansi
 from keepalive import append_hub_log
+from secrets_vault import get_enabled_secrets, scrub_secrets
 from settings import atomic_write_json, get_data_dir, normalize_account_id
 
 logger = logging.getLogger("colabhub.detached-jobs")
@@ -342,9 +343,13 @@ def _build_start_job_code(
     kind: str,
     payload_text: str,
     auto_stop_on_complete: bool,
+    vault_secrets: Optional[dict[str, str]] = None,
 ) -> str:
     runner_b64 = base64.b64encode(_VM_JOB_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
     payload_b64 = base64.b64encode(payload_text.encode("utf-8")).decode("ascii")
+    secrets_b64 = base64.b64encode(
+        json.dumps(vault_secrets or {}, ensure_ascii=False).encode("utf-8")
+    ).decode("ascii")
     auto_flag = "1" if auto_stop_on_complete else "0"
     return f"""
 import base64, json, os, subprocess, sys
@@ -358,11 +363,16 @@ _pname = "payload.py" if "{kind}" == "python" else "payload.sh"
 (_jdir / _pname).write_bytes(base64.b64decode("{payload_b64}"))
 (_jdir / "output.log").touch()
 
+_env = dict(os.environ)
+for _sk, _sv in json.loads(base64.b64decode("{secrets_b64}").decode("utf-8")).items():
+    _env[str(_sk)] = str(_sv)
+
 _proc = subprocess.Popen(
     [sys.executable, str(_runner), str(_jdir), "{kind}", "{auto_flag}"],
     stdin=subprocess.DEVNULL,
     stdout=subprocess.DEVNULL,
     stderr=subprocess.DEVNULL,
+    env=_env,
     start_new_session=True,
     close_fds=True,
 )
@@ -573,7 +583,13 @@ class DetachedJobManager:
             account=account,
         )
         job_id = f"job-{uuid.uuid4().hex[:8]}"
-        start_code = _build_start_job_code(job_id, kind, payload_text, auto_stop_on_complete)
+        start_code = _build_start_job_code(
+            job_id,
+            kind,
+            payload_text,
+            auto_stop_on_complete,
+            vault_secrets=get_enabled_secrets(),
+        )
         outs = self._engine._execute_on_session(
             s, start_code, label=f"start-{job_id}", timeout=45.0, account=account
         )
@@ -662,7 +678,9 @@ class DetachedJobManager:
             raise RuntimeError(f"读取云端任务日志失败：{text[:300]}")
         vm_data = json.loads(m.group(1))
 
-        raw_log = base64.b64decode(vm_data.get("log_b64") or "").decode("utf-8", errors="replace")
+        raw_log = scrub_secrets(
+            base64.b64decode(vm_data.get("log_b64") or "").decode("utf-8", errors="replace")
+        )
         exit_code = vm_data.get("exit_code")
         alive = bool(vm_data.get("alive"))
         if not vm_data.get("exists"):
