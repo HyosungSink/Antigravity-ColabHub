@@ -15,7 +15,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from settings import atomic_write_json, file_lock, get_data_dir
+from settings import atomic_write_json, file_lock, get_data_dir, normalize_account_id
 
 logger = logging.getLogger("colabhub.leases")
 
@@ -87,25 +87,40 @@ class GpuLeaseManager:
         self,
         *,
         active_endpoints: Optional[set[str]] = None,
+        account_id: str = "",
+        filter_by_account: bool = False,
         now_ts: Optional[float] = None,
     ) -> dict[str, dict[str, Any]]:
         now = now_ts if now_ts is not None else time.time()
+        norm_acct = normalize_account_id(account_id)
         with self._lock:
             with file_lock(get_data_dir() / ".gpu_leases.lock"):
                 raw = self._load_locked()
                 changed = False
-                live: dict[str, dict[str, Any]] = {}
+                persisted: dict[str, dict[str, Any]] = {}
+                visible: dict[str, dict[str, Any]] = {}
                 for ep, entry in raw.items():
                     if self._is_expired(entry, now):
                         changed = True
                         continue
-                    if active_endpoints is not None and ep not in active_endpoints:
-                        changed = True
+                    entry_acct = normalize_account_id(entry.get("account_id"))
+                    if active_endpoints is not None:
+                        if norm_acct:
+                            # Scope endpoint pruning strictly to the caller's account so
+                            # other accounts' live leases are never wiped.
+                            if entry_acct == norm_acct and ep not in active_endpoints:
+                                changed = True
+                                continue
+                        elif ep not in active_endpoints:
+                            changed = True
+                            continue
+                    persisted[ep] = entry
+                    if filter_by_account and norm_acct and entry_acct not in ("", norm_acct):
                         continue
-                    live[ep] = self._format_view(entry, now)
+                    visible[ep] = self._format_view(entry, now)
                 if changed:
-                    self._save_locked({ep: raw[ep] for ep in live})
-                return live
+                    self._save_locked(persisted)
+                return visible
 
     def acquire_lease(
         self,
@@ -157,7 +172,8 @@ class GpuLeaseManager:
                     "endpoint": ep,
                     "runtime_name": (runtime_name or (existing or {}).get("runtime_name") or "").strip(),
                     "session": (session or (existing or {}).get("session") or ep).strip(),
-                    "account_id": (account_id or (existing or {}).get("account_id") or "").strip(),
+                    "account_id": normalize_account_id(account_id)
+                    or normalize_account_id((existing or {}).get("account_id")),
                     "hardware": (hardware or (existing or {}).get("hardware") or "GPU").strip(),
                     "owner": clean_owner,
                     "state": clean_state,
@@ -233,8 +249,8 @@ class GpuLeaseManager:
                 if not existing:
                     return {"ok": True, "endpoint": ep, "released": False}
                 if not self._is_expired(existing, now) and not force:
-                    cur_owner = str(existing.get("owner") or "")
-                    if cur_owner and clean_owner and cur_owner != clean_owner:
+                    cur_owner = str(existing.get("owner") or "").strip()
+                    if cur_owner and cur_owner != clean_owner:
                         raise RuntimeError(
                             f"拒绝释放：实例 {ep} 当前由 {cur_owner} 持有，请使用一致的 owner 或 force=True"
                         )
@@ -249,6 +265,7 @@ class GpuLeaseManager:
         available_runtimes: list[dict[str, Any]],
         shard_total: int = 2,
         preferred_hardware: str = "",
+        account_id: str = "",
         note: str = "",
         ttl_minutes: int = DEFAULT_LEASE_TTL_MINUTES,
         now_ts: Optional[float] = None,
@@ -259,42 +276,61 @@ class GpuLeaseManager:
             raise ValueError("请提供 Agent 标识 owner")
         s_tot = max(1, min(MAX_SHARDS, int(shard_total or 2)))
         want_hw = (preferred_hardware or "").strip().upper()
+        if want_hw == "NONE":
+            want_hw = "CPU"
+        norm_acct = normalize_account_id(account_id)
         now = now_ts if now_ts is not None else time.time()
 
         with self._lock:
             with file_lock(get_data_dir() / ".gpu_leases.lock"):
                 leases = self._load_locked()
-                # Prune expired
+                # Prune expired globally
                 leases = {ep: e for ep, e in leases.items() if not self._is_expired(e, now)}
 
-                # Find already-taken shard indices across live in_use leases with matching shard_total
+                # Build eligible candidate pool (exclude CPU unless explicitly requested)
+                candidates: list[dict[str, Any]] = []
+                for rt in available_runtimes:
+                    ep = str(rt.get("endpoint") or "").strip()
+                    if not ep:
+                        continue
+                    hw = str(rt.get("hardware") or "CPU").strip().upper()
+                    if hw in ("CPU", "NONE", "") and want_hw != "CPU":
+                        continue
+                    if want_hw and hw != want_hw:
+                        continue
+                    if norm_acct:
+                        rt_acct = normalize_account_id(rt.get("account_id"))
+                        if rt_acct and rt_acct != norm_acct:
+                            continue
+                    candidates.append(rt)
+
+                candidate_eps = {str(rt.get("endpoint") or "").strip() for rt in candidates}
+
+                # Scope used shard indices strictly to live in_use leases within this candidate pool
                 used_shards = {
                     int(e.get("shard_index") or 1)
-                    for e in leases.values()
-                    if e.get("state") == "in_use" and int(e.get("shard_total") or 1) == s_tot
+                    for ep, e in leases.items()
+                    if ep in candidate_eps
+                    and e.get("state") == "in_use"
+                    and int(e.get("shard_total") or 1) == s_tot
                 }
                 free_shard = next((idx for idx in range(1, s_tot + 1) if idx not in used_shards), None)
                 if free_shard is None:
                     raise RuntimeError(f"1–{s_tot} 卡分片槽位已全部分配完毕，请等待已有 Agent 释放租约")
 
-                # Pick first runtime that is unleased or marked 'ready' (or already owned by caller)
+                # Pick first runtime that is unleased or marked 'ready' (never overwrite caller's existing in_use shard)
                 chosen = None
-                for rt in available_runtimes:
+                for rt in candidates:
                     ep = str(rt.get("endpoint") or "").strip()
-                    hw = str(rt.get("hardware") or "CPU").strip().upper()
-                    if not ep:
-                        continue
-                    if want_hw and hw != want_hw:
-                        continue
                     cur = leases.get(ep)
-                    if cur is None or cur.get("state") == "ready" or cur.get("owner") == clean_owner:
+                    if cur is None or cur.get("state") == "ready":
                         chosen = rt
                         break
 
                 if chosen is None:
                     hw_hint = f" ({want_hw})" if want_hw else ""
                     raise RuntimeError(
-                        f"当前共享卡池中没有空闲可分配的实例{hw_hint}（共 {len(available_runtimes)} 台活跃，均已被占用）"
+                        f"当前共享卡池中没有空闲可分配的实例{hw_hint}（共 {len(candidates)} 台符合条件的活跃实例，均已被占用）"
                     )
 
                 ep = str(chosen["endpoint"]).strip()
@@ -305,7 +341,7 @@ class GpuLeaseManager:
                     "endpoint": ep,
                     "runtime_name": str(chosen.get("runtime_name") or "").strip(),
                     "session": str(chosen.get("name") or ep).strip(),
-                    "account_id": str(chosen.get("account_id") or "").strip(),
+                    "account_id": normalize_account_id(chosen.get("account_id")) or norm_acct,
                     "hardware": str(chosen.get("hardware") or "GPU").strip(),
                     "owner": clean_owner,
                     "state": "in_use",
@@ -374,3 +410,21 @@ class GpuLeaseManager:
             self.release_lease(ep, force=True)
         except Exception:
             pass
+
+    def clear_for_account(self, account_id: str) -> int:
+        """Remove all leases scoped to a specific account (e.g. during sign-out cleanup)."""
+        norm_acct = normalize_account_id(account_id)
+        if not norm_acct:
+            return 0
+        with self._lock:
+            with file_lock(get_data_dir() / ".gpu_leases.lock"):
+                leases = self._load_locked()
+                remaining = {
+                    ep: entry
+                    for ep, entry in leases.items()
+                    if normalize_account_id(entry.get("account_id")) != norm_acct
+                }
+                removed = len(leases) - len(remaining)
+                if removed > 0:
+                    self._save_locked(remaining)
+                return removed

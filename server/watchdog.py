@@ -28,14 +28,18 @@ import sys
 import threading
 import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Callable, Optional
 
+from gpu_leases import GpuLeaseManager
 from keepalive import append_hub_log
 from settings import (
     DEFAULT_KEEP_DEST_DIR,
+    atomic_write_json,
     collect_preferences,
+    file_lock,
     get_account_settings,
-    get_mutable_account_bucket,
+    get_data_dir,
     load_settings,
     normalize_account_id,
     resolve_account_id,
@@ -314,6 +318,34 @@ def trigger_self_destruct(reason: str, state: dict) -> None:
     sys.exit(0)
 
 
+def is_in_quiet_hours_vm(now_epoch: float, state: dict) -> bool:
+    """Evaluate host-configured Quiet Hours inside the VM using host UTC offset seconds."""
+    if not state.get("quiet_hours_enabled"):
+        return False
+    start_s = str(state.get("quiet_hours_start") or "").strip()
+    end_s = str(state.get("quiet_hours_end") or "").strip()
+    try:
+        sh, sm = [int(x) for x in start_s.split(":", 1)]
+        eh, em = [int(x) for x in end_s.split(":", 1)]
+    except Exception:
+        return False
+    if not (0 <= sh <= 23 and 0 <= sm <= 59 and 0 <= eh <= 23 and 0 <= em <= 59):
+        return False
+    start_m = sh * 60 + sm
+    end_m = eh * 60 + em
+    if start_m == end_m:
+        return False
+    try:
+        tz_off = int(state.get("quiet_tz_offset_sec") or 0)
+    except (TypeError, ValueError):
+        tz_off = 0
+    local_dt = datetime.fromtimestamp(now_epoch + tz_off, tz=timezone.utc)
+    cur_m = local_dt.hour * 60 + local_dt.minute
+    if start_m < end_m:
+        return start_m <= cur_m < end_m
+    return cur_m >= start_m or cur_m < end_m
+
+
 def wait_pre_shutdown_grace(reason: str, state: dict, grace_sec: int = 60) -> bool:
     """Write warning.json and wait up to 60s so user can cancel shutdown via updated state.json."""
     warn_path = BASE_DIR / "warning.json"
@@ -351,6 +383,15 @@ def wait_pre_shutdown_grace(reason: str, state: dict, grace_sec: int = 60) -> bo
                 log("Pre-shutdown cancelled: deadline extended")
                 warn_path.unlink(missing_ok=True)
                 return False
+        if reason == "quiet_hours":
+            if not fresh.get("quiet_hours_enabled"):
+                log("Pre-shutdown cancelled: quiet hours disabled")
+                warn_path.unlink(missing_ok=True)
+                return False
+            if float(fresh.get("snooze_quiet_until") or 0) > time.time():
+                log("Pre-shutdown cancelled: quiet hours snoozed")
+                warn_path.unlink(missing_ok=True)
+                return False
     warn_path.unlink(missing_ok=True)
     return True
 
@@ -374,6 +415,14 @@ def main() -> None:
             rem = max(0, int(deadline - now))
             if wait_pre_shutdown_grace("max_runtime_deadline", state, grace_sec=max(rem, 0)):
                 trigger_self_destruct("max_runtime_deadline", load_state() or state)
+                return
+            last_active = time.time()
+            continue
+
+        snooze_quiet_until = float(state.get("snooze_quiet_until") or 0)
+        if is_in_quiet_hours_vm(now, state) and now >= snooze_quiet_until:
+            if wait_pre_shutdown_grace("quiet_hours", state, grace_sec=60):
+                trigger_self_destruct("quiet_hours", load_state() or state)
                 return
             last_active = time.time()
             continue
@@ -603,19 +652,124 @@ class WatchdogManager:
         engine: Any,
         *,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
+        lease_manager: Any = None,
     ) -> None:
         self._engine = engine
         self._notify_fn = notify_fn
+        self._lease_manager = lease_manager if lease_manager is not None else GpuLeaseManager()
         self._lock = threading.RLock()
         self._events: list[dict[str, Any]] = []
         # Track first-seen timestamp & starting balance per active endpoint for Spending Cap math
         self._runtime_baselines: dict[str, dict[str, Any]] = {}
         # endpoint -> account_id scope
         self._tripped_endpoints: dict[str, str] = {}
-        # endpoint -> {endpoint, session, hardware, reason, kind, shutdown_at, notified}
+        # endpoint -> {endpoint, session, hardware, account_id, reason, kind, shutdown_at, notified}
         self._pending_warnings: dict[str, dict[str, Any]] = {}
         # endpoint -> epoch until which quiet-hours shutdown is snoozed after user cancellation
         self._snooze_quiet_until: dict[str, float] = {}
+
+    @staticmethod
+    def _runtime_state_path() -> Path:
+        return get_data_dir() / "watchdog_runtime.json"
+
+    @staticmethod
+    def _runtime_lock_path() -> Path:
+        return get_data_dir() / ".watchdog_runtime.lock"
+
+    def _load_runtime_state_locked(self) -> None:
+        """Load cross-process runtime watchdog state from watchdog_runtime.json (caller holds lock + file_lock)."""
+        p = self._runtime_state_path()
+        if not p.is_file():
+            self._runtime_baselines = {}
+            self._tripped_endpoints = {}
+            self._pending_warnings = {}
+            self._snooze_quiet_until = {}
+            return
+        try:
+            data = json.loads(p.read_text(encoding="utf-8"))
+            if not isinstance(data, dict):
+                return
+            rb = data.get("runtime_baselines")
+            te = data.get("tripped_endpoints")
+            pw = data.get("pending_warnings")
+            sq = data.get("snooze_quiet_until")
+            self._runtime_baselines = (
+                {str(k): dict(v) for k, v in rb.items() if isinstance(v, dict)}
+                if isinstance(rb, dict)
+                else {}
+            )
+            self._tripped_endpoints = (
+                {str(k): str(v) for k, v in te.items()}
+                if isinstance(te, dict)
+                else {}
+            )
+            self._pending_warnings = (
+                {str(k): dict(v) for k, v in pw.items() if isinstance(v, dict)}
+                if isinstance(pw, dict)
+                else {}
+            )
+            self._snooze_quiet_until = (
+                {str(k): float(v) for k, v in sq.items() if isinstance(v, (int, float))}
+                if isinstance(sq, dict)
+                else {}
+            )
+        except Exception as exc:
+            logger.debug("Failed reading watchdog_runtime.json: %s", exc)
+
+    def _save_runtime_state_locked(self) -> None:
+        """Atomically persist cross-process runtime watchdog state (caller holds lock + file_lock)."""
+        payload = {
+            "version": 1,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "runtime_baselines": self._runtime_baselines,
+            "tripped_endpoints": self._tripped_endpoints,
+            "pending_warnings": self._pending_warnings,
+            "snooze_quiet_until": self._snooze_quiet_until,
+        }
+        try:
+            atomic_write_json(self._runtime_state_path(), payload)
+        except OSError as exc:
+            logger.debug("Failed saving watchdog_runtime.json: %s", exc)
+
+    @staticmethod
+    def _resolve_validated_account(settings: dict[str, Any], account: str) -> str:
+        """Resolve canonical account_id without ever injecting a phantom account into settings."""
+        cleaned = (account or "").strip()
+        accounts = settings.get("accounts")
+        has_accounts = isinstance(accounts, dict) and len(accounts) > 0
+        resolved = resolve_account_id(settings, cleaned, strict=False)
+        if cleaned:
+            if resolved:
+                return normalize_account_id(resolved)
+            if has_accounts:
+                raise ValueError(f"未找到账号 '{cleaned}'，拒绝写入看门狗配置")
+            return normalize_account_id(cleaned)
+        return normalize_account_id(resolved)
+
+    @staticmethod
+    def _resolve_scope_non_strict(settings: dict[str, Any], account_id: str) -> str:
+        cleaned = (account_id or "").strip()
+        resolved = resolve_account_id(settings, cleaned, strict=False)
+        if cleaned:
+            return normalize_account_id(resolved or cleaned)
+        return normalize_account_id(resolved)
+
+    def has_urgent_pending(self, now_ts: Optional[float] = None) -> bool:
+        """Return True if any 60s shutdown warning is active or any enabled deadline is within 120s."""
+        now = now_ts if now_ts is not None else time.time()
+        with self._lock:
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                if self._pending_warnings:
+                    return True
+        policies = self._load_policies()
+        for pol in policies.values():
+            if not isinstance(pol, dict) or not pol.get("enabled"):
+                continue
+            dl = float(pol.get("deadline_epoch") or 0.0)
+            if dl > 0 and (dl - now) <= 120.0:
+                return True
+        return False
 
     def _exec_vm(
         self,
@@ -688,10 +842,13 @@ class WatchdogManager:
         if not ep:
             return
         with self._lock:
-            self._runtime_baselines.pop(ep, None)
-            self._tripped_endpoints.pop(ep, None)
-            self._pending_warnings.pop(ep, None)
-            self._snooze_quiet_until.pop(ep, None)
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                self._runtime_baselines.pop(ep, None)
+                self._tripped_endpoints.pop(ep, None)
+                self._pending_warnings.pop(ep, None)
+                self._snooze_quiet_until.pop(ep, None)
+                self._save_runtime_state_locked()
         try:
             self._save_policy(ep, None)
         except OSError:
@@ -708,23 +865,36 @@ class WatchdogManager:
         """Cancel an imminent 60s pre-shutdown warning, bump cancel_seq on VM, and snooze for +30m."""
         now = now_ts if now_ts is not None else time.time()
         snooze_m = max(5, min(240, int(snooze_minutes or 30)))
+        acct_scope = self._resolve_validated_account(load_settings(), account)
         s, _ = self._engine.resolve_or_create_session(
             session=session, auto_create=False, account=account
         )
         ep = s.endpoint
         with self._lock:
-            prev_warn = self._pending_warnings.pop(ep, None)
-            self._tripped_endpoints.pop(ep, None)
-            self._snooze_quiet_until[ep] = now + snooze_m * 60.0
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                prev_warn = self._pending_warnings.pop(ep, None)
+                self._tripped_endpoints.pop(ep, None)
+                prev_snooze = float(self._snooze_quiet_until.get(ep) or 0.0)
+                new_snooze = max(prev_snooze, now + snooze_m * 60.0)
+                self._snooze_quiet_until[ep] = new_snooze
+                self._save_runtime_state_locked()
 
         existing = self._load_policies().get(ep) or {}
-        vm_result = {"ok": True, "enabled": bool(existing.get("enabled", False)), "pid": existing.get("vm_pid")}
+        vm_result: dict[str, Any] = {
+            "ok": True,
+            "enabled": bool(existing.get("enabled", False)),
+            "pid": existing.get("vm_pid"),
+        }
+        vm_synced = True
+        vm_sync_error = ""
         if existing:
             cancel_seq = int(existing.get("cancel_seq") or 0) + 1
             dl = float(existing.get("deadline_epoch") or 0.0)
             new_dl = dl
             if dl > 0 and (dl - now) <= 600:
-                new_dl = now + snooze_m * 60.0
+                # Never shorten an existing deadline that is already further out than snooze_m
+                new_dl = max(dl, now + snooze_m * 60.0)
             updated = {
                 **existing,
                 "cancel_seq": cancel_seq,
@@ -735,13 +905,26 @@ class WatchdogManager:
                 "max_runtime_minutes": (
                     max(1, int(round((new_dl - now) / 60.0))) if new_dl > 0 else int(existing.get("max_runtime_minutes") or 0)
                 ),
+                "snooze_quiet_until": new_snooze,
                 "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
             }
             try:
                 vm_result = self._deploy_policy_to_vm(s, updated, account=account)
                 updated["vm_pid"] = vm_result.get("pid")
             except Exception as exc:
-                logger.debug("Best-effort VM cancel_seq push failed for %s: %s", ep, exc)
+                vm_synced = False
+                vm_sync_error = str(exc)[:240]
+                vm_result = {
+                    "ok": False,
+                    "enabled": bool(updated.get("enabled", False)),
+                    "pid": existing.get("vm_pid"),
+                    "error": vm_sync_error,
+                }
+                logger.warning("VM cancel_seq push failed for %s: %s", ep, exc)
+                self._record_event(
+                    f"[{s.name}] 本机已取消/顺延关机，但同步取消信号到云端 VM 失败（Kernel 可能正忙）：{vm_sync_error}",
+                    "warn",
+                )
             self._save_policy(ep, updated)
 
         reason_label = prev_warn.get("reason") if isinstance(prev_warn, dict) else "本次定时/静默关机"
@@ -749,15 +932,23 @@ class WatchdogManager:
             f"[{s.name}] 已取消即将执行的关机（{reason_label}），已顺延/静默缓冲 +{snooze_m} 分钟",
             "info",
         )
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "session": s.name,
             "endpoint": ep,
             "cancelled": True,
             "snooze_minutes": snooze_m,
             "vm": vm_result,
-            **self.get_status(now_ts=now),
+            "vm_synced": vm_synced,
+            "vm_sync_error": vm_sync_error,
+            **self.get_status(account_id=acct_scope, now_ts=now),
         }
+        if not vm_synced:
+            res["warning"] = (
+                f"本机已保留 +{snooze_m} 分钟缓冲，但未能同步取消信号至云端 VM 看门狗（可能因 Kernel 正忙）：{vm_sync_error}。"
+                "若云端倒计时已启动，请在 Kernel 空闲后重试取消或延长。"
+            )
+        return res
 
     def _deploy_policy_to_vm(
         self,
@@ -766,7 +957,25 @@ class WatchdogManager:
         *,
         account: str = "",
     ) -> dict[str, Any]:
-        code = build_deploy_watchdog_code(policy)
+        prefs = collect_preferences(load_settings())
+        local_offset = datetime.now().astimezone().utcoffset()
+        tz_offset_sec = int(local_offset.total_seconds()) if local_offset is not None else 0
+        ep = str(policy.get("endpoint") or getattr(session_state, "endpoint", "") or "")
+        snooze_until = float(policy.get("snooze_quiet_until") or 0.0)
+        if ep:
+            with self._lock:
+                with file_lock(self._runtime_lock_path()):
+                    self._load_runtime_state_locked()
+                    snooze_until = max(snooze_until, float(self._snooze_quiet_until.get(ep) or 0.0))
+        vm_payload = {
+            **policy,
+            "quiet_hours_enabled": bool(prefs.get("quiet_hours_enabled", False)),
+            "quiet_hours_start": str(prefs.get("quiet_hours_start") or "02:00"),
+            "quiet_hours_end": str(prefs.get("quiet_hours_end") or "07:00"),
+            "quiet_tz_offset_sec": tz_offset_sec,
+            "snooze_quiet_until": snooze_until,
+        }
+        code = build_deploy_watchdog_code(vm_payload)
         raw_outputs = self._exec_vm(
             session_state,
             code,
@@ -804,19 +1013,20 @@ class WatchdogManager:
         """Configure cloud-side VM watchdog and/or account cost circuit breakers."""
         now = now_ts if now_ts is not None else time.time()
         settings_now = load_settings()
-        acct_scope = (
-            resolve_account_id(settings_now, account)
-            or normalize_account_id(account)
-        )
+        acct_scope = self._resolve_validated_account(settings_now, account)
 
-        # Update account-scoped balance floor if provided (falls back to top-level when no accounts exist)
+        # Update account-scoped balance floor if provided (never inject a phantom account)
         if balance_floor_cu is not None:
             floor_val = round(max(0.0, min(100000.0, float(balance_floor_cu))), 2)
 
             def _mut_floor(s: dict[str, Any]) -> None:
-                bucket = get_mutable_account_bucket(s, acct_scope)
-                bucket["balance_floor_cu"] = floor_val
-                if not s.get("accounts"):
+                accounts_map = s.get("accounts")
+                if isinstance(accounts_map, dict) and accounts_map:
+                    target_aid = resolve_account_id(s, acct_scope, strict=False)
+                    if not target_aid or not isinstance(accounts_map.get(target_aid), dict):
+                        raise ValueError(f"未找到账号 '{account or acct_scope}'，无法更新余额熔断底线")
+                    accounts_map[target_aid]["balance_floor_cu"] = floor_val
+                else:
                     s["balance_floor_cu"] = floor_val
 
             update_settings(_mut_floor)
@@ -839,7 +1049,7 @@ class WatchdogManager:
             )
         )
         if not has_runtime_cfg and not (session or "").strip():
-            return {"ok": True, **self.get_status(account_id=acct_scope)}
+            return {"ok": True, **self.get_status(account_id=acct_scope, now_ts=now)}
 
         s, _ = self._engine.resolve_or_create_session(
             session=session, auto_create=False, account=account
@@ -892,6 +1102,7 @@ class WatchdogManager:
             "session": s.name,
             "account_id": acct_scope,
             "enabled": enabled,
+            "cancel_seq": int(existing.get("cancel_seq") or 0),
             "max_runtime_minutes": max_min,
             "deadline_epoch": deadline_epoch,
             "deadline_iso": (
@@ -909,22 +1120,26 @@ class WatchdogManager:
         }
 
         vm_result = {"ok": True, "enabled": enabled, "pid": None}
-        if max_min > 0 or idle_min > 0 or existing.get("vm_pid"):
+        if max_min > 0 or idle_min > 0 or existing.get("vm_pid") or (enabled and bool(prefs.get("quiet_hours_enabled"))):
             vm_result = self._deploy_policy_to_vm(s, policy, account=account)
             policy["vm_pid"] = vm_result.get("pid")
 
         self._save_policy(s.endpoint, policy if enabled else None)
         with self._lock:
-            self._tripped_endpoints.pop(s.endpoint, None)
-            if s.endpoint not in self._runtime_baselines:
-                self._runtime_baselines[s.endpoint] = {
-                    "account_id": acct_scope,
-                    "started_ts": now,
-                    "start_balance": None,
-                    "last_ts": now,
-                    "estimated_spent_cu": 0.0,
-                    "had_concurrent_siblings": False,
-                }
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                self._pending_warnings.pop(s.endpoint, None)
+                self._tripped_endpoints.pop(s.endpoint, None)
+                if s.endpoint not in self._runtime_baselines:
+                    self._runtime_baselines[s.endpoint] = {
+                        "account_id": acct_scope,
+                        "started_ts": now,
+                        "start_balance": None,
+                        "last_ts": now,
+                        "estimated_spent_cu": 0.0,
+                        "had_concurrent_siblings": False,
+                    }
+                self._save_runtime_state_locked()
 
         parts = []
         if max_min > 0:
@@ -944,7 +1159,7 @@ class WatchdogManager:
             "endpoint": s.endpoint,
             "policy": self._format_policy_view(policy, now=now),
             "vm": vm_result,
-            **self.get_status(now_ts=now, account_id=acct_scope),
+            **self.get_status(account_id=acct_scope, now_ts=now),
         }
 
     def extend(
@@ -958,6 +1173,7 @@ class WatchdogManager:
         """One-click extend scheduled VM shutdown deadline (default +2h)."""
         now = now_ts if now_ts is not None else time.time()
         hrs = max(0.25, min(24.0, float(extend_hours or 2.0)))
+        acct_scope = self._resolve_validated_account(load_settings(), account)
         s, _ = self._engine.resolve_or_create_session(
             session=session, auto_create=False, account=account
         )
@@ -970,8 +1186,9 @@ class WatchdogManager:
             **existing,
             "endpoint": s.endpoint,
             "session": s.name,
-            "account_id": normalize_account_id(account) or str(existing.get("account_id") or ""),
+            "account_id": acct_scope or normalize_account_id(existing.get("account_id")),
             "enabled": True,
+            "cancel_seq": int(existing.get("cancel_seq") or 0),
             "max_runtime_minutes": remaining_min,
             "deadline_epoch": new_deadline,
             "deadline_iso": datetime.fromtimestamp(new_deadline, tz=timezone.utc).isoformat(),
@@ -985,6 +1202,12 @@ class WatchdogManager:
         vm_result = self._deploy_policy_to_vm(s, policy, account=account)
         policy["vm_pid"] = vm_result.get("pid")
         self._save_policy(s.endpoint, policy)
+        with self._lock:
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                self._pending_warnings.pop(s.endpoint, None)
+                self._tripped_endpoints.pop(s.endpoint, None)
+                self._save_runtime_state_locked()
 
         self._record_event(
             f"[{s.name}] 看门狗定时关机已延长 +{hrs:g}h（新剩余 {remaining_min} 分钟）",
@@ -997,7 +1220,7 @@ class WatchdogManager:
             "extended_hours": hrs,
             "policy": self._format_policy_view(policy, now=now),
             "vm": vm_result,
-            **self.get_status(now_ts=now),
+            **self.get_status(account_id=acct_scope, now_ts=now),
         }
 
     def disable(
@@ -1009,6 +1232,7 @@ class WatchdogManager:
     ) -> dict[str, Any]:
         """Disable and cleanly stop the cloud VM watchdog for a runtime."""
         now = now_ts if now_ts is not None else time.time()
+        acct_scope = self._resolve_validated_account(load_settings(), account)
         s, _ = self._engine.resolve_or_create_session(
             session=session, auto_create=False, account=account
         )
@@ -1022,20 +1246,43 @@ class WatchdogManager:
             "keep_paths": [],
             "keep_dest_dir": DEFAULT_KEEP_DEST_DIR,
         }
-        vm_result = {"ok": True, "enabled": False, "pid": None}
+        vm_result: dict[str, Any] = {"ok": True, "enabled": False, "pid": None}
+        vm_synced = True
+        vm_sync_error = ""
         try:
             vm_result = self._deploy_policy_to_vm(s, off_policy, account=account)
         except Exception as exc:
-            logger.debug("Best-effort VM watchdog disable failed for %s: %s", s.endpoint, exc)
+            vm_synced = False
+            vm_sync_error = str(exc)[:240]
+            vm_result = {"ok": False, "enabled": False, "pid": None, "error": vm_sync_error}
+            logger.warning("VM watchdog disable sync failed for %s: %s", s.endpoint, exc)
+            self._record_event(
+                f"[{s.name}] 已关闭本地看门狗策略，但通知云端 VM 停用看门狗失败（Kernel 可能正忙）：{vm_sync_error}",
+                "warn",
+            )
         self._save_policy(s.endpoint, None)
+        with self._lock:
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                self._pending_warnings.pop(s.endpoint, None)
+                self._tripped_endpoints.pop(s.endpoint, None)
+                self._save_runtime_state_locked()
         self._record_event(f"[{s.name}] 已关闭自动停机看门狗", "info")
-        return {
+        res: dict[str, Any] = {
             "ok": True,
             "session": s.name,
             "endpoint": s.endpoint,
             "vm": vm_result,
-            **self.get_status(now_ts=now),
+            "vm_synced": vm_synced,
+            "vm_sync_error": vm_sync_error,
+            **self.get_status(account_id=acct_scope, now_ts=now),
         }
+        if not vm_synced:
+            res["warning"] = (
+                f"本地看门狗策略已关闭，但未能通知云端 VM 进程退出（可能因 Kernel 正忙）：{vm_sync_error}。"
+                "请在 Kernel 空闲后再次执行关闭以确保云端进程已停用。"
+            )
+        return res
 
     def _run_keep_plan_best_effort(
         self,
@@ -1095,6 +1342,54 @@ class WatchdogManager:
                     logger.warning("Keep Plan local pull failed for %s: %s", rp, exc)
         return synced
 
+    def poll_vm_warnings(
+        self,
+        assignments_data: list[dict[str, Any]],
+        *,
+        account_id: str = "",
+    ) -> dict[str, dict[str, Any]]:
+        """Non-blockingly inspect /tmp/colabhub_watchdog/warning.json on idle VMs with idle-stop policies."""
+        policies = self._load_policies()
+        found: dict[str, dict[str, Any]] = {}
+        for a in assignments_data:
+            ep = str(a.get("endpoint") or "")
+            if not ep:
+                continue
+            if isinstance(a.get("vm_warning"), dict):
+                found[ep] = dict(a["vm_warning"])
+                continue
+            pol = policies.get(ep)
+            idle_min = int((pol or {}).get("idle_stop_minutes") or (pol or {}).get("idle_timeout_minutes") or 0)
+            if not (isinstance(pol, dict) and pol.get("enabled") and idle_min > 0):
+                continue
+            # Only probe when caller confirms kernel is idle so we never block behind running training
+            if str(a.get("kernel_status") or "").lower() != "idle":
+                continue
+            try:
+                s, _ = self._engine.resolve_or_create_session(
+                    session=ep, auto_create=False, account=account_id
+                )
+                code = (
+                    "from pathlib import Path\n"
+                    "_p = Path('/tmp/colabhub_watchdog/warning.json')\n"
+                    "print('__COLABHUB_VM_WARN__=' + (_p.read_text(encoding='utf-8').strip() if _p.is_file() else 'null'))\n"
+                )
+                outs = self._exec_vm(
+                    s, code, label="watchdog-poll-warn", timeout=6.0, account=account_id
+                )
+                txt = "".join(
+                    str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+                )
+                m = re.search(r"__COLABHUB_VM_WARN__=(\{.*\})", txt)
+                if m:
+                    parsed = json.loads(m.group(1))
+                    if isinstance(parsed, dict) and parsed.get("reason"):
+                        a["vm_warning"] = parsed
+                        found[ep] = parsed
+            except Exception as exc:
+                logger.debug("Non-blocking VM warning probe skipped for %s: %s", ep, exc)
+        return found
+
     def evaluate_cost_breakers(
         self,
         assignments_data: list[dict[str, Any]],
@@ -1107,7 +1402,7 @@ class WatchdogManager:
         """Annotate assignments with watchdog status & enforce Spending Cap / Balance Floor hard stops."""
         now = now_ts if now_ts is not None else time.time()
         settings = load_settings()
-        scope = normalize_account_id(account_id)
+        scope = self._resolve_scope_non_strict(settings, account_id)
         prefs = collect_preferences(settings)
         policies = self._load_policies()
         balance_floor = self._get_balance_floor(settings, scope)
@@ -1121,219 +1416,315 @@ class WatchdogManager:
         local_now_dt = datetime.fromtimestamp(now, tz=timezone.utc).astimezone()
         in_quiet = quiet_enabled and is_in_quiet_hours(local_now_dt, quiet_start, quiet_end)
 
+        # Non-blockingly gather VM idle warnings on idle kernels if present
+        self.poll_vm_warnings(assignments_data, account_id=account_id)
+
+        # Snapshot active GPU leases once so Quiet Hours warnings can surface active lease owners
+        active_leases: dict[str, dict[str, Any]] = {}
+        try:
+            active_leases = self._lease_manager.list_leases(now_ts=now)
+        except Exception:
+            active_leases = {}
+
         balance = usage_data.get("balance") if isinstance(usage_data, dict) else None
         has_balance = isinstance(balance, (int, float))
         balance_val = float(balance) if has_balance else None
 
         active_eps = {str(a.get("endpoint") or "") for a in assignments_data}
         has_concurrent = len(active_eps) > 1
+        pending_notifs: list[tuple[str, str, str, str]] = []
+        stop_candidates: list[dict[str, Any]] = []
+
         with self._lock:
-            for ep, base_rec in list(self._runtime_baselines.items()):
-                rec_scope = normalize_account_id(base_rec.get("account_id"))
-                if rec_scope != scope:
-                    continue
-                if ep not in active_eps:
-                    self._runtime_baselines.pop(ep, None)
-                    self._tripped_endpoints.pop(ep, None)
-            for ep, trip_scope in list(self._tripped_endpoints.items()):
-                if trip_scope == scope and ep not in active_eps:
-                    self._tripped_endpoints.pop(ep, None)
-            for ep, w in list(self._pending_warnings.items()):
-                if normalize_account_id(w.get("account_id")) == scope and ep not in active_eps:
-                    self._pending_warnings.pop(ep, None)
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                for ep, base_rec in list(self._runtime_baselines.items()):
+                    rec_scope = normalize_account_id(base_rec.get("account_id"))
+                    if rec_scope != scope:
+                        continue
+                    if ep not in active_eps:
+                        self._runtime_baselines.pop(ep, None)
+                        self._tripped_endpoints.pop(ep, None)
+                for ep, trip_scope in list(self._tripped_endpoints.items()):
+                    if normalize_account_id(trip_scope) == scope and ep not in active_eps:
+                        self._tripped_endpoints.pop(ep, None)
+                for ep, w in list(self._pending_warnings.items()):
+                    if normalize_account_id(w.get("account_id")) == scope and ep not in active_eps:
+                        self._pending_warnings.pop(ep, None)
+
+                for a in assignments_data:
+                    ep = str(a.get("endpoint") or "")
+                    if not ep:
+                        continue
+                    hw = str(a.get("hardware") or "CPU")
+                    sess_name = str(a.get("name") or ep)
+                    rate_hr = a.get("rate_hourly")
+                    rate_f = float(rate_hr) if isinstance(rate_hr, (int, float)) and rate_hr > 0 else 0.0
+                    pol = policies.get(ep)
+
+                    base = self._runtime_baselines.get(ep)
+                    if base is None:
+                        base = {
+                            "account_id": scope,
+                            "started_ts": now,
+                            "start_balance": balance_val,
+                            "last_ts": now,
+                            "estimated_spent_cu": 0.0,
+                            "had_concurrent_siblings": has_concurrent,
+                        }
+                        self._runtime_baselines[ep] = base
+                    else:
+                        if scope:
+                            base["account_id"] = scope
+                        if has_concurrent:
+                            base["had_concurrent_siblings"] = True
+                        if base.get("start_balance") is None and balance_val is not None:
+                            base["start_balance"] = balance_val
+                        dt_hr = max(0.0, (now - float(base.get("last_ts") or now)) / 3600.0)
+                        base["estimated_spent_cu"] = float(base.get("estimated_spent_cu") or 0.0) + dt_hr * rate_f
+                        base["last_ts"] = now
+
+                    est_spent = float(base["estimated_spent_cu"])
+                    if (
+                        len(assignments_data) == 1
+                        and not base.get("had_concurrent_siblings")
+                        and balance_val is not None
+                        and base.get("start_balance") is not None
+                    ):
+                        actual_drop = max(0.0, float(base["start_balance"]) - balance_val)
+                        spent_cu = round(max(est_spent, actual_drop), 3)
+                    else:
+                        spent_cu = round(est_spent, 3)
+
+                    eff_cap = float((pol or {}).get("spending_cap_cu") or 0.0) or default_cap
+                    keep_paths = list((pol or {}).get("keep_paths") or default_keep_paths)
+                    keep_dest = str((pol or {}).get("keep_dest_dir") or default_keep_dest)
+                    keep_local = str((pol or {}).get("keep_local_dir") or default_keep_local)
+
+                    wd_view = self._format_policy_view(pol, now=now) if pol else None
+                    if wd_view is None and (eff_cap > 0 or balance_floor > 0):
+                        wd_view = {
+                            "enabled": True,
+                            "endpoint": ep,
+                            "session": sess_name,
+                            "max_runtime_minutes": 0,
+                            "remaining_minutes": None,
+                            "deadline_iso": "",
+                            "idle_stop_minutes": 0,
+                            "spending_cap_cu": eff_cap,
+                            "keep_paths": keep_paths,
+                            "keep_dest_dir": keep_dest,
+                        }
+                    if wd_view is not None:
+                        wd_view["session_spent_cu"] = spent_cu
+                    a["watchdog"] = wd_view
+
+                    # Check pre-shutdown 60s warning buffer (deadline, Quiet Hours, or VM idle_warning)
+                    deadline_ep = float((pol or {}).get("deadline_epoch") or 0.0)
+                    warn_entry: Optional[dict[str, Any]] = None
+                    snoozed_until = float(self._snooze_quiet_until.get(ep) or 0.0)
+                    existing_warn = self._pending_warnings.get(ep)
+                    vm_warn = a.get("vm_warning") if isinstance(a.get("vm_warning"), dict) else None
+
+                    lease_entry = active_leases.get(ep)
+                    lease_owner = (
+                        str(lease_entry.get("owner") or "").strip()
+                        if isinstance(lease_entry, dict)
+                        and not lease_entry.get("expired")
+                        and lease_entry.get("state") == "in_use"
+                        else ""
+                    )
+
+                    if pol and pol.get("enabled") and deadline_ep > 0 and 0 < (deadline_ep - now) <= PRE_SHUTDOWN_WARNING_SEC:
+                        rem_sec = max(1, int(round(deadline_ep - now)))
+                        warn_reason = f"定时关机倒计时剩余 {rem_sec} 秒"
+                        notify_now = existing_warn is None or existing_warn.get("kind") != "deadline"
+                        warn_entry = {
+                            "endpoint": ep,
+                            "session": sess_name,
+                            "hardware": hw,
+                            "account_id": scope,
+                            "kind": "deadline",
+                            "reason": warn_reason,
+                            "shutdown_at": deadline_ep,
+                            "remaining_sec": rem_sec,
+                            "notified": True,
+                        }
+                        self._pending_warnings[ep] = warn_entry
+                        if notify_now:
+                            pending_notifs.append((
+                                f"[{sess_name}/{hw}] 预警：{warn_reason}（可在面板一键取消本次关机）",
+                                "warn",
+                                "ColabHub 关机前 60 秒预警",
+                                f"{sess_name} ({hw}) 将在 {rem_sec} 秒后自动关机，可在面板取消",
+                            ))
+                    elif in_quiet and now >= snoozed_until:
+                        lease_suffix = f"（当前 GPU 租约持有者：{lease_owner}）" if lease_owner else ""
+                        if existing_warn is not None and existing_warn.get("kind") == "quiet_hours":
+                            rem_sec = max(0, int(round(float(existing_warn["shutdown_at"]) - now)))
+                            warn_entry = {
+                                **existing_warn,
+                                "account_id": scope,
+                                "remaining_sec": rem_sec,
+                            }
+                            if lease_owner:
+                                warn_entry["lease_owner"] = lease_owner
+                            self._pending_warnings[ep] = warn_entry
+                        else:
+                            sh_at = now + PRE_SHUTDOWN_WARNING_SEC
+                            warn_reason = f"进入静默时段 ({quiet_start}–{quiet_end})，将在 60 秒后自动清场{lease_suffix}"
+                            warn_entry = {
+                                "endpoint": ep,
+                                "session": sess_name,
+                                "hardware": hw,
+                                "account_id": scope,
+                                "kind": "quiet_hours",
+                                "reason": warn_reason,
+                                "shutdown_at": sh_at,
+                                "remaining_sec": PRE_SHUTDOWN_WARNING_SEC,
+                                "notified": True,
+                            }
+                            if lease_owner:
+                                warn_entry["lease_owner"] = lease_owner
+                            self._pending_warnings[ep] = warn_entry
+                            pending_notifs.append((
+                                f"[{sess_name}/{hw}] 静默时段预警：{warn_reason}",
+                                "warn",
+                                "ColabHub 静默时段清场预警",
+                                f"{sess_name} ({hw}) 进入静默时段{lease_suffix}，60 秒后自动停机，可在面板取消",
+                            ))
+                    elif vm_warn and float(vm_warn.get("shutdown_at") or 0.0) > now:
+                        vm_sh_at = float(vm_warn["shutdown_at"])
+                        rem_sec = max(1, int(round(vm_sh_at - now)))
+                        raw_reason = str(vm_warn.get("reason") or "idle_timeout")
+                        kind_name = "idle_warning" if "idle" in raw_reason.lower() else "vm_warning"
+                        warn_reason = f"云端看门狗停机预警 ({raw_reason})，剩余 {rem_sec} 秒"
+                        notify_now = existing_warn is None or existing_warn.get("kind") != kind_name
+                        warn_entry = {
+                            "endpoint": ep,
+                            "session": sess_name,
+                            "hardware": hw,
+                            "account_id": scope,
+                            "kind": kind_name,
+                            "reason": warn_reason,
+                            "shutdown_at": vm_sh_at,
+                            "remaining_sec": rem_sec,
+                            "vm_warning": True,
+                            "notified": True,
+                        }
+                        self._pending_warnings[ep] = warn_entry
+                        if notify_now:
+                            pending_notifs.append((
+                                f"[{sess_name}/{hw}] {warn_reason}",
+                                "warn",
+                                "ColabHub 云端闲置关机预警",
+                                f"{sess_name} ({hw}) 将在 {rem_sec} 秒后因闲置自动停机，可在面板取消",
+                            ))
+                    else:
+                        if existing_warn is not None:
+                            self._pending_warnings.pop(ep, None)
+
+                    if warn_entry is not None:
+                        if wd_view is None:
+                            wd_view = {
+                                "enabled": True,
+                                "endpoint": ep,
+                                "session": sess_name,
+                                "max_runtime_minutes": 0,
+                                "remaining_minutes": 0,
+                                "deadline_iso": "",
+                                "idle_stop_minutes": 0,
+                                "spending_cap_cu": eff_cap,
+                                "keep_paths": keep_paths,
+                                "keep_dest_dir": keep_dest,
+                                "session_spent_cu": spent_cu,
+                            }
+                        wd_view["warning_countdown_sec"] = warn_entry["remaining_sec"]
+                        wd_view["warning_reason"] = warn_entry["reason"]
+                        if warn_entry.get("lease_owner"):
+                            wd_view["lease_owner"] = warn_entry["lease_owner"]
+                        a["watchdog"] = wd_view
+
+                    if ep in self._tripped_endpoints:
+                        continue
+
+                    reason = ""
+                    # 1. Local belt-and-suspenders check for expired max_runtime_deadline
+                    if pol and pol.get("enabled") and deadline_ep > 0 and now >= deadline_ep:
+                        reason = f"已到达定时关机截止时间（{pol.get('max_runtime_minutes')} 分钟）"
+                    # 2. Quiet hours grace buffer expired
+                    elif warn_entry is not None and warn_entry.get("kind") == "quiet_hours" and now >= float(warn_entry["shutdown_at"]):
+                        lease_tag = f"（已通知租约持有者 {lease_owner}）" if lease_owner else ""
+                        reason = f"静默时段 ({quiet_start}–{quiet_end}) 60 秒缓冲已到期，自动清场{lease_tag}"
+                    # 3. Per-runtime Spending Cap hard breaker
+                    elif eff_cap > 0 and spent_cu >= eff_cap:
+                        reason = f"触发单次会话消费上限熔断（已消耗 {spent_cu:.2f} CU ≥ 上限 {eff_cap:.2f} CU）"
+                    # 4. Account Balance Floor hard breaker (stops paid GPU/TPU runtimes)
+                    elif balance_floor > 0 and balance_val is not None and balance_val <= balance_floor and hw != "CPU":
+                        reason = f"触发账户余额底线硬熔断（余额 {balance_val:.2f} CU ≤ 底线 {balance_floor:.2f} CU）"
+
+                    if reason:
+                        self._tripped_endpoints[ep] = scope
+                        self._pending_warnings.pop(ep, None)
+                        stop_candidates.append(
+                            {
+                                "endpoint": ep,
+                                "session": sess_name,
+                                "hardware": hw,
+                                "reason": reason,
+                                "keep_paths": keep_paths,
+                                "keep_dest": keep_dest,
+                                "keep_local": keep_local,
+                            }
+                        )
+
+                self._save_runtime_state_locked()
+
+        for ev_msg, ev_lvl, n_title, n_body in pending_notifs:
+            self._record_event(ev_msg, ev_lvl)
+            self._notify_fn(n_title, n_body)
 
         triggered: list[dict[str, Any]] = []
         do_stop = stop_fn or (lambda ep, aid: self._engine.stop_runtime(ep, account=aid))
-
-        for a in assignments_data:
-            ep = str(a.get("endpoint") or "")
-            if not ep:
-                continue
-            hw = str(a.get("hardware") or "CPU")
-            sess_name = str(a.get("name") or ep)
-            rate_hr = a.get("rate_hourly")
-            rate_f = float(rate_hr) if isinstance(rate_hr, (int, float)) and rate_hr > 0 else 0.0
-            pol = policies.get(ep)
-
-            with self._lock:
-                base = self._runtime_baselines.get(ep)
-                if base is None:
-                    base = {
-                        "account_id": scope,
-                        "started_ts": now,
-                        "start_balance": balance_val,
-                        "last_ts": now,
-                        "estimated_spent_cu": 0.0,
-                        "had_concurrent_siblings": has_concurrent,
-                    }
-                    self._runtime_baselines[ep] = base
-                else:
-                    if scope:
-                        base["account_id"] = scope
-                    if has_concurrent:
-                        base["had_concurrent_siblings"] = True
-                    if base.get("start_balance") is None and balance_val is not None:
-                        base["start_balance"] = balance_val
-                    dt_hr = max(0.0, (now - float(base.get("last_ts") or now)) / 3600.0)
-                    base["estimated_spent_cu"] = float(base.get("estimated_spent_cu") or 0.0) + dt_hr * rate_f
-                    base["last_ts"] = now
-
-                est_spent = float(base["estimated_spent_cu"])
-                if (
-                    len(assignments_data) == 1
-                    and not base.get("had_concurrent_siblings")
-                    and balance_val is not None
-                    and base.get("start_balance") is not None
-                ):
-                    actual_drop = max(0.0, float(base["start_balance"]) - balance_val)
-                    spent_cu = round(max(est_spent, actual_drop), 3)
-                else:
-                    spent_cu = round(est_spent, 3)
-
-            eff_cap = float((pol or {}).get("spending_cap_cu") or 0.0) or default_cap
-            keep_paths = list((pol or {}).get("keep_paths") or default_keep_paths)
-            keep_dest = str((pol or {}).get("keep_dest_dir") or default_keep_dest)
-            keep_local = str((pol or {}).get("keep_local_dir") or default_keep_local)
-
-            wd_view = self._format_policy_view(pol, now=now) if pol else None
-            if wd_view is None and (eff_cap > 0 or balance_floor > 0):
-                wd_view = {
-                    "enabled": True,
-                    "endpoint": ep,
-                    "session": sess_name,
-                    "max_runtime_minutes": 0,
-                    "remaining_minutes": None,
-                    "deadline_iso": "",
-                    "idle_stop_minutes": 0,
-                    "spending_cap_cu": eff_cap,
-                    "keep_paths": keep_paths,
-                    "keep_dest_dir": keep_dest,
-                }
-            if wd_view is not None:
-                wd_view["session_spent_cu"] = spent_cu
-            a["watchdog"] = wd_view
-
-            # Check pre-shutdown 60s warning buffer (deadline approaching OR Quiet Hours sweep)
-            deadline_ep = float((pol or {}).get("deadline_epoch") or 0.0)
-            warn_entry: Optional[dict[str, Any]] = None
-            with self._lock:
-                snoozed_until = float(self._snooze_quiet_until.get(ep) or 0.0)
-                existing_warn = self._pending_warnings.get(ep)
-
-            if pol and pol.get("enabled") and deadline_ep > 0 and 0 < (deadline_ep - now) <= PRE_SHUTDOWN_WARNING_SEC:
-                rem_sec = max(1, int(round(deadline_ep - now)))
-                warn_reason = f"定时关机倒计时剩余 {rem_sec} 秒"
-                notify_now = existing_warn is None or existing_warn.get("kind") != "deadline"
-                warn_entry = {
-                    "endpoint": ep,
-                    "session": sess_name,
-                    "hardware": hw,
-                    "account_id": scope,
-                    "kind": "deadline",
-                    "reason": warn_reason,
-                    "shutdown_at": deadline_ep,
-                    "remaining_sec": rem_sec,
-                    "notified": True,
-                }
-                with self._lock:
-                    self._pending_warnings[ep] = warn_entry
-                if notify_now:
-                    self._record_event(f"[{sess_name}/{hw}] 预警：{warn_reason}（可在面板一键取消本次关机）", "warn")
-                    self._notify_fn("ColabHub 关机前 60 秒预警", f"{sess_name} ({hw}) 将在 {rem_sec} 秒后自动关机，可在面板取消")
-            elif in_quiet and now >= snoozed_until:
-                if existing_warn is not None and existing_warn.get("kind") == "quiet_hours":
-                    rem_sec = max(0, int(round(float(existing_warn["shutdown_at"]) - now)))
-                    warn_entry = {**existing_warn, "remaining_sec": rem_sec}
-                    with self._lock:
-                        self._pending_warnings[ep] = warn_entry
-                else:
-                    sh_at = now + PRE_SHUTDOWN_WARNING_SEC
-                    warn_reason = f"进入静默时段 ({quiet_start}–{quiet_end})，将在 60 秒后自动清场"
-                    warn_entry = {
-                        "endpoint": ep,
-                        "session": sess_name,
-                        "hardware": hw,
-                        "account_id": scope,
-                        "kind": "quiet_hours",
-                        "reason": warn_reason,
-                        "shutdown_at": sh_at,
-                        "remaining_sec": PRE_SHUTDOWN_WARNING_SEC,
-                        "notified": True,
-                    }
-                    with self._lock:
-                        self._pending_warnings[ep] = warn_entry
-                    self._record_event(f"[{sess_name}/{hw}] 静默时段预警：{warn_reason}", "warn")
-                    self._notify_fn("ColabHub 静默时段清场预警", f"{sess_name} ({hw}) 进入静默时段，60 秒后自动停机，可在面板取消")
-            else:
-                if existing_warn is not None:
-                    with self._lock:
-                        self._pending_warnings.pop(ep, None)
-
-            if warn_entry is not None:
-                if wd_view is None:
-                    wd_view = {
-                        "enabled": True,
-                        "endpoint": ep,
-                        "session": sess_name,
-                        "max_runtime_minutes": 0,
-                        "remaining_minutes": 0,
-                        "deadline_iso": "",
-                        "idle_stop_minutes": 0,
-                        "spending_cap_cu": eff_cap,
-                        "keep_paths": keep_paths,
-                        "keep_dest_dir": keep_dest,
-                        "session_spent_cu": spent_cu,
-                    }
-                wd_view["warning_countdown_sec"] = warn_entry["remaining_sec"]
-                wd_view["warning_reason"] = warn_entry["reason"]
-                a["watchdog"] = wd_view
-
-            # Check hard stop triggers (only once per endpoint)
-            with self._lock:
-                already_tripped = ep in self._tripped_endpoints
-
-            if already_tripped:
-                continue
-
-            reason = ""
-            # 1. Local belt-and-suspenders check for expired max_runtime_deadline
-            if pol and pol.get("enabled") and deadline_ep > 0 and now >= deadline_ep:
-                reason = f"已到达定时关机截止时间（{pol.get('max_runtime_minutes')} 分钟）"
-            # 2. Quiet hours grace buffer expired
-            elif warn_entry is not None and warn_entry.get("kind") == "quiet_hours" and now >= float(warn_entry["shutdown_at"]):
-                reason = f"静默时段 ({quiet_start}–{quiet_end}) 60 秒缓冲已到期，自动清场"
-            # 3. Per-runtime Spending Cap hard breaker
-            elif eff_cap > 0 and spent_cu >= eff_cap:
-                reason = f"触发单次会话消费上限熔断（已消耗 {spent_cu:.2f} CU ≥ 上限 {eff_cap:.2f} CU）"
-            # 4. Account Balance Floor hard breaker (stops paid GPU/TPU runtimes)
-            elif balance_floor > 0 and balance_val is not None and balance_val <= balance_floor and hw != "CPU":
-                reason = f"触发账户余额底线硬熔断（余额 {balance_val:.2f} CU ≤ 底线 {balance_floor:.2f} CU）"
-
-            if reason:
-                with self._lock:
-                    self._tripped_endpoints[ep] = scope
-                    self._pending_warnings.pop(ep, None)
-                synced = self._run_keep_plan_best_effort(
-                    ep, sess_name, keep_paths, keep_dest, account_id, keep_local_dir=keep_local
-                )
+        for cand in stop_candidates:
+            ep = cand["endpoint"]
+            sess_name = cand["session"]
+            hw = cand["hardware"]
+            reason = cand["reason"]
+            synced = self._run_keep_plan_best_effort(
+                ep,
+                sess_name,
+                cand["keep_paths"],
+                cand["keep_dest"],
+                account_id,
+                keep_local_dir=cand["keep_local"],
+            )
+            try:
+                do_stop(ep, account_id)
+                # Always release any GPU lease held on the stopped endpoint
                 try:
-                    do_stop(ep, account_id)
-                    sync_note = f"（已提前同步 {len(synced)} 项产物）" if synced else ""
-                    msg = f"[{sess_name}/{hw}] {reason}，已自动停机止损{sync_note}"
-                    self._record_event(msg, "warn")
-                    self._notify_fn("ColabHub 自动停机止损", msg)
-                    self._save_policy(ep, None)
-                    triggered.append(
-                        {"endpoint": ep, "session": sess_name, "reason": reason, "synced_paths": synced, "stopped": True}
-                    )
-                except Exception as exc:
-                    err_msg = f"[{sess_name}/{hw}] {reason}，自动停机执行失败：{exc}"
-                    self._record_event(err_msg, "error")
-                    with self._lock:
+                    self._lease_manager.clear_endpoint(ep)
+                except Exception:
+                    pass
+                sync_note = f"（已提前同步 {len(synced)} 项产物）" if synced else ""
+                msg = f"[{sess_name}/{hw}] {reason}，已自动停机止损{sync_note}"
+                self._record_event(msg, "warn")
+                self._notify_fn("ColabHub 自动停机止损", msg)
+                self._save_policy(ep, None)
+                triggered.append(
+                    {"endpoint": ep, "session": sess_name, "reason": reason, "synced_paths": synced, "stopped": True}
+                )
+            except Exception as exc:
+                err_msg = f"[{sess_name}/{hw}] {reason}，自动停机执行失败：{exc}"
+                self._record_event(err_msg, "error")
+                with self._lock:
+                    with file_lock(self._runtime_lock_path()):
+                        self._load_runtime_state_locked()
                         self._tripped_endpoints.pop(ep, None)
-                    triggered.append(
-                        {"endpoint": ep, "session": sess_name, "reason": reason, "stopped": False, "error": str(exc)}
-                    )
+                        self._save_runtime_state_locked()
+                triggered.append(
+                    {"endpoint": ep, "session": sess_name, "reason": reason, "stopped": False, "error": str(exc)}
+                )
 
         return {
             "balance_floor_cu": balance_floor,
@@ -1348,6 +1739,7 @@ class WatchdogManager:
             "enabled": bool(pol.get("enabled", False)),
             "endpoint": str(pol.get("endpoint") or ""),
             "session": str(pol.get("session") or ""),
+            "account_id": normalize_account_id(pol.get("account_id")),
             "max_runtime_minutes": int(pol.get("max_runtime_minutes") or 0),
             "remaining_minutes": rem_min,
             "deadline_iso": str(pol.get("deadline_iso") or ""),
@@ -1359,37 +1751,62 @@ class WatchdogManager:
             "vm_pid": pol.get("vm_pid"),
         }
 
-    def get_status(self, *, now_ts: Optional[float] = None, account_id: str = "") -> dict[str, Any]:
+    def get_status(
+        self,
+        account_id: str = "",
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
         now = now_ts if now_ts is not None else time.time()
         settings = load_settings()
         prefs = collect_preferences(settings)
         policies = self._load_policies()
-        active_views = {
-            ep: self._format_policy_view(p, now=now)
-            for ep, p in policies.items()
-            if isinstance(p, dict) and p.get("enabled")
-        }
+        acct_filter = (
+            self._resolve_scope_non_strict(settings, account_id)
+            if (account_id or "").strip()
+            else ""
+        )
+        active_views: dict[str, dict[str, Any]] = {}
+        for ep, p in policies.items():
+            if not (isinstance(p, dict) and p.get("enabled")):
+                continue
+            pol_acct = normalize_account_id(p.get("account_id"))
+            if acct_filter and pol_acct not in ("", acct_filter):
+                continue
+            active_views[ep] = self._format_policy_view(p, now=now)
+
         with self._lock:
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                pending_snapshot = list(self._pending_warnings.values())
             events = list(self._events[:15])
-            pending_list = []
-            for w in self._pending_warnings.values():
-                rem = max(0, int(round(float(w.get("shutdown_at") or now) - now)))
-                pending_list.append(
-                    {
-                        "endpoint": w["endpoint"],
-                        "session": w["session"],
-                        "hardware": w.get("hardware", "GPU"),
-                        "kind": w.get("kind", "deadline"),
-                        "reason": w.get("reason", ""),
-                        "remaining_sec": rem,
-                    }
-                )
+
+        pending_list: list[dict[str, Any]] = []
+        for w in pending_snapshot:
+            w_acct = normalize_account_id(w.get("account_id"))
+            if acct_filter and w_acct not in ("", acct_filter):
+                continue
+            rem = max(0, int(round(float(w.get("shutdown_at") or now) - now)))
+            item: dict[str, Any] = {
+                "endpoint": w["endpoint"],
+                "session": w["session"],
+                "hardware": w.get("hardware", "GPU"),
+                "account_id": w_acct,
+                "kind": w.get("kind", "deadline"),
+                "reason": w.get("reason", ""),
+                "remaining_sec": rem,
+            }
+            if w.get("lease_owner"):
+                item["lease_owner"] = w["lease_owner"]
+            if w.get("vm_warning"):
+                item["vm_warning"] = True
+            pending_list.append(item)
+
         q_enabled = bool(prefs.get("quiet_hours_enabled", False))
         q_start = str(prefs.get("quiet_hours_start") or "02:00")
         q_end = str(prefs.get("quiet_hours_end") or "07:00")
         local_dt = datetime.fromtimestamp(now, tz=timezone.utc).astimezone()
         return {
-            "balance_floor_cu": self._get_balance_floor(settings, account_id),
+            "balance_floor_cu": self._get_balance_floor(settings, acct_filter or account_id),
             "default_spending_cap_cu": float(prefs.get("default_spending_cap_cu") or 0.0),
             "default_keep_paths": str(prefs.get("default_keep_paths") or ""),
             "default_keep_dest_dir": str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),

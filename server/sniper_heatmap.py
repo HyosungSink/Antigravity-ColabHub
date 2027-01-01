@@ -168,9 +168,10 @@ def should_probe_target_in_round(
     hot_pool_focus: bool = True,
     cold_threshold: int = COLD_STREAK_THRESHOLD,
     cold_stride: int = COLD_PROBE_EVERY_N_ROUNDS,
+    any_warm_target: bool = True,
 ) -> bool:
     """Dynamic hot-pool weighting: throttle chronically empty cold cards to 1-in-3 rounds when multiple cards are queued."""
-    if not hot_pool_focus or total_targets <= 1:
+    if not hot_pool_focus or total_targets <= 1 or not any_warm_target:
         return True
     if miss_streak < cold_threshold:
         return True

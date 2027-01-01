@@ -435,7 +435,17 @@ def test_item8_extension_hardening_and_backend_false_disconnect_state(tmp_path: 
     ext_state = mgr.get_extension_state()
     assert ext_state["backend_active_count"] == 1
     assert ext_state["backend_active_hardwares"] == ["A100"]
-    assert ext_state["backend_has_new_gpu"] is True
+    # C-11 fix: when not watching, pre-existing GPUs must NOT trigger backend_has_new_gpu
+    assert ext_state["backend_has_new_gpu"] is False
+
+    # While actively watching for A100 and a new A100 appears (not in baseline), backend_has_new_gpu is True
+    mgr._watching = True
+    mgr._baseline_endpoints = set()
+    mgr._targets_queue = [{"accelerator": "A100", "high_mem": False}]
+    mgr._backend_cache_mono = 0.0
+    ext_state_watching = mgr.get_extension_state()
+    assert ext_state_watching["backend_has_new_gpu"] is True
+    assert ext_state_watching["backend_new_hardwares"] == ["A100"]
 
     root = Path(__file__).resolve().parents[2]
     content_js = (root / "extension" / "content.js").read_text(encoding="utf-8")

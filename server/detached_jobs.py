@@ -28,7 +28,14 @@ from typing import Any, Optional
 from engine_utils import build_env_prelude, hardware_label, strip_ansi
 from keepalive import append_hub_log
 from secrets_vault import get_enabled_secrets, scrub_secrets
-from settings import atomic_write_json, get_data_dir, normalize_account_id
+from settings import (
+    atomic_write_json,
+    file_lock,
+    get_data_dir,
+    load_settings,
+    normalize_account_id,
+    resolve_account_id,
+)
 
 logger = logging.getLogger("colabhub.detached-jobs")
 
@@ -300,7 +307,7 @@ def parse_training_telemetry(
 
 # Detached cloud runner wrapper written into /tmp/colabhub_jobs/<job_id>/runner.py
 _VM_JOB_RUNNER_SCRIPT = r'''#!/usr/bin/env python3
-import json, os, signal, subprocess, sys, time
+import json, os, shutil, signal, subprocess, sys, time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -312,6 +319,57 @@ log_path = job_dir / "output.log"
 pid_path = job_dir / "pid"
 exit_path = job_dir / "exit_code"
 done_path = job_dir / "finished_at"
+
+
+def _sync_watchdog_keep_paths() -> None:
+    wd_state_path = Path("/tmp/colabhub_watchdog/state.json")
+    if not wd_state_path.is_file():
+        return
+    try:
+        state = json.loads(wd_state_path.read_text(encoding="utf-8"))
+    except Exception:
+        return
+    if not isinstance(state, dict):
+        return
+    keep_paths = state.get("keep_paths") or []
+    dest_root = str(state.get("keep_dest_dir") or "/content/drive/MyDrive/colabhub_keep").strip()
+    if not keep_paths or not dest_root:
+        return
+    if dest_root.startswith("/content/drive") and not Path("/content/drive/MyDrive").exists():
+        return
+    dest_parent = Path(dest_root).parent
+    try:
+        dest_parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+    sess_name = str(state.get("session") or job_dir.name).replace("/", "_")
+    target_dir = Path(dest_root) / f"{sess_name}_{stamp}"
+    try:
+        target_dir.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        return
+    for raw_p in keep_paths:
+        src = Path(str(raw_p).strip())
+        if not src.exists():
+            continue
+        dst = target_dir / src.name
+        try:
+            if shutil.which("rsync"):
+                subprocess.run(
+                    ["rsync", "-a", str(src), str(target_dir) + "/"],
+                    capture_output=True,
+                    text=True,
+                    timeout=180,
+                    check=False,
+                )
+            elif src.is_dir():
+                shutil.copytree(src, dst, dirs_exist_ok=True)
+            else:
+                shutil.copy2(src, dst)
+        except Exception:
+            pass
+
 
 pid_path.write_text(str(os.getpid()), encoding="utf-8")
 env = dict(os.environ)
@@ -341,6 +399,10 @@ exit_path.write_text(str(rc), encoding="utf-8")
 done_path.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
 if auto_stop:
+    try:
+        _sync_watchdog_keep_paths()
+    except Exception:
+        pass
     try:
         subprocess.run(
             [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
@@ -415,6 +477,7 @@ _finished_at = ""
 _log_bytes = b""
 _total_size = 0
 _line_offset = 0
+_bytes_read = 0
 
 def _pid_is_live(_p):
     if _p <= 0:
@@ -464,16 +527,34 @@ if _exists:
         _tail = int({int(tail_lines)})
         with open(_lf, "rb") as _fh:
             if _off > 0:
-                _fh.seek(min(_off, _total_size))
+                _seek_pos = min(_off, _total_size)
+                _rem = _seek_pos
+                while _rem > 0:
+                    _buf = _fh.read(min(65536, _rem))
+                    if not _buf:
+                        break
+                    _line_offset += _buf.count(b"\\n")
+                    _rem -= len(_buf)
+                _fh.seek(_seek_pos)
                 _log_bytes = _fh.read(_maxb)
+                _bytes_read = len(_log_bytes)
             else:
                 if _total_size > _maxb:
-                    _fh.seek(_total_size - _maxb)
+                    _seek_pos = _total_size - _maxb
+                    _rem = _seek_pos
+                    while _rem > 0:
+                        _buf = _fh.read(min(65536, _rem))
+                        if not _buf:
+                            break
+                        _line_offset += _buf.count(b"\\n")
+                        _rem -= len(_buf)
+                    _fh.seek(_seek_pos)
                 _chunk = _fh.read(_maxb)
+                _bytes_read = len(_chunk)
                 _norm_txt = _chunk.decode("utf-8", errors="replace").replace("\\r\\n", "\\n").replace("\\r", "\\n")
                 _lines = _norm_txt.split("\\n")
                 if _tail > 0 and len(_lines) > _tail:
-                    _line_offset = len(_lines) - _tail
+                    _line_offset += len(_lines) - _tail
                     _log_bytes = "\\n".join(_lines[-_tail:]).encode("utf-8")
                 else:
                     _log_bytes = _norm_txt.encode("utf-8")
@@ -485,6 +566,7 @@ print("__COLABHUB_JOB_POLL__=" + json.dumps({{
     "exit_code": _exit_code,
     "finished_at": _finished_at,
     "total_size": _total_size,
+    "bytes_read": _bytes_read,
     "line_offset": _line_offset,
     "log_b64": base64.b64encode(_log_bytes).decode("ascii"),
 }}))
@@ -556,7 +638,10 @@ class DetachedJobManager:
     def _registry_path(self) -> Path:
         return get_data_dir() / "detached_jobs.json"
 
-    def _load_registry(self) -> list[dict[str, Any]]:
+    def _registry_lock_path(self) -> Path:
+        return get_data_dir() / ".detached_jobs.lock"
+
+    def _load_registry_unlocked(self) -> list[dict[str, Any]]:
         path = self._registry_path()
         if not path.is_file():
             return []
@@ -566,24 +651,31 @@ class DetachedJobManager:
         except Exception:
             return []
 
+    def _load_registry(self) -> list[dict[str, Any]]:
+        with self._lock:
+            with file_lock(self._registry_lock_path()):
+                return self._load_registry_unlocked()
+
     def _save_registry(self, items: list[dict[str, Any]]) -> None:
-        atomic_write_json(self._registry_path(), items[:MAX_PERSISTED_JOBS])
+        with self._lock:
+            with file_lock(self._registry_lock_path()):
+                atomic_write_json(self._registry_path(), items[:MAX_PERSISTED_JOBS])
 
     def _upsert_job(self, entry: dict[str, Any]) -> None:
         with self._lock:
-            items = self._load_registry()
-            items = [it for it in items if it.get("job_id") != entry.get("job_id")]
-            items.insert(0, entry)
-            self._save_registry(items)
+            with file_lock(self._registry_lock_path()):
+                items = self._load_registry_unlocked()
+                items = [it for it in items if it.get("job_id") != entry.get("job_id")]
+                items.insert(0, entry)
+                atomic_write_json(self._registry_path(), items[:MAX_PERSISTED_JOBS])
 
     def _find_job(self, job_id: str) -> Optional[dict[str, Any]]:
         jid = (job_id or "").strip()
         if not jid:
             return None
-        with self._lock:
-            for it in self._load_registry():
-                if it.get("job_id") == jid:
-                    return dict(it)
+        for it in self._load_registry():
+            if it.get("job_id") == jid:
+                return dict(it)
         return None
 
     def _exec_vm(
@@ -720,13 +812,16 @@ class DetachedJobManager:
         vm_meta = json.loads(m.group(1))
 
         now_epoch = time.time()
+        canonical_acct = normalize_account_id(
+            resolve_account_id(load_settings(), account, strict=False) or account
+        )
         entry = {
             "job_id": job_id,
             "label": derived_label or job_id,
             "kind": kind,
             "session": s.name,
             "endpoint": s.endpoint,
-            "account_id": normalize_account_id(account),
+            "account_id": canonical_acct,
             "hardware": hardware_label(s.accelerator),
             "pid": vm_meta.get("pid"),
             "log_path": vm_meta.get("log_path", f"/tmp/colabhub_jobs/{job_id}/output.log"),
@@ -747,6 +842,34 @@ class DetachedJobManager:
         )
         return {"ok": True, **entry}
 
+    @staticmethod
+    def _is_transient_or_auth_error(exc: Exception) -> bool:
+        if isinstance(exc, (TimeoutError, ConnectionError, OSError)):
+            return True
+        msg_l = str(exc or "").lower()
+        return any(
+            k in msg_l
+            for k in (
+                "timeout",
+                "timed out",
+                "connection",
+                "network",
+                "proxy",
+                "ssl",
+                "auth",
+                "token",
+                "授权",
+                "登录",
+                "未找到账号",
+                "401",
+                "403",
+                "429",
+                "502",
+                "503",
+                "504",
+            )
+        )
+
     def get_job_logs(
         self,
         job_id: str,
@@ -760,7 +883,11 @@ class DetachedJobManager:
         if rec is None:
             raise ValueError(f"未找到后台任务 '{job_id}'")
 
-        acct = (account or rec.get("account_id") or "").strip()
+        # Always prefer the job's own canonical account_id so switching active_account never breaks polling
+        raw_acct = str(rec.get("account_id") or "").strip() or (account or "").strip()
+        acct = normalize_account_id(
+            resolve_account_id(load_settings(), raw_acct, strict=False) or raw_acct
+        )
         try:
             s, _ = self._engine.resolve_or_create_session(
                 session=rec.get("session") or rec.get("endpoint") or "",
@@ -768,9 +895,27 @@ class DetachedJobManager:
                 account=acct,
             )
         except Exception as exc:
-            # VM may have been stopped/terminated
-            rec["status"] = rec.get("status") if rec.get("status") in ("succeeded", "failed", "stopped") else "vm_gone"
-            self._upsert_job(rec)
+            # Only mark vm_gone if listing this job's own canonical account confirmed the endpoint is absent
+            confirmed_gone = False
+            exc_msg = str(exc or "")
+            if not self._is_transient_or_auth_error(exc):
+                if "未找到活跃的 Colab 服务器" in exc_msg or "当前没有运行中的" in exc_msg:
+                    confirmed_gone = True
+                elif hasattr(self._engine, "sync_sessions") and rec.get("endpoint"):
+                    try:
+                        _synced, assignments = self._engine.sync_sessions(account=acct)
+                        live_eps = {
+                            str(getattr(a, "endpoint", "") or "")
+                            for a in (assignments or [])
+                        }
+                        if str(rec.get("endpoint")) not in live_eps:
+                            confirmed_gone = True
+                    except Exception:
+                        confirmed_gone = False
+
+            if confirmed_gone and rec.get("status") not in ("succeeded", "failed", "stopped"):
+                rec["status"] = "vm_gone"
+                self._upsert_job(rec)
             return {
                 "ok": False,
                 "error": f"实例已停止或不可达：{exc}",
@@ -797,9 +942,20 @@ class DetachedJobManager:
             raise RuntimeError(f"读取云端任务日志失败：{scrub_secrets(text[:300])}")
         vm_data = json.loads(m.group(1))
 
-        decoded_log = base64.b64decode(vm_data.get("log_b64") or "").decode(
-            "utf-8", errors="replace"
-        )
+        raw_bytes = base64.b64decode(vm_data.get("log_b64") or "")
+        decoded_log = raw_bytes.decode("utf-8", errors="replace")
+        total_size = int(vm_data.get("total_size") or 0)
+        bytes_read = vm_data.get("bytes_read")
+        if off_bytes > 0:
+            step_bytes = (
+                int(bytes_read)
+                if isinstance(bytes_read, int) and bytes_read >= 0
+                else len(raw_bytes)
+            )
+            next_offset_bytes = min(total_size, off_bytes + step_bytes)
+        else:
+            next_offset_bytes = total_size
+
         # Strip ANSI escape codes BEFORE scrubbing secrets so colored tokens cannot bypass redaction
         clean_log = scrub_secrets(strip_ansi(decoded_log))
         exit_code = vm_data.get("exit_code")
@@ -851,7 +1007,7 @@ class DetachedJobManager:
         rec["exit_code"] = exit_code
         rec["pid"] = vm_data.get("pid") or rec.get("pid")
         rec["finished_at"] = vm_data.get("finished_at") or rec.get("finished_at") or ""
-        rec["total_bytes"] = int(vm_data.get("total_size") or 0)
+        rec["total_bytes"] = total_size
         rec["telemetry"] = telemetry
         rec["updated_at"] = datetime.now(timezone.utc).isoformat()
         self._upsert_job(rec)
@@ -861,7 +1017,7 @@ class DetachedJobManager:
             **rec,
             "log_text": clean_log,
             "line_offset": line_offset,
-            "next_offset_bytes": int(vm_data.get("total_size") or 0),
+            "next_offset_bytes": next_offset_bytes,
         }
 
     def stop_job(self, job_id: str, *, account: str = "") -> dict[str, Any]:
@@ -869,7 +1025,10 @@ class DetachedJobManager:
         rec = self._find_job(job_id)
         if rec is None:
             raise ValueError(f"未找到后台任务 '{job_id}'")
-        acct = (account or rec.get("account_id") or "").strip()
+        raw_acct = str(rec.get("account_id") or "").strip() or (account or "").strip()
+        acct = normalize_account_id(
+            resolve_account_id(load_settings(), raw_acct, strict=False) or raw_acct
+        )
         s, _ = self._engine.resolve_or_create_session(
             session=rec.get("session") or rec.get("endpoint") or "",
             auto_create=False,
@@ -899,15 +1058,16 @@ class DetachedJobManager:
     def list_jobs(
         self, *, session: str = "", account: str = "", limit: int = 20
     ) -> list[dict[str, Any]]:
-        with self._lock:
-            items = self._load_registry()
+        items = self._load_registry()
         sess_f = (session or "").strip().lower()
-        acct_f = normalize_account_id(account)
+        acct_f = normalize_account_id(
+            resolve_account_id(load_settings(), account, strict=False) or account
+        )
         out = []
         for it in items:
             if sess_f and str(it.get("session") or "").lower() != sess_f and str(it.get("endpoint") or "").lower() != sess_f:
                 continue
-            if acct_f and normalize_account_id(it.get("account_id")) not in ("", acct_f):
+            if acct_f and normalize_account_id(it.get("account_id")) != acct_f:
                 continue
             out.append(it)
             if len(out) >= limit:

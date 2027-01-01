@@ -355,3 +355,83 @@ def test_extension_human_pause_resume_and_adopt_now(isolated_account: str) -> No
         assert res["adopted"]["hardware"] == "H100"
     finally:
         mgr.shutdown()
+
+
+def test_one_click_chrome_auto_pair_nonce_security_and_launch(isolated_account: str) -> None:
+    """Verify GET /pair HTML, one-time POST /api/pair CSRF/Origin guards, single-use nonce, and launch_chrome_auto_pair."""
+    eng = _FakeEngine({})
+    launched_urls: list[tuple[str, bool]] = []
+
+    mgr = WebSniperManager(
+        engine=eng,
+        notify_fn=lambda _t, _b: None,
+        list_assignments_fn=lambda _aid: [],
+        open_url_fn=lambda u, bg: (launched_urls.append((u, bg)) or True),
+        preferred_port=0,
+        auto_start_bridge=True,
+    )
+    try:
+        creds = mgr.get_bridge_credentials()
+        base = creds["bridge_url"]
+        tok = creds["bridge_token"]
+
+        # 1. GET /pair serves loopback HTML setup/handoff page without exposing bridge_token
+        req = urllib.request.Request(f"{base}/pair", method="GET")
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            assert resp.status == 200
+            html_body = resp.read().decode("utf-8")
+            assert "colabhub-pair-status" in html_body
+            assert tok not in html_body
+
+        # 2. start_watch(auto_launch_chrome=True) issues a fragment nonce (#nonce=...&autostart=1) and opens Chrome
+        st = mgr.start_watch(accelerator="H100", auto_launch_chrome=True)
+        assert st["watching"] is True
+        assert len(launched_urls) == 1
+        pair_url, was_bg = launched_urls[0]
+        assert pair_url.startswith(f"{base}/pair#nonce=")
+        assert "&autostart=1" in pair_url
+        assert was_bg is False  # extension not connected yet -> foreground setup/handoff
+        nonce = pair_url.split("#nonce=", 1)[1].split("&", 1)[0]
+        assert nonce and tok not in pair_url
+
+        # 3. CSRF guards: missing X-ColabHub-Extension header -> 403; untrusted Origin -> 403
+        code_no_hdr, _, _ = _http_json(f"{base}/api/pair", method="POST", body={"nonce": nonce})
+        assert code_no_hdr == 403
+        code_bad_origin, _, _ = _http_json(
+            f"{base}/api/pair",
+            method="POST",
+            body={"nonce": nonce},
+            headers={"X-ColabHub-Extension": "1", "Origin": "https://evil.example.com"},
+        )
+        assert code_bad_origin == 403
+
+        # 4. Legitimate extension exchange redeems nonce once and returns bridge_token + watching state
+        ext_origin = "chrome-extension://" + ("b" * 32)
+        code_ok, _, data_ok = _http_json(
+            f"{base}/api/pair",
+            method="POST",
+            body={"nonce": nonce, "extension_version": "1.3.0"},
+            headers={"X-ColabHub-Extension": "1", "Origin": ext_origin},
+        )
+        assert code_ok == 200 and data_ok["ok"] is True
+        assert data_ok["bridge_url"] == base
+        assert data_ok["bridge_token"] == tok
+        assert data_ok["autostart"] is True
+        assert data_ok["state"]["watching"] is True
+        assert mgr.is_extension_connected() is True
+
+        # 5. Replaying consumed nonce fails with 401
+        code_replay, _, _ = _http_json(
+            f"{base}/api/pair",
+            method="POST",
+            body={"nonce": nonce},
+            headers={"X-ColabHub-Extension": "1", "Origin": ext_origin},
+        )
+        assert code_replay == 401
+
+        # 6. Once extension is online, next auto-pair wake runs silently in background (bg=True)
+        res_bg = mgr.launch_chrome_auto_pair(autostart=True)
+        assert res_bg["background"] is True
+        assert launched_urls[-1][1] is True
+    finally:
+        mgr.shutdown()

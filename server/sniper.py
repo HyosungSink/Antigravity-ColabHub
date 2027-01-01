@@ -61,55 +61,126 @@ logger = logging.getLogger("colabhub.sniper")
 MAX_SNIPER_LOGS = 60
 
 
+def _iter_exception_chain(exc: Optional[BaseException]) -> list[BaseException]:
+    """Traverse exc, __cause__, and __context__ without cycles."""
+    chain: list[BaseException] = []
+    seen: set[int] = set()
+    queue: list[Optional[BaseException]] = [exc]
+    while queue:
+        cur = queue.pop(0)
+        if cur is None or id(cur) in seen:
+            continue
+        seen.add(id(cur))
+        chain.append(cur)
+        if cur.__cause__ is not None:
+            queue.append(cur.__cause__)
+        if cur.__context__ is not None:
+            queue.append(cur.__context__)
+    return chain
+
+
+def _is_public_api_stockout(exc: BaseException) -> bool:
+    """Return True if any exception in the chain represents a Public API gRPC code 8 (RESOURCE_EXHAUSTED) stock-out."""
+    for cur in _iter_exception_chain(exc):
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            hdrs = getattr(resp, "headers", None) or {}
+            for hk, hv in hdrs.items():
+                if str(hk).lower() == "x-colabhub-grpc-code" and str(hv).strip() == "8":
+                    return True
+            reason = str(getattr(resp, "reason", "") or "").upper()
+            if "RESOURCE_EXHAUSTED" in reason:
+                return True
+        body = str(getattr(cur, "response_body", "") or "")
+        if body:
+            if "RESOURCE_EXHAUSTED" in body.upper():
+                return True
+            if re.search(r'"code"\s*:\s*8\b', body) and ('"error"' in body or '"done"' in body):
+                return True
+        msg = str(cur or "").upper()
+        if "RESOURCE_EXHAUSTED" in msg or "X-COLABHUB-GRPC-CODE: 8" in msg:
+            return True
+    return False
+
+
 def _extract_retry_after_seconds(exc: Exception) -> Optional[int]:
-    resp = getattr(exc, "response", None)
-    if resp is not None:
-        hdrs = getattr(resp, "headers", None) or {}
-        ra = hdrs.get("Retry-After") or hdrs.get("retry-after")
-        if ra and str(ra).strip().isdigit():
-            return int(str(ra).strip())
-    msg = str(exc or "")
-    m = re.search(r"retry[- ]after[:=\s]+(\d+)", msg, flags=re.I)
-    if m:
-        return int(m.group(1))
+    chain = _iter_exception_chain(exc)
+    for cur in chain:
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            hdrs = getattr(resp, "headers", None) or {}
+            for hk, hv in hdrs.items():
+                if str(hk).lower() == "retry-after":
+                    val = str(hv).strip()
+                    if val.isdigit():
+                        return int(val)
+    for cur in chain:
+        msg = str(cur or "")
+        m = re.search(r"retry[- ]after[:=\s]+(\d+)", msg, flags=re.I)
+        if m:
+            return int(m.group(1))
     return None
 
 
 def _is_rate_limit_error(exc: Exception) -> bool:
-    resp = getattr(exc, "response", None)
-    if resp is not None and getattr(resp, "status_code", None) == 429:
-        return True
-    msg = str(exc or "").lower()
-    return "429" in msg or "rate limit" in msg or "too many requests" in msg
+    # Public API gRPC code 8 (RESOURCE_EXHAUSTED) indicates per-hardware stock-out, not an account-wide HTTP 429 ban.
+    if _is_public_api_stockout(exc):
+        return False
+    for cur in _iter_exception_chain(exc):
+        resp = getattr(cur, "response", None)
+        if resp is not None and getattr(resp, "status_code", None) == 429:
+            return True
+        msg = str(cur or "").lower()
+        if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+            return True
+    return False
 
 
 def _is_uncertain_network_error(exc: Exception) -> bool:
     """Return True if the error might have occurred AFTER Google created the runtime."""
-    if _is_rate_limit_error(exc):
+    if _is_rate_limit_error(exc) or _is_public_api_stockout(exc):
         return False
-    resp = getattr(exc, "response", None)
-    status = getattr(resp, "status_code", None) if resp is not None else None
-    if isinstance(status, int) and 400 <= status < 500:
-        return False
-    msg = str(exc or "").lower()
-    if any(k in msg for k in ("capacity", "quota", "unavailable", "ineligible", "too many assignments")):
-        return False
-    return any(
-        k in msg
-        for k in (
-            "timeout",
-            "timed out",
-            "connection",
-            "eof",
-            "reset",
-            "broken pipe",
-            "ssl",
-            "proxy",
-            "502",
-            "503",
-            "504",
-        )
-    ) or isinstance(exc, (TimeoutError, ConnectionError, OSError))
+    chain = _iter_exception_chain(exc)
+    for cur in chain:
+        resp = getattr(cur, "response", None)
+        status = getattr(resp, "status_code", None) if resp is not None else None
+        if isinstance(status, int) and 400 <= status < 500:
+            return False
+        msg = str(cur or "").lower()
+        if any(
+            k in msg
+            for k in (
+                "capacity",
+                "quota",
+                "unavailable",
+                "ineligible",
+                "too many assignments",
+                "resource_exhausted",
+            )
+        ):
+            return False
+    for cur in chain:
+        if isinstance(cur, (TimeoutError, ConnectionError, OSError)):
+            return True
+        msg = str(cur or "").lower()
+        if any(
+            k in msg
+            for k in (
+                "timeout",
+                "timed out",
+                "connection",
+                "eof",
+                "reset",
+                "broken pipe",
+                "ssl",
+                "proxy",
+                "502",
+                "503",
+                "504",
+            )
+        ):
+            return True
+    return False
 
 
 def compute_backoff_seconds(
@@ -641,6 +712,18 @@ class SniperQueueManager:
             hot_pool_on = bool(collect_preferences(load_settings()).get("hot_pool_focus", True))
             round_throttled: list[str] = []
             round_ineligible: list[str] = []
+            attempted_this_round = 0
+
+            with self._lock:
+                any_warm = any(
+                    int(
+                        self._card_miss_streak.get(
+                            f"{t['accelerator']}:{'hm' if t['high_mem'] else 'std'}", 0
+                        )
+                    )
+                    < COLD_STREAK_THRESHOLD
+                    for t in targets
+                )
 
             # Strict priority order: try highest-priority hardware across accounts before falling back
             for target in targets:
@@ -651,7 +734,11 @@ class SniperQueueManager:
                 with self._lock:
                     cur_streak = int(self._card_miss_streak.get(hw_key, 0))
                 if not should_probe_target_in_round(
-                    cur_streak, attempt_no, len(targets), hot_pool_focus=hot_pool_on
+                    cur_streak,
+                    attempt_no,
+                    len(targets),
+                    hot_pool_focus=hot_pool_on,
+                    any_warm_target=any_warm,
                 ):
                     round_throttled.append(hw_name)
                     continue
@@ -676,6 +763,7 @@ class SniperQueueManager:
                         pass
 
                     target_attempted = True
+                    attempted_this_round += 1
                     with self._lock:
                         if run_id != self._run_id:
                             return
@@ -754,6 +842,24 @@ class SniperQueueManager:
             with self._lock:
                 self._throttled_cards = round_throttled
                 self._ineligible_skipped = round_ineligible
+
+            if attempted_this_round == 0 and round_ineligible:
+                inelig_list = ", ".join(round_ineligible[:6])
+                err_summary = (
+                    f"目标规格全部无分配资格（Public API runtimespecs ineligible）：{inelig_list}。"
+                    "请检查套餐/配额、切换账号或更换目标硬件规格后重启抢卡。"
+                )
+                with self._lock:
+                    if run_id != self._run_id:
+                        return
+                    self._running = False
+                    self._next_attempt_at = ""
+                    self._backoff_seconds = 0
+                    self._last_error = err_summary[:260]
+                    self._status_text = f"已自动停止：目标规格均无分配资格（{inelig_list}）"
+                self._push_log(err_summary, "warn")
+                self._notify_fn("ColabHub 抢卡已停止（无规格资格）", err_summary[:180])
+                return
 
             err_summary = "; ".join(round_errors[:2]) or "未获得分配"
             with self._lock:
