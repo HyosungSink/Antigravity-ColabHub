@@ -1,0 +1,744 @@
+"""Detached cloud background jobs on Colab VMs + 0-LLM-Token progress/ETA/loss parser (P0-2).
+
+Solves the 180s synchronous execution limit for long training/inference runs:
+- Launches Python scripts or Bash commands detached via `start_new_session=True` under
+  `/tmp/colabhub_jobs/<job_id>/` on the Colab VM so jobs survive WebSocket drops, MCP
+  restarts, and Mac sleep.
+- Persists job metadata locally in `<data_dir>/detached_jobs.json`.
+- Pure-Python local telemetry parser extracts tqdm/Epoch/Step/custom progress, Auto-ETA
+  (synced back to VM `eta_until` so the Watchdog respects active training windows),
+  live Loss / Val-Loss / LR series for inline SVG curves, and highlighted error lines
+  with 0 LLM token overhead.
+"""
+
+from __future__ import annotations
+
+import base64
+import json
+import logging
+import re
+import threading
+import time
+import uuid
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from engine_utils import hardware_label, strip_ansi
+from keepalive import append_hub_log
+from settings import atomic_write_json, get_data_dir, normalize_account_id
+
+logger = logging.getLogger("colabhub.detached-jobs")
+
+MAX_PERSISTED_JOBS = 50
+MAX_LOSS_POINTS = 80
+MAX_ERROR_HIGHLIGHTS = 15
+
+# Regexes for 0-Token training telemetry extraction
+_TQDM_RE = re.compile(
+    r"(?P<pct>\d{1,3})%\|[^|]*\|\s*(?P<cur>\d+)\s*/\s*(?P<tot>\d+)"
+    r"(?:\s*\[(?P<elapsed>[0-9:]+)<(?P<eta>[0-9:?]+)(?:,\s*(?P<rate>[^\]]+))?\])?"
+)
+_EPOCH_RE = re.compile(
+    r"\b(?:epoch|ep)\s*[:=#\s]?\s*(?P<cur>\d+)\s*(?:/|of)\s*(?P<tot>\d+)\b",
+    flags=re.I,
+)
+_STEP_RE = re.compile(
+    r"\b(?:step|iter|iteration|batch)\s*[:=#\s]?\s*(?P<cur>\d+)\s*(?:/|of)\s*(?P<tot>\d+)\b",
+    flags=re.I,
+)
+_CUSTOM_PCT_RE = re.compile(
+    r"\b(?:COLABHUB_PROGRESS|PROGRESS)\s*[:=]\s*(?P<pct>\d+(?:\.\d+)?)\s*%?\b",
+    flags=re.I,
+)
+_CUSTOM_FRAC_RE = re.compile(
+    r"\b(?:COLABHUB_PROGRESS|PROGRESS)\s*[:=]\s*(?P<cur>\d+)\s*/\s*(?P<tot>\d+)\b",
+    flags=re.I,
+)
+_FLOAT_PAT = r"[-+]?(?:\d+\.\d+|\d+)(?:[eE][-+]?\d+)?"
+_TRAIN_LOSS_RE = re.compile(
+    rf"(?:['\"]?(?:train_loss|training_loss|loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    flags=re.I,
+)
+_VAL_LOSS_RE = re.compile(
+    rf"(?:['\"]?(?:val_loss|eval_loss|valid_loss|validation_loss)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    flags=re.I,
+)
+_LR_RE = re.compile(
+    rf"(?:['\"]?(?:learning_rate|lr)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    flags=re.I,
+)
+_ACC_RE = re.compile(
+    rf"(?:['\"]?(?:val_acc|eval_acc|accuracy|acc)['\"]?\s*[:=]\s*)(?P<val>{_FLOAT_PAT})",
+    flags=re.I,
+)
+_STEP_NUM_RE = re.compile(r"\b(?:step|iter|epoch)\s*[:=#\s]?\s*(\d+)\b", flags=re.I)
+_ERROR_LINE_RE = re.compile(
+    r"(?:Traceback \(most recent call last\):|"
+    r"CUDA out of memory|OutOfMemoryError|"
+    r"\b(?:RuntimeError|ValueError|TypeError|KeyError|IndexError|ImportError|"
+    r"ModuleNotFoundError|FileNotFoundError|AssertionError|OSError|PermissionError|"
+    r"ZeroDivisionError|MemoryError|SyntaxError)\s*:|"
+    r"\b(?:ERROR|CRITICAL|FATAL)\b|Segmentation fault|\bKilled\b)",
+    flags=re.I,
+)
+
+
+def _parse_hms_seconds(raw: str) -> Optional[int]:
+    cleaned = (raw or "").strip()
+    if not cleaned or "?" in cleaned:
+        return None
+    parts = cleaned.split(":")
+    try:
+        nums = [int(p) for p in parts]
+    except ValueError:
+        return None
+    if len(nums) == 2:
+        return nums[0] * 60 + nums[1]
+    if len(nums) == 3:
+        return nums[0] * 3600 + nums[1] * 60 + nums[2]
+    return None
+
+
+def format_duration_short(seconds: Optional[int]) -> str:
+    if seconds is None or seconds < 0:
+        return ""
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    if h > 0:
+        return f"{h}h{m:02d}m"
+    if m > 0:
+        return f"{m}m{sec:02d}s"
+    return f"{sec}s"
+
+
+def _downsample_series(series: list[dict[str, Any]], max_points: int = MAX_LOSS_POINTS) -> list[dict[str, Any]]:
+    if len(series) <= max_points:
+        return series
+    stride = (len(series) - 1) / float(max_points - 1)
+    picked = [series[int(round(i * stride))] for i in range(max_points - 1)]
+    picked.append(series[-1])
+    return picked
+
+
+def parse_training_telemetry(
+    log_text: str,
+    *,
+    started_epoch: Optional[float] = None,
+    now_epoch: Optional[float] = None,
+    line_offset: int = 0,
+) -> dict[str, Any]:
+    """Zero-LLM-Token parser extracting progress, Auto-ETA, loss curve series, and error highlights."""
+    now = now_epoch if now_epoch is not None else time.time()
+    clean = strip_ansi(log_text or "")
+    # Split tqdm carriage returns so inline progress updates become inspectable frames
+    raw_lines = clean.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+
+    progress_pct: Optional[float] = None
+    progress_cur: Optional[int] = None
+    progress_tot: Optional[int] = None
+    progress_unit = ""
+    rate_text = ""
+    native_eta_sec: Optional[int] = None
+
+    loss_series: list[dict[str, Any]] = []
+    latest_metrics: dict[str, float] = {}
+    error_lines: list[dict[str, Any]] = []
+    seen_err_texts: set[str] = set()
+    auto_step = 0
+
+    for idx, line in enumerate(raw_lines):
+        stripped = line.strip()
+        if not stripped:
+            continue
+        lineno = line_offset + idx + 1
+
+        # 1. Progress signals (tqdm > custom > step > epoch)
+        m_tqdm = _TQDM_RE.search(stripped)
+        if m_tqdm:
+            cur = int(m_tqdm.group("cur"))
+            tot = int(m_tqdm.group("tot"))
+            pct = float(m_tqdm.group("pct"))
+            if tot > 0:
+                pct = round(min(100.0, max(0.0, (cur / tot) * 100.0)), 1)
+            progress_pct = pct
+            progress_cur = cur
+            progress_tot = tot
+            progress_unit = "step"
+            rate_text = (m_tqdm.group("rate") or "").strip()
+            eta_parsed = _parse_hms_seconds(m_tqdm.group("eta") or "")
+            if eta_parsed is not None:
+                native_eta_sec = eta_parsed
+        else:
+            m_cf = _CUSTOM_FRAC_RE.search(stripped)
+            m_cp = _CUSTOM_PCT_RE.search(stripped)
+            m_st = _STEP_RE.search(stripped)
+            m_ep = _EPOCH_RE.search(stripped)
+            if m_cf:
+                cur, tot = int(m_cf.group("cur")), int(m_cf.group("tot"))
+                if tot > 0:
+                    progress_cur, progress_tot = cur, tot
+                    progress_pct = round(min(100.0, (cur / tot) * 100.0), 1)
+                    progress_unit = "progress"
+            elif m_cp:
+                progress_pct = round(min(100.0, max(0.0, float(m_cp.group("pct")))), 1)
+                progress_unit = "progress"
+            elif m_st:
+                cur, tot = int(m_st.group("cur")), int(m_st.group("tot"))
+                if tot > 0 and cur <= tot:
+                    progress_cur, progress_tot = cur, tot
+                    progress_pct = round((cur / tot) * 100.0, 1)
+                    progress_unit = "step"
+            elif m_ep:
+                cur, tot = int(m_ep.group("cur")), int(m_ep.group("tot"))
+                if tot > 0 and cur <= tot:
+                    progress_cur, progress_tot = cur, tot
+                    progress_pct = round((cur / tot) * 100.0, 1)
+                    progress_unit = "epoch"
+
+        # 2. Loss / Val-Loss / LR / Accuracy metrics
+        m_vl = _VAL_LOSS_RE.search(stripped)
+        # Avoid matching val_loss as train_loss by stripping val_loss match before checking train_loss
+        line_for_tl = _VAL_LOSS_RE.sub("", stripped) if m_vl else stripped
+        m_tl = _TRAIN_LOSS_RE.search(line_for_tl)
+        m_lr = _LR_RE.search(stripped)
+        m_acc = _ACC_RE.search(stripped)
+
+        point: dict[str, Any] = {}
+        if m_tl:
+            try:
+                v = float(m_tl.group("val"))
+                if 0.0 <= v < 1e7:
+                    point["loss"] = round(v, 5)
+                    latest_metrics["loss"] = round(v, 5)
+            except ValueError:
+                pass
+        if m_vl:
+            try:
+                v = float(m_vl.group("val"))
+                if 0.0 <= v < 1e7:
+                    point["val_loss"] = round(v, 5)
+                    latest_metrics["val_loss"] = round(v, 5)
+            except ValueError:
+                pass
+        if m_lr:
+            try:
+                latest_metrics["lr"] = float(m_lr.group("val"))
+            except ValueError:
+                pass
+        if m_acc:
+            try:
+                latest_metrics["acc"] = round(float(m_acc.group("val")), 5)
+            except ValueError:
+                pass
+
+        if point:
+            auto_step += 1
+            m_snum = _STEP_NUM_RE.search(stripped)
+            step_val = int(m_snum.group(1)) if m_snum else (progress_cur or auto_step)
+            point["step"] = step_val
+            loss_series.append(point)
+
+        # 3. Error / Traceback line highlighting
+        if _ERROR_LINE_RE.search(stripped):
+            snippet = stripped[:220]
+            if snippet not in seen_err_texts and len(error_lines) < MAX_ERROR_HIGHLIGHTS:
+                seen_err_texts.add(snippet)
+                error_lines.append({"line": lineno, "text": snippet})
+
+    # Compute Auto-ETA (prefer native tqdm ETA; fall back to elapsed-rate extrapolation)
+    eta_seconds = native_eta_sec
+    if (
+        eta_seconds is None
+        and progress_pct is not None
+        and 0.5 <= progress_pct < 100.0
+        and started_epoch is not None
+        and now > started_epoch
+    ):
+        elapsed = now - started_epoch
+        eta_seconds = max(1, int(elapsed * (100.0 - progress_pct) / progress_pct))
+
+    eta_until_epoch = (now + eta_seconds) if (eta_seconds is not None and eta_seconds > 0) else None
+    eta_iso = (
+        datetime.fromtimestamp(eta_until_epoch, tz=timezone.utc).isoformat()
+        if eta_until_epoch
+        else ""
+    )
+
+    return {
+        "progress_pct": progress_pct,
+        "current": progress_cur,
+        "total": progress_tot,
+        "unit": progress_unit,
+        "rate": rate_text,
+        "eta_seconds": eta_seconds,
+        "eta_human": format_duration_short(eta_seconds),
+        "eta_iso": eta_iso,
+        "eta_until_epoch": eta_until_epoch,
+        "latest_metrics": latest_metrics,
+        "loss_series": _downsample_series(loss_series),
+        "loss_points_total": len(loss_series),
+        "error_lines": error_lines,
+    }
+
+
+# Detached cloud runner wrapper written into /tmp/colabhub_jobs/<job_id>/runner.py
+_VM_JOB_RUNNER_SCRIPT = r'''#!/usr/bin/env python3
+import json, os, signal, subprocess, sys, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+job_dir = Path(sys.argv[1])
+kind = sys.argv[2]
+auto_stop = sys.argv[3] == "1"
+payload = job_dir / ("payload.py" if kind == "python" else "payload.sh")
+log_path = job_dir / "output.log"
+pid_path = job_dir / "pid"
+exit_path = job_dir / "exit_code"
+done_path = job_dir / "finished_at"
+
+pid_path.write_text(str(os.getpid()), encoding="utf-8")
+env = dict(os.environ)
+env["PYTHONUNBUFFERED"] = "1"
+env["TQDM_MININTERVAL"] = env.get("TQDM_MININTERVAL", "1.0")
+cmd = [sys.executable, "-u", str(payload)] if kind == "python" else ["/bin/bash", str(payload)]
+
+rc = 1
+with open(log_path, "ab", buffering=0) as log_fh:
+    proc = subprocess.Popen(
+        cmd,
+        cwd="/content" if os.path.isdir("/content") else None,
+        stdin=subprocess.DEVNULL,
+        stdout=log_fh,
+        stderr=subprocess.STDOUT,
+        env=env,
+    )
+    def _fwd(signum, _frame):
+        try:
+            proc.terminate()
+        except Exception:
+            pass
+    signal.signal(signal.SIGTERM, _fwd)
+    rc = proc.wait()
+
+exit_path.write_text(str(rc), encoding="utf-8")
+done_path.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+
+if auto_stop:
+    try:
+        subprocess.run(
+            [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
+            timeout=15,
+            check=False,
+        )
+    except Exception:
+        pass
+'''
+
+
+def _build_start_job_code(
+    job_id: str,
+    kind: str,
+    payload_text: str,
+    auto_stop_on_complete: bool,
+) -> str:
+    runner_b64 = base64.b64encode(_VM_JOB_RUNNER_SCRIPT.encode("utf-8")).decode("ascii")
+    payload_b64 = base64.b64encode(payload_text.encode("utf-8")).decode("ascii")
+    auto_flag = "1" if auto_stop_on_complete else "0"
+    return f"""
+import base64, json, os, subprocess, sys
+from pathlib import Path
+
+_jdir = Path("/tmp/colabhub_jobs/{job_id}")
+_jdir.mkdir(parents=True, exist_ok=True)
+_runner = _jdir / "runner.py"
+_runner.write_bytes(base64.b64decode("{runner_b64}"))
+_pname = "payload.py" if "{kind}" == "python" else "payload.sh"
+(_jdir / _pname).write_bytes(base64.b64decode("{payload_b64}"))
+(_jdir / "output.log").touch()
+
+_proc = subprocess.Popen(
+    [sys.executable, str(_runner), str(_jdir), "{kind}", "{auto_flag}"],
+    stdin=subprocess.DEVNULL,
+    stdout=subprocess.DEVNULL,
+    stderr=subprocess.DEVNULL,
+    start_new_session=True,
+    close_fds=True,
+)
+(_jdir / "pid").write_text(str(_proc.pid), encoding="utf-8")
+print("__COLABHUB_JOB_START__=" + json.dumps({{"job_id": "{job_id}", "pid": _proc.pid, "log_path": str(_jdir / "output.log")}}))
+"""
+
+
+def _build_poll_job_code(
+    job_id: str,
+    tail_lines: int = 120,
+    offset_bytes: int = 0,
+    max_bytes: int = 131072,
+    eta_until_epoch: Optional[float] = None,
+) -> str:
+    eta_str = f"{eta_until_epoch:.1f}" if eta_until_epoch else ""
+    return f"""
+import base64, json, os
+from pathlib import Path
+
+_jdir = Path("/tmp/colabhub_jobs/{job_id}")
+_exists = _jdir.is_dir()
+_pid = None
+_alive = False
+_exit_code = None
+_finished_at = ""
+_log_bytes = b""
+_total_size = 0
+_line_offset = 0
+
+if _exists:
+    _pf = _jdir / "pid"
+    if _pf.is_file():
+        try:
+            _pid = int(_pf.read_text(encoding="utf-8").strip())
+            os.kill(_pid, 0)
+            _alive = True
+        except Exception:
+            _alive = False
+    _ef = _jdir / "exit_code"
+    if _ef.is_file():
+        try:
+            _exit_code = int(_ef.read_text(encoding="utf-8").strip())
+            _alive = False
+        except Exception:
+            pass
+    _df = _jdir / "finished_at"
+    if _df.is_file():
+        _finished_at = _df.read_text(encoding="utf-8").strip()
+    if "{eta_str}":
+        try:
+            (_jdir / "eta_until").write_text("{eta_str}", encoding="utf-8")
+        except Exception:
+            pass
+    _lf = _jdir / "output.log"
+    if _lf.is_file():
+        _total_size = _lf.stat().st_size
+        _off = int({int(offset_bytes)})
+        _maxb = int({int(max_bytes)})
+        _tail = int({int(tail_lines)})
+        with open(_lf, "rb") as _fh:
+            if _off > 0:
+                _fh.seek(min(_off, _total_size))
+                _log_bytes = _fh.read(_maxb)
+            else:
+                if _total_size > _maxb:
+                    _fh.seek(_total_size - _maxb)
+                _chunk = _fh.read(_maxb)
+                _lines = _chunk.splitlines(keepends=True)
+                if _tail > 0 and len(_lines) > _tail:
+                    _line_offset = len(_lines) - _tail
+                    _log_bytes = b"".join(_lines[-_tail:])
+                else:
+                    _log_bytes = _chunk
+
+print("__COLABHUB_JOB_POLL__=" + json.dumps({{
+    "exists": _exists,
+    "pid": _pid,
+    "alive": _alive,
+    "exit_code": _exit_code,
+    "finished_at": _finished_at,
+    "total_size": _total_size,
+    "line_offset": _line_offset,
+    "log_b64": base64.b64encode(_log_bytes).decode("ascii"),
+}}))
+"""
+
+
+def _build_stop_job_code(job_id: str) -> str:
+    return f"""
+import json, os, signal, time
+from datetime import datetime, timezone
+from pathlib import Path
+
+_jdir = Path("/tmp/colabhub_jobs/{job_id}")
+_killed = False
+_pid = None
+if _jdir.is_dir():
+    _pf = _jdir / "pid"
+    if _pf.is_file():
+        try:
+            _pid = int(_pf.read_text(encoding="utf-8").strip())
+            try:
+                os.killpg(_pid, signal.SIGTERM)
+            except Exception:
+                os.kill(_pid, signal.SIGTERM)
+            time.sleep(1.5)
+            try:
+                os.kill(_pid, 0)
+                try:
+                    os.killpg(_pid, signal.SIGKILL)
+                except Exception:
+                    os.kill(_pid, signal.SIGKILL)
+            except Exception:
+                pass
+            _killed = True
+        except Exception:
+            pass
+    if not (_jdir / "exit_code").is_file():
+        (_jdir / "exit_code").write_text("-15", encoding="utf-8")
+        (_jdir / "finished_at").write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
+print("__COLABHUB_JOB_STOP__=" + json.dumps({{"job_id": "{job_id}", "pid": _pid, "killed": _killed}}))
+"""
+
+
+class DetachedJobManager:
+    """Manages detached cloud jobs across Colab VMs with persistent metadata & 0-Token telemetry."""
+
+    def __init__(self, engine: Any) -> None:
+        self._engine = engine
+        self._lock = threading.RLock()
+
+    def _registry_path(self) -> Path:
+        return get_data_dir() / "detached_jobs.json"
+
+    def _load_registry(self) -> list[dict[str, Any]]:
+        path = self._registry_path()
+        if not path.is_file():
+            return []
+        try:
+            raw = json.loads(path.read_text(encoding="utf-8"))
+            return raw if isinstance(raw, list) else []
+        except Exception:
+            return []
+
+    def _save_registry(self, items: list[dict[str, Any]]) -> None:
+        atomic_write_json(self._registry_path(), items[:MAX_PERSISTED_JOBS])
+
+    def _upsert_job(self, entry: dict[str, Any]) -> None:
+        with self._lock:
+            items = self._load_registry()
+            items = [it for it in items if it.get("job_id") != entry.get("job_id")]
+            items.insert(0, entry)
+            self._save_registry(items)
+
+    def _find_job(self, job_id: str) -> Optional[dict[str, Any]]:
+        jid = (job_id or "").strip()
+        if not jid:
+            return None
+        with self._lock:
+            for it in self._load_registry():
+                if it.get("job_id") == jid:
+                    return dict(it)
+        return None
+
+    def start_job(
+        self,
+        *,
+        code: str = "",
+        command: str = "",
+        file_path: str = "",
+        label: str = "",
+        session: str = "",
+        accelerator: str = "",
+        high_mem: bool = False,
+        auto_create: bool = True,
+        auto_stop_on_complete: bool = False,
+        account: str = "",
+    ) -> dict[str, Any]:
+        """Launch a detached Python or Bash background job on a Colab VM (returns immediately)."""
+        payload_text = ""
+        kind = "python"
+        derived_label = (label or "").strip()
+
+        if (file_path or "").strip():
+            fp = Path(file_path).expanduser().resolve()
+            if not fp.is_file():
+                raise FileNotFoundError(f"本地脚本文件不存在：{file_path}")
+            payload_text = fp.read_text(encoding="utf-8")
+            kind = "bash" if fp.suffix.lower() == ".sh" else "python"
+            derived_label = derived_label or fp.name
+        elif (command or "").strip():
+            payload_text = command
+            kind = "bash"
+            derived_label = derived_label or command.strip().splitlines()[0][:60]
+        elif (code or "").strip():
+            payload_text = code
+            kind = "python"
+            derived_label = derived_label or code.strip().splitlines()[0][:60]
+        else:
+            raise ValueError("请提供 code（Python代码）、command（Shell命令）或 file_path（本地脚本路径）")
+
+        s, auto_created = self._engine.resolve_or_create_session(
+            session=session,
+            accelerator=accelerator,
+            high_mem=high_mem,
+            auto_create=auto_create,
+            account=account,
+        )
+        job_id = f"job-{uuid.uuid4().hex[:8]}"
+        start_code = _build_start_job_code(job_id, kind, payload_text, auto_stop_on_complete)
+        outs = self._engine._execute_on_session(
+            s, start_code, label=f"start-{job_id}", timeout=45.0, account=account
+        )
+        text = "".join(
+            str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+        )
+        m = re.search(r"__COLABHUB_JOB_START__=(\{.*\})", text)
+        if not m:
+            raise RuntimeError(f"云端启动后台任务失败：{text[:300]}")
+        vm_meta = json.loads(m.group(1))
+
+        now_epoch = time.time()
+        entry = {
+            "job_id": job_id,
+            "label": derived_label or job_id,
+            "kind": kind,
+            "session": s.name,
+            "endpoint": s.endpoint,
+            "account_id": normalize_account_id(account),
+            "hardware": hardware_label(s.accelerator),
+            "pid": vm_meta.get("pid"),
+            "log_path": vm_meta.get("log_path", f"/tmp/colabhub_jobs/{job_id}/output.log"),
+            "status": "running",
+            "exit_code": None,
+            "auto_stop_on_complete": bool(auto_stop_on_complete),
+            "auto_created": auto_created,
+            "started_at": datetime.fromtimestamp(now_epoch, tz=timezone.utc).isoformat(),
+            "started_epoch": now_epoch,
+            "finished_at": "",
+            "telemetry": None,
+        }
+        self._upsert_job(entry)
+        append_hub_log(
+            "info",
+            "detached-job",
+            f"started {job_id} ({kind}) on {s.name}/{entry['hardware']} pid={entry['pid']}",
+        )
+        return {"ok": True, **entry}
+
+    def get_job_logs(
+        self,
+        job_id: str,
+        *,
+        tail_lines: int = 120,
+        offset_bytes: int = 0,
+        account: str = "",
+    ) -> dict[str, Any]:
+        """Poll detached job status, tail/offset logs, and run 0-Token telemetry parsing."""
+        rec = self._find_job(job_id)
+        if rec is None:
+            raise ValueError(f"未找到后台任务 '{job_id}'")
+
+        acct = (account or rec.get("account_id") or "").strip()
+        try:
+            s, _ = self._engine.resolve_or_create_session(
+                session=rec.get("session") or rec.get("endpoint") or "",
+                auto_create=False,
+                account=acct,
+            )
+        except Exception as exc:
+            # VM may have been stopped/terminated
+            rec["status"] = rec.get("status") if rec.get("status") in ("succeeded", "failed", "stopped") else "vm_gone"
+            self._upsert_job(rec)
+            return {
+                "ok": False,
+                "error": f"实例已停止或不可达：{exc}",
+                **rec,
+                "log_text": "",
+            }
+
+        prev_eta = ((rec.get("telemetry") or {}).get("eta_until_epoch"))
+        poll_code = _build_poll_job_code(
+            job_id,
+            tail_lines=max(1, min(1000, int(tail_lines or 120))),
+            offset_bytes=max(0, int(offset_bytes or 0)),
+            eta_until_epoch=prev_eta if isinstance(prev_eta, (int, float)) else None,
+        )
+        outs = self._engine._execute_on_session(
+            s, poll_code, label=f"poll-{job_id}", timeout=30.0, account=acct
+        )
+        text = "".join(
+            str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+        )
+        m = re.search(r"__COLABHUB_JOB_POLL__=(\{.*\})", text)
+        if not m:
+            raise RuntimeError(f"读取云端任务日志失败：{text[:300]}")
+        vm_data = json.loads(m.group(1))
+
+        raw_log = base64.b64decode(vm_data.get("log_b64") or "").decode("utf-8", errors="replace")
+        exit_code = vm_data.get("exit_code")
+        alive = bool(vm_data.get("alive"))
+        if not vm_data.get("exists"):
+            status = "missing"
+        elif alive:
+            status = "running"
+        elif exit_code == 0:
+            status = "succeeded"
+        elif exit_code == -15:
+            status = "stopped"
+        elif exit_code is not None:
+            status = "failed"
+        else:
+            status = "stopped"
+
+        telemetry = parse_training_telemetry(
+            raw_log,
+            started_epoch=rec.get("started_epoch"),
+            line_offset=int(vm_data.get("line_offset") or 0),
+        )
+
+        # If we freshly estimated an ETA while still running, push eta_until to VM watchdog on next tick
+        rec["status"] = status
+        rec["exit_code"] = exit_code
+        rec["pid"] = vm_data.get("pid") or rec.get("pid")
+        rec["finished_at"] = vm_data.get("finished_at") or rec.get("finished_at") or ""
+        rec["total_bytes"] = int(vm_data.get("total_size") or 0)
+        rec["telemetry"] = telemetry
+        rec["updated_at"] = datetime.now(timezone.utc).isoformat()
+        self._upsert_job(rec)
+
+        return {
+            "ok": True,
+            **rec,
+            "log_text": strip_ansi(raw_log),
+            "next_offset_bytes": int(vm_data.get("total_size") or 0),
+        }
+
+    def stop_job(self, job_id: str, *, account: str = "") -> dict[str, Any]:
+        """Gracefully terminate (SIGTERM -> SIGKILL) a detached cloud job process group."""
+        rec = self._find_job(job_id)
+        if rec is None:
+            raise ValueError(f"未找到后台任务 '{job_id}'")
+        acct = (account or rec.get("account_id") or "").strip()
+        s, _ = self._engine.resolve_or_create_session(
+            session=rec.get("session") or rec.get("endpoint") or "",
+            auto_create=False,
+            account=acct,
+        )
+        outs = self._engine._execute_on_session(
+            s, _build_stop_job_code(job_id), label=f"stop-{job_id}", timeout=30.0, account=acct
+        )
+        text = "".join(
+            str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
+        )
+        rec["status"] = "stopped"
+        rec["exit_code"] = -15
+        rec["finished_at"] = datetime.now(timezone.utc).isoformat()
+        self._upsert_job(rec)
+        append_hub_log("info", "detached-job", f"stopped {job_id} on {s.name}")
+        return {"ok": True, **rec, "raw": text[:200]}
+
+    def list_jobs(
+        self, *, session: str = "", account: str = "", limit: int = 20
+    ) -> list[dict[str, Any]]:
+        with self._lock:
+            items = self._load_registry()
+        sess_f = (session or "").strip().lower()
+        acct_f = normalize_account_id(account)
+        out = []
+        for it in items:
+            if sess_f and str(it.get("session") or "").lower() != sess_f and str(it.get("endpoint") or "").lower() != sess_f:
+                continue
+            if acct_f and normalize_account_id(it.get("account_id")) not in ("", acct_f):
+                continue
+            out.append(it)
+            if len(out) >= limit:
+                break
+        return out
