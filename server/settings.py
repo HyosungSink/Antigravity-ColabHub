@@ -45,6 +45,11 @@ MAX_SNIPER_INTERVAL_SEC = 300
 DEFAULT_PROXY_BYPASS = "localhost,127.0.0.1,::1"
 DEFAULT_KEEP_DEST_DIR = "/content/drive/MyDrive/colabhub_keep"
 MAX_COST_LIMIT_CU = 100000.0
+ALLOWED_API_BACKENDS = ("auto", "public", "tunnel")
+ALLOWED_UI_LOCALES = ("zh", "en")
+DEFAULT_RSYNC_THRESHOLD_MB = 16
+DEFAULT_QUIET_HOURS_START = "02:00"
+DEFAULT_QUIET_HOURS_END = "07:00"
 
 ACCOUNT_SCOPED_KEYS = (
     "billing_day",
@@ -58,6 +63,10 @@ ACCOUNT_SCOPED_KEYS = (
     "runtime_specs_cache",
     "balance_floor_cu",
     "observed_rates",
+    "quota_project_id",
+    "colab_api_enabled",
+    "runtime_names_map",
+    "runtime_specs_catalog",
 )
 
 
@@ -497,6 +506,26 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
 
     proxy_cfg = collect_proxy_config(settings)
 
+    raw_backend = str(settings.get("api_backend") or "auto").strip().lower()
+    api_backend = raw_backend if raw_backend in ALLOWED_API_BACKENDS else "auto"
+
+    raw_locale = str(settings.get("ui_locale") or "zh").strip().lower()
+    ui_locale = raw_locale if raw_locale in ALLOWED_UI_LOCALES else "zh"
+
+    raw_rsync_mb = settings.get("rsync_threshold_mb")
+    rsync_threshold_mb = (
+        int(raw_rsync_mb)
+        if isinstance(raw_rsync_mb, (int, float)) and 1 <= int(raw_rsync_mb) <= 1024
+        else DEFAULT_RSYNC_THRESHOLD_MB
+    )
+
+    quiet_start = str(settings.get("quiet_hours_start") or DEFAULT_QUIET_HOURS_START).strip()
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", quiet_start):
+        quiet_start = DEFAULT_QUIET_HOURS_START
+    quiet_end = str(settings.get("quiet_hours_end") or DEFAULT_QUIET_HOURS_END).strip()
+    if not re.fullmatch(r"(?:[01]\d|2[0-3]):[0-5]\d", quiet_end):
+        quiet_end = DEFAULT_QUIET_HOURS_END
+
     return {
         "poll_interval_seconds": poll_sec,
         "default_accelerator": default_accel,
@@ -515,8 +544,86 @@ def collect_preferences(settings: dict[str, Any]) -> dict[str, Any]:
         "sniper_interval_sec": sniper_interval_sec,
         "sniper_accelerator": str(settings.get("sniper_accelerator") or "L4").strip().upper() or "L4",
         "sniper_high_mem": bool(settings.get("sniper_high_mem", False)),
+        "hot_pool_focus": bool(settings.get("hot_pool_focus", True)),
+        "api_backend": api_backend,
+        "ui_locale": ui_locale,
+        "rsync_threshold_mb": rsync_threshold_mb,
+        "quiet_hours_enabled": bool(settings.get("quiet_hours_enabled", False)),
+        "quiet_hours_start": quiet_start,
+        "quiet_hours_end": quiet_end,
         **proxy_cfg,
     }
+
+
+def record_runtime_name(
+    endpoint: str, runtime_name: str, account_id: Optional[str] = None
+) -> None:
+    """Persist endpoint <-> Public API runtime_name (`runtimes/<id>`) dual-key mapping."""
+    ep = (endpoint or "").strip()
+    rn = (runtime_name or "").strip().lstrip("/")
+    if not ep or not rn:
+        return
+    if not rn.startswith("runtimes/"):
+        rn = f"runtimes/{rn}"
+    try:
+        def _mut(s: dict[str, Any]) -> None:
+            bucket = get_mutable_account_bucket(s, account_id)
+            rmap = dict(bucket.get("runtime_names_map") or {})
+            if rmap.get(ep) == rn:
+                return
+            rmap[ep] = rn
+            if len(rmap) > 64:
+                for old_k in list(rmap.keys())[:-48]:
+                    rmap.pop(old_k, None)
+            bucket["runtime_names_map"] = rmap
+
+        update_settings(_mut)
+    except Exception as exc:
+        logger.debug("Failed recording runtime_name mapping %s -> %s: %s", ep, rn, exc)
+
+
+def lookup_runtime_name(
+    endpoint: str, account_id: Optional[str] = None
+) -> Optional[str]:
+    """Look up persisted Public API runtime_name (`runtimes/<id>`) for an endpoint."""
+    ep = (endpoint or "").strip()
+    if not ep:
+        return None
+    if ep.startswith("runtimes/"):
+        return ep
+    try:
+        bucket = get_account_settings(load_settings(), account_id)
+        rmap = bucket.get("runtime_names_map")
+        if isinstance(rmap, dict):
+            val = rmap.get(ep)
+            if isinstance(val, str) and val.strip():
+                clean = val.strip().lstrip("/")
+                return clean if clean.startswith("runtimes/") else f"runtimes/{clean}"
+    except Exception:
+        pass
+    return None
+
+
+def prune_runtime_name_map(
+    active_endpoints: set[str], account_id: Optional[str] = None
+) -> None:
+    """Prune stale endpoint -> runtime_name entries that are no longer active."""
+    try:
+        cur = get_account_settings(load_settings(), account_id).get("runtime_names_map")
+        if not isinstance(cur, dict) or not any(ep not in active_endpoints for ep in cur):
+            return
+
+        def _mut(s: dict[str, Any]) -> None:
+            bucket = get_mutable_account_bucket(s, account_id)
+            rmap = bucket.get("runtime_names_map")
+            if isinstance(rmap, dict):
+                bucket["runtime_names_map"] = {
+                    ep: rn for ep, rn in rmap.items() if ep in active_endpoints
+                }
+
+        update_settings(_mut)
+    except Exception:
+        pass
 
 
 def get_console_history(settings: dict[str, Any]) -> list[dict[str, Any]]:

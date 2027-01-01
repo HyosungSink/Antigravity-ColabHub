@@ -39,10 +39,13 @@ from engine_utils import (
     resolve_hardware,
 )
 from proxy_tunnel import sync_process_proxy_env
+from public_api import proxy_info_from_connection
 from secrets_vault import merge_vault_env
 from settings import (
     get_account_settings,
     get_mutable_account_bucket,
+    lookup_runtime_name,
+    record_runtime_name,
     resolve_account_id,
     update_settings,
 )
@@ -408,16 +411,21 @@ class RuntimeManagerMixin:
             url = adopted_from_reconcile.runtime_proxy_info.url
             endpoint = adopted_from_reconcile.endpoint
             expires_at = adopted_from_reconcile.runtime_proxy_info.expires_at()
+            rn = getattr(adopted_from_reconcile, "runtime_name", "") or ""
         elif isinstance(res, PostAssignmentResponse):
             token = res.runtime_proxy_info.token
             url = res.runtime_proxy_info.url
             endpoint = res.endpoint
             expires_at = res.runtime_proxy_info.expires_at()
+            rn = getattr(res, "runtime_name", "") or ""
         else:
             token = res.runtime_proxy_info.token if hasattr(res, "runtime_proxy_info") else ""
             url = res.runtime_proxy_info.url if hasattr(res, "runtime_proxy_info") else ""
             endpoint = res.endpoint
             expires_at = res.runtime_proxy_info.expires_at() if hasattr(res, "runtime_proxy_info") else None
+            rn = getattr(res, "runtime_name", "") or ""
+        if endpoint and rn:
+            record_runtime_name(endpoint, str(rn), account_id=aid)
 
         store = self._state_store(aid)
         existing_same_name = store.get(session_name)
@@ -671,6 +679,17 @@ class RuntimeManagerMixin:
         aid = self._resolve_account_scope(account)
         store = self._state_store(aid)
         client, _ = self._require_client(account=account)
+        # Fast-path token refresh via Public API GET /v1beta/runtimes/{id} when dual-key runtime_name is known.
+        if hasattr(client, "should_use_public_api") and client.should_use_public_api() and hasattr(client, "get_runtime"):
+            rn = lookup_runtime_name(s.endpoint, account_id=aid)
+            if rn:
+                try:
+                    rt_info = client.get_runtime(rn)
+                    apply_proxy_info(s, proxy_info_from_connection(rt_info.connection_info))
+                    store.add(s)
+                    return s
+                except Exception as exc:
+                    logger.debug("Public API get_runtime(%s) refresh fallback to list_assignments: %s", rn, exc)
         assignments = client.list_assignments()
         by_endpoint = {a.endpoint: a for a in assignments}
         if s.endpoint not in by_endpoint:
@@ -760,6 +779,10 @@ class RuntimeManagerMixin:
                 if isinstance(cache, dict) and endpoint in cache:
                     del cache[endpoint]
                     bucket["runtime_specs_cache"] = cache
+                rmap = bucket.get("runtime_names_map")
+                if isinstance(rmap, dict) and endpoint in rmap:
+                    del rmap[endpoint]
+                    bucket["runtime_names_map"] = rmap
 
             update_settings(_prune_spec)
         except Exception:

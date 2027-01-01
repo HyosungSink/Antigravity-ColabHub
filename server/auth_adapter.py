@@ -46,6 +46,7 @@ from colab_cli.client import (
 from colab_cli.state import StateStore
 
 from proxy_tunnel import get_requests_proxies, resolve_effective_proxy, sync_process_proxy_env
+from public_api import DualEngineClient
 from settings import (
     MAX_ACCOUNT_LABEL_LEN,
     account_sessions_path,
@@ -591,7 +592,9 @@ def list_assignments_with_retry(
                 fresh_sess = _get_or_create_session(
                     creds, account_id=account_id, force_new=True
                 )
-                cur_client = Client(Prod(), fresh_sess)
+                cur_client = DualEngineClient(
+                    Prod(), fresh_sess, creds=creds, account_id=account_id
+                )
             elif account_id:
                 invalidate_session_pool(account_id)
         finally:
@@ -603,11 +606,20 @@ def list_assignments_with_retry(
 
 
 def create_colab_client(
-    creds: Credentials, account_id: Optional[str] = None
-) -> tuple[AuthorizedSession, Client]:
+    creds: Credentials,
+    account_id: Optional[str] = None,
+    *,
+    api_backend: Optional[str] = None,
+) -> tuple[AuthorizedSession, DualEngineClient]:
     sync_process_proxy_env()
     session = _get_or_create_session(creds, account_id=account_id)
-    return session, Client(Prod(), session)
+    return session, DualEngineClient(
+        Prod(),
+        session,
+        creds=creds,
+        account_id=account_id,
+        api_backend=api_backend,
+    )
 
 
 def begin_oauth_flow(label: str = "") -> str:
