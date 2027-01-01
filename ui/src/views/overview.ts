@@ -1028,60 +1028,13 @@ export function renderOverviewTab(snap: Snapshot): string {
       ? `<div class="alerts-stack">${alertItems.join("")}</div>`
       : "";
 
-  const hubStatusStripHtml = `
-    <div class="hub-status-strip hub-status-strip-top">
-      <div class="hub-strip-left">
-        <button id="btn-toggle-keepalive" class="ka-capsule ${snap.keepalive?.enabled ? "ka-on" : "ka-off"}" ${state.keepAliveBusy ? "disabled" : ""} title="${escapeHtml(t("关窗后仍每 4 分钟跨账号静默发送 WebSocket 心跳防 90m 断连", "Sends silent 4-min WebSocket heartbeats across accounts to prevent 90m timeout"))}">
-          <span class="pulse-dot ${snap.keepalive?.enabled ? "pulse-ok" : ""}"></span>
-          <span>${escapeHtml(snap.keepalive?.enabled ? t("4m 后台保活已开", "4m Keep-Alive ON") : t("4m 后台保活已关", "4m Keep-Alive OFF"))}</span>
-        </button>
-        <button id="btn-ping-keepalive" class="btn btn-ghost btn-sm" ${state.keepAliveBusy ? "disabled" : ""}>
-          ${escapeHtml(state.keepAliveBusy ? t("心跳中...", "Pinging...") : t("立即保活", "Ping Now"))}
-        </button>
-        <span class="tiny-label">
-          ${escapeHtml(t(`累计 ${snap.keepalive?.runs ?? 0} 次`, `Runs: ${snap.keepalive?.runs ?? 0}`))}${snap.keepalive?.last_ok_at ? ` · ${escapeHtml(t("最近", "Last"))} ${escapeHtml(formatLocalTime(snap.keepalive.last_ok_at))}` : ""}
-        </span>
-      </div>
-      <div class="hub-strip-right">
-        ${
-          snap.public_api?.ready
-            ? `<span class="meta-chip" title="Colab Public API v1beta (${escapeHtml(snap.public_api.quota_project_id)})">API: v1beta</span>`
-            : ""
-        }
-        ${
-          snap.watchdog?.quiet_hours?.enabled
-            ? `<span class="meta-chip ${snap.watchdog.quiet_hours.active_now ? "meta-chip-warn" : ""}" title="${escapeHtml(t("静默时段自动清场", "Quiet Hours Auto-Sweep"))}">${escapeHtml(t("静默", "Quiet"))} ${escapeHtml(snap.watchdog.quiet_hours.start)}–${escapeHtml(snap.watchdog.quiet_hours.end)}</span>`
-            : ""
-        }
-        <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="${escapeHtml(t("点击查看或配置代理路由", "Configure proxy routing"))}">
-          ${escapeHtml(t("路由", "Proxy"))}: ${escapeHtml(
-            snap.proxy?.effective_mode === "direct" && snap.proxy?.tun_detected && snap.proxy?.tun_interface
-              ? `TUN (${snap.proxy.tun_interface})`
-              : snap.proxy?.effective_mode === "auto_local"
-              ? t("自动免 TUN", "Auto Local")
-              : snap.proxy?.effective_mode || "direct"
-          )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
-        </button>
-        <button id="btn-goto-sniper" class="btn btn-secondary btn-sm">
-          ${
-            snap.web_sniper?.paused_human
-              ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t("需人工验证", "Action Needed"))}`
-              : snap.web_sniper?.watching
-              ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`网页监听中 (${snap.web_sniper.checks})`, `Web Watch (${snap.web_sniper.checks})`))}`
-              : snap.sniper?.running
-              ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`抢卡中 (${snap.sniper.attempts})`, `Sniping (${snap.sniper.attempts})`))}`
-              : escapeHtml(t("排队抢卡 →", "GPU Sniper →"))
-          }
-        </button>
-      </div>
-    </div>
-  `;
+  const keepAliveLastTitle = snap.keepalive?.last_ok_at
+    ? t(`最近心跳 ${formatLocalTime(snap.keepalive.last_ok_at)}`, `Last ping ${formatLocalTime(snap.keepalive.last_ok_at)}`)
+    : t("尚未触发心跳", "No heartbeat sent yet");
 
   return `
-    ${hubStatusStripHtml}
-
     <section class="card">
-      <div class="card-head">
+      <div class="card-head overview-card-head">
         <div class="account-chip">
           <span class="avatar">${escapeHtml(avatarLetter)}</span>
           <div>
@@ -1089,7 +1042,50 @@ export function renderOverviewTab(snap: Snapshot): string {
             <div class="tiny-label">${escapeHtml(cloud.account_label ? `${cloud.account_label} · ${email}` : email)}</div>
           </div>
         </div>
-        <span class="tiny-label">${escapeHtml(state.pollIntervalSeconds > 0 ? t(`自动 ${state.pollIntervalSeconds}s`, `Auto ${state.pollIntervalSeconds}s`) : t("手动刷新", "Manual"))}</span>
+        <div class="overview-head-toolbar">
+          <button id="btn-toggle-keepalive" class="ka-capsule ${snap.keepalive?.enabled ? "ka-on" : "ka-off"}" ${state.keepAliveBusy ? "disabled" : ""} title="${escapeHtml(t("关窗后仍每 4 分钟跨账号静默发送 WebSocket 心跳防 90m 断连", "Sends silent 4-min WebSocket heartbeats across accounts to prevent 90m timeout"))}">
+            <span class="pulse-dot ${snap.keepalive?.enabled ? "pulse-ok" : ""}"></span>
+            <span>${escapeHtml(snap.keepalive?.enabled ? t("4m 后台保活已开", "4m Keep-Alive ON") : t("4m 后台保活已关", "4m Keep-Alive OFF"))}</span>
+          </button>
+          <button id="btn-ping-keepalive" class="btn btn-ghost btn-xs" ${state.keepAliveBusy ? "disabled" : ""} title="${escapeHtml(keepAliveLastTitle)}">
+            ${escapeHtml(state.keepAliveBusy ? t("心跳中...", "Pinging...") : t("立即保活", "Ping Now"))}
+          </button>
+          <span class="tiny-label overview-ka-count" title="${escapeHtml(keepAliveLastTitle)}">
+            ${escapeHtml(t(`累计 ${snap.keepalive?.runs ?? 0} 次`, `${snap.keepalive?.runs ?? 0} pings`))}${snap.keepalive?.last_ok_at ? ` · ${escapeHtml(formatLocalTime(snap.keepalive.last_ok_at))}` : ""}
+          </span>
+          <span class="header-sep" aria-hidden="true"></span>
+          ${
+            snap.public_api?.ready
+              ? `<span class="meta-chip" title="Colab Public API v1beta (${escapeHtml(snap.public_api.quota_project_id)})">API: v1beta</span>`
+              : ""
+          }
+          ${
+            snap.watchdog?.quiet_hours?.enabled
+              ? `<span class="meta-chip ${snap.watchdog.quiet_hours.active_now ? "meta-chip-warn" : ""}" title="${escapeHtml(t("静默时段自动清场", "Quiet Hours Auto-Sweep"))}">${escapeHtml(t("静默", "Quiet"))} ${escapeHtml(snap.watchdog.quiet_hours.start)}–${escapeHtml(snap.watchdog.quiet_hours.end)}</span>`
+              : ""
+          }
+          <button id="btn-strip-proxy" class="meta-chip meta-chip-btn" title="${escapeHtml(t("点击查看或配置代理路由", "Configure proxy routing"))}">
+            ${escapeHtml(t("路由", "Proxy"))}: ${escapeHtml(
+              snap.proxy?.effective_mode === "direct" && snap.proxy?.tun_detected && snap.proxy?.tun_interface
+                ? `TUN (${snap.proxy.tun_interface})`
+                : snap.proxy?.effective_mode === "auto_local"
+                ? t("自动免 TUN", "Auto Local")
+                : snap.proxy?.effective_mode || "direct"
+            )}${snap.proxy?.effective_display_url ? ` (${escapeHtml(snap.proxy.effective_display_url)})` : ""}
+          </button>
+          <button id="btn-goto-sniper" class="btn btn-secondary btn-xs">
+            ${
+              snap.web_sniper?.paused_human
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t("需人工验证", "Action Needed"))}`
+                : snap.web_sniper?.watching
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`网页监听中 (${snap.web_sniper.checks})`, `Web Watch (${snap.web_sniper.checks})`))}`
+                : snap.sniper?.running
+                ? `<span class="pulse-dot pulse-warn"></span>${escapeHtml(t(`抢卡中 (${snap.sniper.attempts})`, `Sniping (${snap.sniper.attempts})`))}`
+                : escapeHtml(t("排队抢卡 →", "GPU Sniper →"))
+            }
+          </button>
+          <span class="tiny-label overview-poll-tag">${escapeHtml(state.pollIntervalSeconds > 0 ? t(`自动 ${state.pollIntervalSeconds}s`, `Auto ${state.pollIntervalSeconds}s`) : t("手动刷新", "Manual"))}</span>
+        </div>
       </div>
 
       ${cloud.error ? `<div class="inline-error">${escapeHtml(cloud.error)}</div>` : ""}

@@ -1,5 +1,9 @@
 # Changelog
 
+## v1.7.6 (2027-01-01)
+- **Single-Row Merged Overview Header (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
+  - Merged the **Hub Status Strip** (4m background keep-alive toggle, Ping Now, heartbeat count, Public API badge, Quiet Hours, proxy route, live GPU Sniper pill) directly into the **Compute Quota Overview** card header row alongside the account title and auto-refresh indicator, eliminating the redundant sparse status bar above the card while wrapping cleanly on narrow panes.
+
 ## v1.7.5 (2027-01-01)
 - **Prominent Top Hub Status Bar on Overview (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
   - Moved the **Hub Status Strip** (4m background keep-alive toggle, Ping Now, heartbeat count, Public API badge, Quiet Hours, proxy route, and live GPU Sniper status pill) to the top of the **Overview** page directly above **Compute Quota Overview**, styled as a crisp top surface bar for immediate visibility.
