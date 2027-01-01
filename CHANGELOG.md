@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.7.4 (2027-01-01)
+- **Compact Machine Usage History Table (`ui/src/views/history.ts`, `ui/src/styles.css`)**:
+  - Removed verbose random session IDs from the first column (**Hardware** now shows only the hardware badge, optional `High-RAM` tag, and region/account subtext, while preserving the full session ID on cell hover and in CSV/JSON exports).
+  - Prevented `High-RAM` and stop-reason badges from line-wrapping (`white-space: nowrap`) and allowed hardware peak metrics to wrap gracefully so all 6 columns (**Hardware**, **Time Window**, **Duration**, **CU Spend**, **Hardware & Peak Load**, **Stop Reason**) fit cleanly without horizontal clipping.
+
 ## v1.7.3 (2027-01-01)
 - **Machine Usage History Data Table & Filter Bar Polish (`ui/src/views/history.ts`, `ui/src/styles.css`)**:
   - Replaced the centered stacked card rows in **Usage & Billing** with a full-width, structured 6-column data table (**Hardware / Session**, **Time Window**, **Duration**, **CU Spend**, **Hardware & Peak Load**, **Stop Reason**) featuring tabular-nums alignment, truncated long endpoint IDs with hover tooltips, sticky-style header tint, hover row highlighting, and semantic stop-reason badges.

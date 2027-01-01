@@ -254,7 +254,7 @@ export function renderHistoryTab(snap: Snapshot): string {
           <table class="usage-table">
             <thead>
               <tr>
-                <th>${escapeHtml(t("机型 / 会话", "Hardware / Session"))}</th>
+                <th>${escapeHtml(t("机型", "Hardware"))}</th>
                 <th>${escapeHtml(t("使用时间", "Time Window"))}</th>
                 <th class="col-num">${escapeHtml(t("时长", "Duration"))}</th>
                 <th class="col-num">${escapeHtml(t("消耗 (CU)", "CU Spend"))}</th>
@@ -339,15 +339,14 @@ export function renderHistoryTab(snap: Snapshot): string {
 
                   return `
                     <tr>
-                      <td class="col-session">
+                      <td class="col-hw-tier" title="${escapeHtml(s.session)}">
                         <div class="usage-cell-main">
                           <span class="hw-badge ${hardwareBadgeClass(s.hardware)}">${escapeHtml(s.hardware)}</span>
-                          <span class="usage-session-name" title="${escapeHtml(s.session)}">${escapeHtml(s.session)}</span>
                           ${s.shape && s.shape !== "Standard" ? `<span class="tag">${escapeHtml(s.shape)}</span>` : ""}
                         </div>
                         ${
                           subMetaParts.length > 0
-                            ? `<div class="usage-cell-sub">${escapeHtml(subMetaParts.join(" · "))}</div>`
+                            ? `<div class="usage-cell-sub" title="${escapeHtml(subMetaParts.join(" · "))}">${escapeHtml(subMetaParts.join(" · "))}</div>`
                             : ""
                         }
                       </td>
