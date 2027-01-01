@@ -60,11 +60,10 @@ export const FALLBACK_CATALOG: Record<string, HardwareSpecRef> = {
 };
 
 export const ICONS = {
-  logo: `<svg class="brand-logo" viewBox="0 0 128 128" fill="none" aria-hidden="true">
-    <rect x="12" y="12" width="104" height="104" rx="26" fill="#F9AB00" fill-opacity="0.16" stroke="#E37400" stroke-width="6"/>
-    <path d="M46 50C38.268 50 32 56.268 32 64C32 71.732 38.268 78 46 78C51.6 78 56.4 74.7 58.6 69.9" stroke="#E37400" stroke-width="9" stroke-linecap="round"/>
-    <path d="M82 50C89.732 50 96 56.268 96 64C96 71.732 89.732 78 82 78C76.4 78 71.6 74.7 69.4 69.9" stroke="#F9AB00" stroke-width="9" stroke-linecap="round"/>
-    <path d="M54 64H74" stroke="#E37400" stroke-width="7.5" stroke-linecap="round"/>
+  logo: `<svg class="brand-logo" viewBox="-10 -10 148 148" fill="none" aria-hidden="true">
+    <path fill="#F9AB00" d="M90.437 26.434c-20.748 0-37.567 16.82-37.567 37.567c0 20.748 16.82 37.563 37.567 37.563C111.181 101.564 128 84.749 128 64s-16.82-37.567-37.563-37.567zm0 55.651c-9.992 0-18.088-8.096-18.088-18.084c0-9.992 8.096-18.088 18.088-18.088c9.988 0 18.084 8.096 18.084 18.088c0 9.988-8.096 18.084-18.084 18.084z"/>
+    <path fill="#F9AB00" d="M50.477 76.664v-.008a18.02 18.02 0 0 1-12.91 5.43c-9.992 0-18.088-8.097-18.088-18.085c0-9.992 8.096-18.088 18.088-18.088c5.092 0 9.686 2.11 12.973 5.499l10.434-16.764c-6.423-5.127-14.551-8.214-23.407-8.214C16.819 26.434 0 43.254 0 64.001c0 20.748 16.82 37.563 37.567 37.563c8.801 0 16.882-3.051 23.286-8.12z"/>
+    <path fill="#E8710A" d="M19.479 64c0-4.974 2.01-9.474 5.256-12.745l-13.51-14.018C4.302 44.048 0 53.519 0 64c0 10.43 4.258 19.866 11.124 26.674L24.853 76.86A18.03 18.03 0 0 1 19.479 64m83.841-12.686a18.03 18.03 0 0 1 5.201 12.687c0 9.988-8.096 18.084-18.084 18.084c-5.084 0-9.667-2.1-12.953-5.476L63.57 90.232c6.823 6.984 16.33 11.332 26.866 11.332C111.181 101.564 128 84.749 128 64c0-10.255-4.117-19.534-10.771-26.31z"/>
   </svg>`,
   refresh: `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"><path d="M13.5 8a5.5 5.5 0 1 1-1.4-3.7"/><path d="M13.5 2.5v2.8h-2.8"/></svg>`,
   bolt: `<svg class="ico" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M9.2 1.8 3.6 9h4.1l-.9 5.2L12.4 7H8.3l.9-5.2Z"/></svg>`,

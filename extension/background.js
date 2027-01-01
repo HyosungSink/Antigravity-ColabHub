@@ -209,7 +209,7 @@ async function syncAndRunTick(forceAttempt = false) {
       } catch {}
       chrome.notifications.create({
         type: "basic",
-        iconUrl: "data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 64 64'><rect width='64' height='64' rx='12' fill='%23F9AB00'/></svg>",
+        iconUrl: "icons/icon128.png",
         title: "ColabHub 需要人工验证",
         message: reply.message || "请在 Chrome 的 Colab 标签页手动完成登录或验证。",
       });
