@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.1 (2027-01-01)
+- **Overview Layout, KPI Semantics & Machine Card Contrast Polish (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
+  - Expanded `.shell` from `960px` to full-width responsive layout (`max-width: 1560px`) and switched **Hardware & Pricing** to a balanced **4-column grid** (`4×2` for all 8 models) on wide views (`>=1040px`), eliminating wasted side margins and bottom orphan cards while scaling smoothly down to 3/2/1 columns in narrow side panes.
+  - Removed the meaningless horizontal progress bars from the **Active Runtimes** and idle **Burn Rate** KPI cards, replacing them with discrete active-runtime chips (`G4 · 12.35/hr`, or idle status chip) and real today / 7-day CU spend summaries.
+  - Strengthened visual boundaries between machine cards, KPI tiles, active runtime cards, and usage history rows using explicit `--card-border` / `--card-tray-bg` / `--card-surface` tokens immune to ultra-faint host border variables in both Light and Dark themes.
+
 ## v1.7.0 (2027-01-01)
 - **Full Machine Usage History Archive, Hardware/Load Profiling & Short-Session Capture (`server/cu_ledger.py`, `server/server.py`, `server/agent_tools.py`, `server/daemon.py`, `server/web_sniper_bridge.py`, `extension/content.js`, `extension/background.js`, `ui/src/views/overview.ts`, `ui/src/app.ts`)**:
   - **Unlimited Append-Only Usage Archive (Zero Truncation)**: Appends every finalized machine session permanently to `<PLUGIN_DATA>/logs/usage/sessions.jsonl` (`0o600`, cross-process `file_lock` safe, with O(1) `index.json` summary and automatic one-time idempotent migration from legacy `cu_ledger.json`).

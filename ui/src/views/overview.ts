@@ -1282,9 +1282,20 @@ export function renderOverviewTab(snap: Snapshot): string {
           <div class="kpi-value ${rateTone}">
             ${rate !== null ? `${rate.toFixed(2)}<span class="kpi-unit"> CU/hr</span>` : "--"}
           </div>
-          <div class="progress-track progress-track-komodo" aria-hidden="true">
-            <div class="progress-fill progress-fill-komodo ${rate && rate > 0 ? "tone-warn" : ""}" style="width: ${rate && rate > 0 ? Math.min(100, Math.max(8, (rate / 20) * 100)).toFixed(1) : "0"}%"></div>
-          </div>
+          ${
+            rate && rate > 0
+              ? `<div class="kpi-inline-metric">
+                  <span class="kpi-slot-chip kpi-slot-warn">${escapeHtml(t(`预计 24h 约 ${(rate * 24).toFixed(1)} CU`, `Est. ${(rate * 24).toFixed(1)} CU / 24h`))}</span>
+                </div>`
+              : `<div class="kpi-inline-metric">
+                  <span class="kpi-slot-chip kpi-slot-neutral">${escapeHtml(
+                    t(
+                      `今日 ${(snap.ledger?.today_cu ?? 0).toFixed(2)} CU · 7天 ${(snap.ledger?.days_7_cu ?? 0).toFixed(2)} CU`,
+                      `Today ${(snap.ledger?.today_cu ?? 0).toFixed(2)} · 7d ${(snap.ledger?.days_7_cu ?? 0).toFixed(2)} CU`
+                    )
+                  )}</span>
+                </div>`
+          }
           <div class="kpi-sub">${escapeHtml(rate && rate > 0 ? t("闲置期间也会按时计费", "Bills continuously while active") : t("零消耗待机中", "0 CU/hr standby"))}</div>
         </div>
 
@@ -1294,8 +1305,22 @@ export function renderOverviewTab(snap: Snapshot): string {
             <span class="tiny-label">${escapeHtml(activeHwSummary)}</span>
           </div>
           <div class="kpi-value">${count}<span class="kpi-unit"> ${escapeHtml(t("台", "active"))}</span></div>
-          <div class="progress-track progress-track-komodo" aria-hidden="true">
-            <div class="progress-fill progress-fill-komodo" style="width: ${count > 0 ? Math.min(100, count * 25) : 0}%"></div>
+          <div class="kpi-runtime-slots">
+            ${
+              cloud.assignments.length === 0
+                ? `<span class="kpi-slot-chip kpi-slot-neutral"><span class="kpi-slot-dot"></span>${escapeHtml(t("暂无运行实例 · 可从下方启动", "No active VMs · launch below"))}</span>`
+                : `${cloud.assignments
+                    .slice(0, 3)
+                    .map((a) => {
+                      const rHr = typeof a.rate_hourly === "number" && a.rate_hourly > 0 ? ` · ${a.rate_hourly.toFixed(2)}/hr` : "";
+                      return `<span class="kpi-slot-chip kpi-slot-live"><span class="kpi-slot-dot kpi-slot-dot-live"></span><strong>${escapeHtml(a.hardware)}</strong>${escapeHtml(rHr)}</span>`;
+                    })
+                    .join("")}${
+                    cloud.assignments.length > 3
+                      ? `<span class="kpi-slot-chip kpi-slot-neutral">+${cloud.assignments.length - 3}</span>`
+                      : ""
+                  }`
+            }
           </div>
           <div class="kpi-sub">${escapeHtml(snap.keepalive?.enabled ? t("4m 后台静默保活已开启", "4m background keep-alive ON") : t("后台保活已关闭", "Keep-alive OFF"))}</div>
         </div>

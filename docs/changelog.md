@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.7.1
+
+- **概览页宽屏布局、KPI 卡片语义与机器卡片边界对比度优化（`ui/src/views/overview.ts`、`ui/src/styles.css`）**：
+  - 将页面容器由 `960px` 放宽至 `1560px` 自适应宽屏布局，并在宽屏（`>=1040px`）下将「可用机型与计费」升级为 **4 列 × 2 行** 平衡网格（8 款机型刚好排满两行，窄侧栏自动回退 3 / 2 / 1 列），消除左右大面积留白。
+  - 移除「活跃云端实例」与待机「当前消耗速率」KPI 卡片上无意义的水平进度条，改为展示离散运行中机型标签（如 `G4 · 12.35/hr`）以及今日 / 近 7 天实耗 CU 摘要。
+  - 引入不受宿主极浅边框变量冲淡的独立 `--card-border`、`--card-tray-bg` 与 `--card-surface` 层次体系，显著强化机型卡片、KPI 卡片、活跃实例卡片与机器使用记录行在浅色与深色主题下的边界区分度。
+
 ## v1.7.0
 
 - **全量机器使用记录归档、硬件与负载峰值画像、极短会话捕获与 CSV/JSON 导出（`server/cu_ledger.py`、`server/server.py`、`server/agent_tools.py`、`server/daemon.py`、`server/web_sniper_bridge.py`、`extension/content.js`、`extension/background.js`、`ui/src/views/overview.ts`、`ui/src/app.ts`）**：

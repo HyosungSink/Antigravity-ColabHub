@@ -517,7 +517,7 @@ class LocalWebBridgeServer:
                     if route == "/health":
                         self._send_json(
                             200,
-                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.0"},
+                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.1"},
                         )
                         return
                     if route == "/pair":
