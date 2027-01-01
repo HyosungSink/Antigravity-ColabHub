@@ -26,12 +26,13 @@ import {
   renderOtherAccountsBurnBanner,
 } from "./views/accounts.js";
 import { renderConsoleTab } from "./views/console.js";
+import { renderHistoryTab } from "./views/history.js";
 import { renderOnboarding } from "./views/onboarding.js";
 import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.7.1" }, {});
+const app = new App({ name: "ColabHub", version: "1.7.2" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -140,7 +141,7 @@ function maybeResumeTerminalPoll() {
   }
 }
 
-function setActiveTab(tab: "overview" | "sniper" | "console") {
+function setActiveTab(tab: "overview" | "sniper" | "console" | "history") {
   if (state.activeTab === tab) return;
   if (state.activeTab === "console" && tab !== "console") {
     pauseTerminalPolling();
@@ -149,6 +150,8 @@ function setActiveTab(tab: "overview" | "sniper" | "console") {
   render();
   if (tab === "console") {
     maybeResumeTerminalPoll();
+  } else if (tab === "history") {
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
   }
 }
 
@@ -1116,6 +1119,7 @@ function shouldSkipSilentRender(): boolean {
     state.showAccountDrawer ||
     state.showBillingEditor ||
     (state.activeTab === "sniper" && state.sniperLogTab === "archive") ||
+    (state.activeTab === "history" && !state.toastMessage) ||
     (state.activeTab === "console" && !state.toastMessage)
   );
 }
@@ -3450,6 +3454,9 @@ function render() {
     }
   }
 
+  const archiveCount =
+    snap?.ledger?.archive_total ?? snap?.ledger?.recent_sessions?.length ?? 0;
+
   const tabsHtml =
     auth && !state.showSettings
       ? `
@@ -3488,6 +3495,16 @@ function render() {
           <span>${escapeHtml(t("控制台与终端", "Console & SSH"))}</span>
           ${state.consoleRunning || state.terminalConnected ? `<span class="pulse-dot pulse-warn"></span>` : ""}
         </button>
+        <button
+          id="tab-history"
+          role="tab"
+          aria-selected="${state.activeTab === "history"}"
+          class="tab-btn ${state.activeTab === "history" ? "tab-active" : ""}"
+        >
+          ${ICONS.history}
+          <span>${escapeHtml(t("使用记录与账单", "Usage & Billing"))}</span>
+          ${archiveCount > 0 ? `<span class="tab-badge tab-badge-muted">${archiveCount}</span>` : ""}
+        </button>
       </nav>
     `
       : "";
@@ -3517,6 +3534,8 @@ function render() {
       bodyHtml = renderSniperTab(snap);
     } else if (state.activeTab === "console") {
       bodyHtml = renderConsoleTab(snap);
+    } else if (state.activeTab === "history") {
+      bodyHtml = renderHistoryTab(snap);
     } else {
       bodyHtml = renderOverviewTab(snap);
     }
@@ -4540,6 +4559,9 @@ function bindEvents() {
       void handleLoadLedgerHistory({ append: false, limit: 50 });
     }
   });
+  document.getElementById("btn-ledger-refresh")?.addEventListener("click", () => {
+    void handleLoadLedgerHistory({ append: false, limit: 50 });
+  });
   document.getElementById("btn-ledger-apply")?.addEventListener("click", () => {
     void handleLoadLedgerHistory({ append: false, limit: 50 });
   });
@@ -4684,8 +4706,20 @@ function bindEvents() {
   document.getElementById("tab-console")?.addEventListener("click", () => {
     setActiveTab("console");
   });
+  document.getElementById("tab-history")?.addEventListener("click", () => {
+    setActiveTab("history");
+  });
   document.getElementById("btn-goto-console")?.addEventListener("click", () => {
     setActiveTab("console");
+  });
+  document.getElementById("btn-goto-console-create")?.addEventListener("click", () => {
+    state.showCreateForm = true;
+    if (state.activeTab !== "console") {
+      setActiveTab("console");
+    } else {
+      render();
+    }
+    document.getElementById("create-name-input")?.focus();
   });
 
   document.getElementById("btn-begin-auth")?.addEventListener("click", () => {
@@ -4792,7 +4826,11 @@ function bindEvents() {
         const ref = getHardwareRef(state.currentSnapshot, hw);
         if (!ref.supports_high_mem) state.createHighMemDraft = false;
         state.showCreateForm = true;
-        render();
+        if (state.activeTab !== "console") {
+          setActiveTab("console");
+        } else {
+          render();
+        }
         document.getElementById("create-name-input")?.focus();
       }
     });

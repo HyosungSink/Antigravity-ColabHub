@@ -6,11 +6,17 @@ import {
   escapeHtml,
   formatBytes,
   formatLocalTime,
+  formatModelRate,
   getHardwareRef,
   hardwareBadgeClass,
   state,
 } from "../store.js";
-import type { DetachedJobItem, DetachedJobTelemetry, Snapshot } from "../types.js";
+import type {
+  DetachedJobItem,
+  DetachedJobTelemetry,
+  HardwareOption,
+  Snapshot,
+} from "../types.js";
 
 function renderConsoleOutput(): string {
   if (state.lastExecError && !state.consoleRunning) {
@@ -685,9 +691,240 @@ function renderInteractiveTerminalCard(snap: Snapshot): string {
   `;
 }
 
+function renderCreateDrawer(snap: Snapshot, hwOpts: HardwareOption[]): string {
+  const ref = getHardwareRef(snap, state.createHwDraft);
+  const effectiveHm = ref.supports_high_mem && state.createHighMemDraft;
+  const ramPreview =
+    effectiveHm && ref.ram_high_mem
+      ? `${ref.ram_high_mem} (High-RAM)`
+      : `${ref.ram_standard}${ref.supports_high_mem ? " (Standard)" : t(" (固定规格)", " (Fixed)")}`;
+  const rateInfo = formatModelRate(ref, effectiveHm);
+  const balance = snap.cloud.usage?.balance ?? null;
+  const estHours =
+    balance !== null && rateInfo.rate !== null && rateInfo.rate > 0
+      ? t(`按当前余额约可用 ${(balance / rateInfo.rate).toFixed(1)}h`, `~${(balance / rateInfo.rate).toFixed(1)}h with current balance`)
+      : "";
+
+  return `
+    <div class="create-box">
+      <div class="create-head">
+        <span class="create-section-label">${escapeHtml(t("配置新建云端服务器", "Configure New Cloud Runtime"))}</span>
+        <span class="tiny-label">${escapeHtml(t("确认参数后再分配计费资源", "Review hardware & billing before provisioning"))}</span>
+      </div>
+
+      <div class="hw-picker">
+        ${hwOpts
+          .map((o) => {
+            const selected = state.createHwDraft === o.value;
+            const tierCls = hardwareBadgeClass(o.value);
+            const itemRef = getHardwareRef(snap, o.value);
+            const itemRate = formatModelRate(itemRef, false);
+            return `
+              <button
+                type="button"
+                class="hw-chip ${selected ? "hw-chip-selected" : ""}"
+                data-pick-hw="${escapeHtml(o.value)}"
+                ${state.creatingRuntime ? "disabled" : ""}
+              >
+                <span class="hw-chip-dot ${tierCls}"></span>
+                <span class="hw-chip-name">${escapeHtml(o.label)}</span>
+                <span class="hw-chip-vram">${escapeHtml(itemRef.vram)}${itemRate.rate !== null ? ` · ${itemRate.isLive ? "" : "~"}${itemRate.rate.toFixed(2)}/hr` : ""}</span>
+              </button>
+            `;
+          })
+          .join("")}
+      </div>
+
+      <div class="spec-preview-bar">
+        <div class="spec-preview-metrics">
+          <span><strong>${escapeHtml(t("显存：", "VRAM:"))}</strong> ${escapeHtml(ref.vram)}</span>
+          <span><strong>${escapeHtml(t("内存：", "RAM:"))}</strong> ${escapeHtml(ramPreview)}</span>
+          <span>
+            <strong>${escapeHtml(t("计费：", "Rate:"))}</strong> ${escapeHtml(rateInfo.text)}
+            <span class="rate-src-tag ${rateInfo.isLive ? "rate-src-live" : ""}">${escapeHtml(rateInfo.isLive ? t("实测", "Live") : t("参考", "Est."))}</span>
+          </span>
+        </div>
+        <div class="tiny-label">${escapeHtml(ref.note)}${estHours ? ` · ${escapeHtml(estHours)}` : ""}</div>
+      </div>
+
+      <div class="create-fields">
+        <div class="field-row">
+          <label class="field-label" for="create-name-input">${escapeHtml(t("会话名称", "Session Name"))}</label>
+          <input
+            id="create-name-input"
+            class="code-input"
+            type="text"
+            placeholder="${escapeHtml(t("可选，如 train_l4（留空自动生成）", "Optional, e.g. train_l4 (auto-generated if blank)"))}"
+            value="${escapeHtml(state.createNameDraft)}"
+            ${state.creatingRuntime ? "disabled" : ""}
+          />
+        </div>
+
+        <div class="toggle-grid">
+          <label class="checkbox-label ${!ref.supports_high_mem ? "label-disabled" : ""}">
+            <input
+              id="create-hm-check"
+              type="checkbox"
+              ${ref.supports_high_mem && state.createHighMemDraft ? "checked" : ""}
+              ${state.creatingRuntime || !ref.supports_high_mem ? "disabled" : ""}
+            />
+            <span>
+              ${escapeHtml(t("高内存 (High-RAM)", "High-RAM"))}
+              ${!ref.supports_high_mem ? `<em class="tiny-label">${escapeHtml(t(" · 该机型固定单一高内存", " · fixed High-RAM tier"))}</em>` : ""}
+            </span>
+          </label>
+
+          <label class="checkbox-label">
+            <input
+              id="create-init-check"
+              type="checkbox"
+              ${state.createInitKernelDraft ? "checked" : ""}
+              ${state.creatingRuntime ? "disabled" : ""}
+            />
+            <span>${escapeHtml(t("创建后立即预热内核并自动检测真实显存 / 内存", "Warm up kernel and probe live VRAM / RAM on launch"))}</span>
+          </label>
+        </div>
+
+        <button
+          type="button"
+          id="btn-toggle-advanced"
+          class="advanced-toggle"
+          ${state.creatingRuntime ? "disabled" : ""}
+        >
+          ${ICONS.sliders}
+          <span>${escapeHtml(
+            state.showAdvancedCreate
+              ? t("收起高级启动配置", "Hide Advanced Startup Options")
+              : t(
+                  "高级启动配置（工作目录 / 预装依赖 / 环境变量 / 初始化命令）",
+                  "Advanced Startup (workdir / packages / env / init code)"
+                )
+          )}</span>
+        </button>
+
+        ${
+          state.showAdvancedCreate
+            ? `
+          <div class="advanced-box">
+            <div class="field-row">
+              <label class="field-label" for="create-workdir-input">${escapeHtml(t("工作目录", "Workdir"))}</label>
+              <input
+                id="create-workdir-input"
+                class="code-input"
+                type="text"
+                placeholder="/content"
+                value="${escapeHtml(state.createWorkDirDraft)}"
+                ${state.creatingRuntime ? "disabled" : ""}
+              />
+            </div>
+
+            <div class="field-row">
+              <label class="field-label" for="create-pkgs-input">${escapeHtml(t("预装依赖", "Packages"))}</label>
+              <input
+                id="create-pkgs-input"
+                class="code-input"
+                type="text"
+                placeholder="${escapeHtml(t("空格或逗号分隔，如 transformers accelerate", "Space or comma separated, e.g. transformers accelerate"))}"
+                value="${escapeHtml(state.createPackagesDraft)}"
+                ${state.creatingRuntime ? "disabled" : ""}
+              />
+            </div>
+
+            <div class="field-col">
+              <label class="field-label" for="create-env-input">${escapeHtml(t("环境变量（每行 KEY=VALUE）", "Environment Variables (KEY=VALUE per line)"))}</label>
+              <textarea
+                id="create-env-input"
+                class="mini-textarea"
+                rows="2"
+                spellcheck="false"
+                placeholder="HF_ENDPOINT=https://hf-mirror.com&#10;WANDB_MODE=disabled"
+                ${state.creatingRuntime ? "disabled" : ""}
+              >${escapeHtml(state.createEnvDraft)}</textarea>
+            </div>
+
+            <div class="field-col">
+              <label class="field-label" for="create-startup-input">${escapeHtml(t("启动后自动执行（Python 或 !shell）", "Startup Code (Python or !shell)"))}</label>
+              <textarea
+                id="create-startup-input"
+                class="mini-textarea"
+                rows="2"
+                spellcheck="false"
+                placeholder="${escapeHtml(t("例如：!git clone https://github.com/...", "e.g. !git clone https://github.com/..."))}"
+                ${state.creatingRuntime ? "disabled" : ""}
+              >${escapeHtml(state.createStartupCodeDraft)}</textarea>
+            </div>
+          </div>
+        `
+            : ""
+        }
+      </div>
+
+      <div class="create-row create-footer">
+        <button id="btn-cancel-create" class="btn btn-ghost btn-sm" ${state.creatingRuntime ? "disabled" : ""}>${escapeHtml(t("取消", "Cancel"))}</button>
+        <button id="btn-submit-create" class="btn btn-primary btn-sm" ${state.creatingRuntime ? "disabled" : ""}>
+          ${escapeHtml(
+            state.creatingRuntime
+              ? t("正在申请实例并检测硬件...", "Provisioning & probing...")
+              : t(
+                  `确认创建 ${state.createHwDraft}${ref.supports_high_mem && state.createHighMemDraft ? " · High-RAM" : ""}`,
+                  `Launch ${state.createHwDraft}${ref.supports_high_mem && state.createHighMemDraft ? " · High-RAM" : ""}`
+                )
+          )}
+        </button>
+      </div>
+    </div>
+  `;
+}
+
+function renderCreateRuntimeCard(snap: Snapshot, hwOpts: HardwareOption[]): string {
+  const assignments = snap.cloud.assignments || [];
+  const quickChips = hwOpts.slice(0, 5);
+  const bodyHtml = state.showCreateForm
+    ? renderCreateDrawer(snap, hwOpts)
+    : assignments.length === 0
+    ? `
+      <div class="quick-launch-row">
+        <span class="tiny-label">${escapeHtml(t("快速配置：", "Quick configure:"))}</span>
+        ${quickChips
+          .map((o) => {
+            const ref = getHardwareRef(snap, o.value);
+            return `<button type="button" class="btn btn-secondary btn-sm" data-open-create-hw="${escapeHtml(o.value)}" ${state.creatingRuntime ? "disabled" : ""}>${escapeHtml(o.label)} <span class="btn-sub-tag">${escapeHtml(ref.vram)}</span></button>`;
+          })
+          .join("")}
+      </div>
+    `
+    : "";
+
+  return `
+    <section class="card">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.server}
+          <span class="card-title">${escapeHtml(t("云端服务器", "Cloud Runtimes"))}</span>
+          <span class="count-badge">${assignments.length}</span>
+          ${
+            assignments.length > 0 && !state.showCreateForm
+              ? `<span class="tiny-label console-create-summary">${escapeHtml(
+                  assignments.map((a) => `${a.name || a.endpoint} (${a.hardware})`).join(" · ")
+                )}</span>`
+              : ""
+          }
+        </div>
+        <button id="btn-toggle-create" type="button" class="btn btn-primary btn-sm" ${state.creatingRuntime ? "disabled" : ""}>
+          ${state.showCreateForm ? escapeHtml(t("收起配置", "Close Form")) : `${ICONS.plus}<span>${escapeHtml(t("新建服务器", "New Runtime"))}</span>`}
+        </button>
+      </div>
+      ${bodyHtml}
+    </section>
+  `;
+}
+
 export function renderConsoleTab(snap: Snapshot): string {
   const assignments = snap.cloud.assignments || [];
   const hwOpts = buildHardwareOptions(snap);
+  if (!hwOpts.some((o) => o.value === state.createHwDraft)) {
+    state.createHwDraft = hwOpts[0]?.value || "CPU";
+  }
 
   const targetOptions: string[] = [];
   if (assignments.length > 0) {
@@ -717,6 +954,8 @@ export function renderConsoleTab(snap: Snapshot): string {
   const isAutoTarget = state.consoleTarget.startsWith("auto:");
 
   return `
+    ${renderCreateRuntimeCard(snap, hwOpts)}
+
     <section class="card console-card">
       <div class="console-target-bar">
         <div class="console-target-left">

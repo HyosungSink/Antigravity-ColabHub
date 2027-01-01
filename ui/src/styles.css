@@ -176,12 +176,18 @@ html, body {
 /* Segmented Tabs (Komodo shadcn/ui) */
 .tab-bar {
   display: grid;
-  grid-template-columns: repeat(3, minmax(0, 1fr));
+  grid-template-columns: repeat(4, minmax(0, 1fr));
   gap: 4px;
   padding: 4px;
   border-radius: 10px;
   background: var(--bg-tertiary);
   border: 1px solid var(--border-primary);
+}
+
+@media (max-width: 560px) {
+  .tab-bar {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
 }
 
 .tab-btn {
@@ -225,6 +231,25 @@ html, body {
   color: #fff;
   font-size: 10.5px;
   font-weight: 700;
+}
+
+.tab-badge-muted {
+  background: var(--bg-primary);
+  color: var(--text-secondary);
+  border: 1px solid var(--card-border);
+  font-weight: 600;
+}
+
+.tab-active .tab-badge-muted {
+  background: var(--bg-tertiary);
+  color: var(--text-primary);
+}
+
+.console-create-summary {
+  max-width: 480px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Cards (Komodo crisp surface hierarchy on subtle zinc canvas) */
@@ -3339,6 +3364,12 @@ html, body {
   display: flex;
   flex-direction: column;
   gap: 8px;
+}
+
+.usage-history-panel-standalone {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
 }
 
 .usage-filter-bar {

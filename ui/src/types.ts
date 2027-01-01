@@ -850,7 +850,7 @@ export interface HardwareOption {
 
 export interface AppState {
   currentSnapshot: Snapshot | null;
-  activeTab: "overview" | "sniper" | "console";
+  activeTab: "overview" | "sniper" | "console" | "history";
   isRefreshing: boolean;
   isRefreshingPricing: boolean;
   pollIntervalSeconds: number;

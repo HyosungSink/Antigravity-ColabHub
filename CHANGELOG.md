@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.7.2 (2027-01-01)
+- **Dedicated Usage & Billing Tab and Streamlined Overview (`ui/src/views/history.ts`, `ui/src/views/overview.ts`, `ui/src/views/console.ts`, `ui/src/app.ts`, `ui/src/types.ts`, `ui/src/styles.css`)**:
+  - Added a dedicated 4th top-level tab **Usage & Billing (`使用记录与账单`)** powered by `ui/src/views/history.ts`, separating the 14-day CU Billing Ledger (with 4 KPI tiles and stacked Active/Idle bar chart) and the always-expanded unlimited **Machine Usage History** viewer (chip/account/stop-reason/date/keyword filters, matched totals, hardware & load telemetry peaks, `+50`/`+200` pagination, and CSV/JSON export) out of the Overview page.
+  - Moved the **Cloud Runtime launch / configuration** section (`+ 新建服务器` and quick-config hardware chips) from Overview into the top of the **Console & SSH (`控制台与终端`)** tab; clicking `启动` on any hardware card in Overview now jumps directly to Console with that hardware pre-selected in the configurator.
+  - Overview (`监控与实例`) now stays compact and focused strictly on Compute Quota KPIs, Hub Status, and the 4×2 Hardware & Pricing grid when idle, only showing the **Active Cloud Runtimes** card when one or more cloud VMs are actually running.
+
 ## v1.7.1 (2027-01-01)
 - **Overview Layout, KPI Semantics & Machine Card Contrast Polish (`ui/src/views/overview.ts`, `ui/src/styles.css`)**:
   - Expanded `.shell` from `960px` to full-width responsive layout (`max-width: 1560px`) and switched **Hardware & Pricing** to a balanced **4-column grid** (`4×2` for all 8 models) on wide views (`>=1040px`), eliminating wasted side margins and bottom orphan cards while scaling smoothly down to 3/2/1 columns in narrow side panes.
