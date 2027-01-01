@@ -162,6 +162,7 @@ export const state: AppState = {
   copyTimer: null,
 
   showCreateForm: false,
+  pricingFilter: "all",
   showAdvancedCreate: false,
   creatingRuntime: false,
   createNameDraft: "",

@@ -4451,6 +4451,28 @@ function bindEvents() {
     });
   });
 
+  root.querySelectorAll<HTMLButtonElement>("[data-pricing-filter]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const f = btn.dataset.pricingFilter;
+      if (f === "all" || f === "gpu" || f === "tpu" || f === "cpu") {
+        state.pricingFilter = f;
+        render();
+      }
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-quick-snipe-hw]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const hw = btn.dataset.quickSnipeHw;
+      if (hw) {
+        state.sniperHwDraft = hw;
+        const ref = getHardwareRef(state.currentSnapshot, hw);
+        if (!ref.supports_high_mem) state.sniperHighMemDraft = false;
+        setActiveTab("sniper");
+      }
+    });
+  });
+
   root.querySelectorAll<HTMLButtonElement>("[data-open-create-hw]").forEach((btn) => {
     btn.addEventListener("click", () => {
       const hw = btn.dataset.openCreateHw;

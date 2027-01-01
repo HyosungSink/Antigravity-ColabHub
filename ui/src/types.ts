@@ -973,6 +973,7 @@ export interface AppState {
   copyTimer: number | null;
 
   showCreateForm: boolean;
+  pricingFilter: "all" | "gpu" | "tpu" | "cpu";
   showAdvancedCreate: boolean;
   creatingRuntime: boolean;
   createNameDraft: string;

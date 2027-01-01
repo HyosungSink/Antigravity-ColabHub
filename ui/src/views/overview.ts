@@ -107,6 +107,75 @@ function renderRenewalBar(snap: Snapshot): string {
   `;
 }
 
+function getHardwareArchMeta(hw: string): { arch: string; vramShort: string; category: "gpu" | "tpu" | "cpu" } {
+  const key = (hw || "CPU").toUpperCase();
+  switch (key) {
+    case "H100":
+      return { arch: "Hopper", vramShort: "80 GB VRAM", category: "gpu" };
+    case "G4":
+      return { arch: "RTX PRO 6000", vramShort: "96 GB VRAM", category: "gpu" };
+    case "A100":
+      return { arch: "Ampere", vramShort: "40 / 80 GB VRAM", category: "gpu" };
+    case "L4":
+      return { arch: "Ada Lovelace", vramShort: "22.5 GB VRAM", category: "gpu" };
+    case "T4":
+      return { arch: "Turing", vramShort: "15 GB VRAM", category: "gpu" };
+    case "V6E1":
+      return { arch: "TPU v6e", vramShort: "32 GB HBM", category: "tpu" };
+    case "V5E1":
+      return { arch: "TPU v5e", vramShort: "16 GB HBM", category: "tpu" };
+    case "V2-8":
+      return { arch: "TPU v2-8", vramShort: "64 GB HBM", category: "tpu" };
+    case "CPU":
+      return { arch: "x86 CPU", vramShort: t("无独立 GPU", "No GPU"), category: "cpu" };
+    default:
+      if (key.startsWith("V")) {
+        return { arch: "Cloud TPU", vramShort: "HBM", category: "tpu" };
+      }
+      return { arch: "NVIDIA GPU", vramShort: "", category: "gpu" };
+  }
+}
+
+function renderPricingSparkline(snap: Snapshot, hw: string): string {
+  const hm = snap.heatmap || snap.sniper?.heatmap;
+  const cells = hm?.matrix?.[hw.toUpperCase()] || [];
+  const hasRealData = cells.some((c) => (c?.attempts || 0) > 0);
+  const W = 220;
+  const H = 26;
+  if (!hasRealData) {
+    return `
+      <svg class="pricing-sparkline pricing-sparkline-idle" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+        <line x1="0" y1="${H - 6}" x2="${W}" y2="${H - 6}" stroke="currentColor" stroke-width="1.2" stroke-dasharray="3 3" opacity="0.28" />
+      </svg>
+    `;
+  }
+  const pts: Array<[number, number]> = [];
+  for (let hr = 0; hr < 24; hr++) {
+    const c = cells[hr];
+    const rate = c && c.attempts > 0 ? Math.max(0, Math.min(1, c.rate || 0)) : 0;
+    const x = (hr / 23) * W;
+    // Slight baseline lift when attempted so user sees real probe curve clearly
+    const norm = c && c.attempts > 0 ? Math.max(0.12, rate) : 0.04;
+    const y = H - 3 - norm * (H - 7);
+    pts.push([x, y]);
+  }
+  const lineD = pts.map(([x, y], i) => `${i === 0 ? "M" : "L"}${x.toFixed(1)},${y.toFixed(1)}`).join(" ");
+  const areaD = `${lineD} L${W},${H} L0,${H} Z`;
+  const gid = `sp_${hw.replace(/[^a-zA-Z0-9]/g, "")}`;
+  return `
+    <svg class="pricing-sparkline" viewBox="0 0 ${W} ${H}" preserveAspectRatio="none" aria-hidden="true">
+      <defs>
+        <linearGradient id="${gid}" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--accent-strong)" stop-opacity="0.24" />
+          <stop offset="100%" stop-color="var(--accent-strong)" stop-opacity="0.01" />
+        </linearGradient>
+      </defs>
+      <path d="${areaD}" fill="url(#${gid})" />
+      <path d="${lineD}" fill="none" stroke="var(--accent-strong)" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" />
+    </svg>
+  `;
+}
+
 function renderSpecMeter(
   label: string,
   valueText: string,
@@ -116,14 +185,14 @@ function renderSpecMeter(
   const safePct = pct !== null ? Math.max(0, Math.min(100, pct)) : null;
   const tone = safePct !== null ? pctTone(safePct) : "";
   return `
-    <div class="spec-tile">
+    <div class="spec-tile komodo-meter-card">
       <div class="spec-tile-head">
         <span class="spec-label">${escapeHtml(label)}</span>
         <span class="spec-val">${escapeHtml(valueText)}</span>
       </div>
       ${
         safePct !== null
-          ? `<div class="progress-track"><div class="progress-fill ${tone}" style="width:${safePct.toFixed(1)}%"></div></div>`
+          ? `<div class="progress-track progress-track-komodo"><div class="progress-fill progress-fill-komodo ${tone}" style="width:${safePct.toFixed(1)}%"></div></div>`
           : ""
       }
       ${subText ? `<div class="spec-sub">${escapeHtml(subText)}</div>` : ""}
@@ -211,24 +280,34 @@ function renderRuntimeSpecsPanel(a: AssignmentItem, isProbing: boolean): string 
     );
   }
 
-  const envTags: string[] = [];
+  const envCells: Array<{ k: string; v: string }> = [];
   if (sp.location_label || sp.zone || sp.region) {
-    envTags.push(`${t("机房", "Region")} ${sp.location_label || sp.zone || sp.region}`);
+    envCells.push({ k: t("机房", "Region"), v: sp.location_label || sp.zone || sp.region || "" });
   }
-  if (sp.python_version) envTags.push(`Python ${sp.python_version}`);
-  if (sp.cuda_version) envTags.push(`CUDA ${sp.cuda_version}`);
-  if (sp.torch_version) envTags.push(`PyTorch ${sp.torch_version}`);
-  if (sp.cwd && sp.cwd !== "/content") envTags.push(`CWD ${sp.cwd}`);
+  if (sp.python_version) envCells.push({ k: "Python", v: sp.python_version });
+  if (sp.cuda_version) envCells.push({ k: "CUDA", v: sp.cuda_version });
+  if (sp.torch_version) envCells.push({ k: "PyTorch", v: sp.torch_version });
+  if (sp.cwd && sp.cwd !== "/content") envCells.push({ k: "CWD", v: sp.cwd });
+  envCells.push({ k: t("检测时间", "Probed"), v: formatLocalTime(sp.probed_at) });
 
   return `
     <div class="specs-panel">
+      ${
+        envCells.length > 0
+          ? `<div class="komodo-info-bar">
+              ${envCells
+                .map(
+                  (cell) => `
+                  <div class="komodo-info-cell">
+                    <span class="komodo-info-k">${escapeHtml(cell.k)}</span>
+                    <span class="komodo-info-v">${escapeHtml(cell.v)}</span>
+                  </div>`
+                )
+                .join("")}
+            </div>`
+          : ""
+      }
       <div class="specs-grid">${tiles.join("")}</div>
-      <div class="specs-env-row">
-        <div class="specs-env-tags">
-          ${envTags.map((tag) => `<span class="mini-chip">${escapeHtml(tag)}</span>`).join("")}
-        </div>
-        <span class="tiny-label">${escapeHtml(t("检测于", "Probed"))} ${escapeHtml(formatLocalTime(sp.probed_at))}</span>
-      </div>
     </div>
   `;
 }
@@ -985,21 +1064,39 @@ export function renderOverviewTab(snap: Snapshot): string {
           .join(" · ")}</div>`
       : "";
 
+  const gpuCount = hwOpts.filter((o) => o.group === "gpu").length;
+  const tpuCount = hwOpts.filter((o) => o.group === "tpu").length;
+  const cpuCount = hwOpts.filter((o) => o.group === "cpu").length;
+  const filteredHwOpts =
+    state.pricingFilter === "all"
+      ? hwOpts
+      : hwOpts.filter((o) => o.group === state.pricingFilter);
+
   const pricingSection = `
     <div class="pricing-section">
       <div class="pricing-head">
         <div class="item-top">
           <span class="pricing-title">${escapeHtml(t("可用机型与计费", "Hardware & Pricing"))}</span>
+          <span class="count-badge">${filteredHwOpts.length}</span>
           <span class="tiny-label">${escapeHtml(pricingSourceLabel)}${escapeHtml(observedNote)} · ${escapeHtml(t(`自动刷新 (${pm?.auto_refresh_hours ?? 12}h)`, `Auto-sync (${pm?.auto_refresh_hours ?? 12}h)`))} · ${escapeHtml(syncedLabel)}</span>
         </div>
-        <button id="btn-refresh-pricing" class="btn btn-ghost btn-sm ${state.isRefreshingPricing ? "is-spinning" : ""}" ${state.isRefreshingPricing ? "disabled" : ""} title="${escapeHtml(t("立即从 Colab 与远端同步最新机型及计费速率", "Sync latest hardware specs and rates"))}">
-          ${ICONS.refresh}<span>${escapeHtml(state.isRefreshingPricing ? t("刷新中...", "Syncing...") : t("刷新机型与费率", "Sync Rates"))}</span>
-        </button>
+        <div class="controls">
+          <div class="segmented-mini" role="tablist" aria-label="${escapeHtml(t("按类型筛选机型", "Filter hardware"))}">
+            <button type="button" class="seg-mini-btn ${state.pricingFilter === "all" ? "seg-mini-active" : ""}" data-pricing-filter="all">${escapeHtml(t("全部", "All"))}</button>
+            ${gpuCount > 0 ? `<button type="button" class="seg-mini-btn ${state.pricingFilter === "gpu" ? "seg-mini-active" : ""}" data-pricing-filter="gpu">GPU (${gpuCount})</button>` : ""}
+            ${tpuCount > 0 ? `<button type="button" class="seg-mini-btn ${state.pricingFilter === "tpu" ? "seg-mini-active" : ""}" data-pricing-filter="tpu">TPU (${tpuCount})</button>` : ""}
+            ${cpuCount > 0 ? `<button type="button" class="seg-mini-btn ${state.pricingFilter === "cpu" ? "seg-mini-active" : ""}" data-pricing-filter="cpu">CPU</button>` : ""}
+          </div>
+          <button id="btn-refresh-pricing" class="btn btn-ghost btn-sm ${state.isRefreshingPricing ? "is-spinning" : ""}" ${state.isRefreshingPricing ? "disabled" : ""} title="${escapeHtml(t("立即从 Colab 与远端同步最新机型及计费速率", "Sync latest hardware specs and rates"))}">
+            ${ICONS.refresh}<span>${escapeHtml(state.isRefreshingPricing ? t("刷新中...", "Syncing...") : t("同步费率", "Sync"))}</span>
+          </button>
+        </div>
       </div>
-      <div class="pricing-grid">
-        ${hwOpts
+      <div class="pricing-grid-v2">
+        ${filteredHwOpts
           .map((o) => {
             const ref = getHardwareRef(snap, o.value);
+            const archMeta = getHardwareArchMeta(o.value);
             const stdInfo = formatModelRate(ref, false);
             const hmInfo = formatModelRate(ref, true);
             const hasDistinctHm =
@@ -1007,13 +1104,6 @@ export function renderOverviewTab(snap: Snapshot): string {
               ref.rate_high_mem != null &&
               ref.rate_standard != null &&
               Math.abs(ref.rate_high_mem - ref.rate_standard) >= 0.01;
-            const mainRateHtml =
-              stdInfo.rate === null
-                ? `<div class="pricing-rate">${escapeHtml(t("待实测", "TBD"))}</div>`
-                : hasDistinctHm
-                ? `<div class="pricing-rate"><span class="rate-tier-lbl">${escapeHtml(t("标准", "Std"))}</span> ${escapeHtml(stdInfo.text)}</div>
-                   <div class="pricing-rate-hm"><span class="rate-tier-lbl">${escapeHtml(t("高内存", "Hi-RAM"))}</span> ${escapeHtml(hmInfo.text)}</div>`
-                : `<div class="pricing-rate">${escapeHtml(stdInfo.text)}</div>`;
             const estH =
               balance !== null && stdInfo.rate !== null && stdInfo.rate > 0
                 ? t(`约 ${(balance / stdInfo.rate).toFixed(0)}h`, `~${(balance / stdInfo.rate).toFixed(0)}h`)
@@ -1023,15 +1113,56 @@ export function renderOverviewTab(snap: Snapshot): string {
             const srcTip = isAnyLive
               ? t("已按本账号实际运行记录校准", "Calibrated from live account billing")
               : t("~ 表示参考估算值，实际运行该机型后会自动校准为实测费率", "~ indicates reference rate; auto-calibrated once run");
+
+            const heroPriceHtml =
+              stdInfo.rate === null
+                ? `<span class="pc-price-num">${escapeHtml(t("待实测", "TBD"))}</span>`
+                : `<span class="pc-price-num">${stdInfo.isLive ? "" : "<span class=\"pc-tilde\">~</span>"}${stdInfo.rate.toFixed(2)}</span><span class="pc-price-unit"> CU/hr</span>`;
+
+            const subMetaLine = hasDistinctHm
+              ? `${t("高内存", "Hi-RAM")} ${hmInfo.isLive ? "" : "~"}${hmInfo.rate !== null ? `${hmInfo.rate.toFixed(2)}/hr` : "--"}${estH ? ` · ${estH}` : ""}`
+              : `${estH ? `${estH}${t(" 可用", " left")}` : ref.ram_standard}${ref.ram_standard && estH && ref.ram_standard !== t("固定高内存", "Fixed High-RAM") && ref.ram_standard !== "Fixed High-RAM" ? ` · ${ref.ram_standard} RAM` : ""}`;
+
+            const vramDisp = archMeta.vramShort || ref.vram;
+            const canSnipe = o.group !== "cpu";
+
             return `
-              <button type="button" class="pricing-tile" data-open-create-hw="${escapeHtml(o.value)}" title="${escapeHtml(`${o.label}: ${ref.note}; ${srcTip}`)}">
-                <div class="pricing-tile-top">
-                  <span class="hw-badge ${hardwareBadgeClass(o.value)}">${escapeHtml(o.label)}</span>
-                  <span class="rate-src-tag ${isAnyLive ? "rate-src-live" : ""}">${escapeHtml(isAnyLive ? t("实测", "Live") : t("参考", "Est."))}</span>
+              <div class="pricing-card-v2" title="${escapeHtml(`${o.label} · ${ref.note}; ${srcTip}`)}">
+                <div class="pc-head">
+                  <div class="pc-title-wrap">
+                    <span class="pc-model">${escapeHtml(o.label)}</span>
+                    <span class="pc-arch-pill">${escapeHtml(archMeta.arch)}</span>
+                  </div>
+                  <span class="pc-src-pill ${isAnyLive ? "pc-src-live" : ""}">
+                    ${isAnyLive ? `<span class="pc-live-dot"></span>` : ""}
+                    ${escapeHtml(isAnyLive ? t("实测", "Live") : t("参考", "Est."))}
+                  </span>
                 </div>
-                <div class="pricing-rates">${mainRateHtml}</div>
-                <div class="pricing-sub">${escapeHtml(ref.vram)}${estH ? ` · ${escapeHtml(estH)}` : ""}</div>
-              </button>
+
+                <div class="pc-spec-line">
+                  <span class="pc-vram">${escapeHtml(vramDisp)}</span>
+                  <span class="pc-ram-hint">${escapeHtml(ref.supports_high_mem ? t("标准 / 高内存", "Std / Hi-RAM") : ref.ram_standard)}</span>
+                </div>
+
+                <div class="pc-spark-wrap">
+                  ${renderPricingSparkline(snap, o.value)}
+                </div>
+
+                <div class="pc-foot">
+                  <div class="pc-price-col">
+                    <div class="pc-price-main">${heroPriceHtml}</div>
+                    <div class="pc-price-sub">${escapeHtml(subMetaLine)}</div>
+                  </div>
+                  <div class="pc-actions">
+                    ${
+                      canSnipe
+                        ? `<button type="button" class="btn btn-ghost btn-xs pc-btn-snipe" data-quick-snipe-hw="${escapeHtml(o.value)}" title="${escapeHtml(t(`前往排队抢 ${o.label}`, `Queue sniper for ${o.label}`))}">${escapeHtml(t("抢卡", "Snipe"))}</button>`
+                        : ""
+                    }
+                    <button type="button" class="btn btn-card-launch btn-xs" data-open-create-hw="${escapeHtml(o.value)}">${escapeHtml(t("启动", "Launch"))}</button>
+                  </div>
+                </div>
+              </div>
             `;
           })
           .join("")}
@@ -1059,8 +1190,8 @@ export function renderOverviewTab(snap: Snapshot): string {
       <span class="expiry-inline ${expTone}" title="${escapeHtml(tip)}">
         ${escapeHtml(
           t(
-            `最近过期 ${nextExp.units.toFixed(2)} CU · ${shortDate} (${nextExp.days_until_expiry}天后${nextExp.source === "estimated" ? "·推算" : ""})`,
-            `Expires ${nextExp.units.toFixed(2)} CU · ${shortDate} (${nextExp.days_until_expiry}d${nextExp.source === "estimated" ? " est." : ""})`
+            `${nextExp.units.toFixed(1)} CU · ${nextExp.days_until_expiry}天后过期${nextExp.source === "estimated" ? "(估)" : ""}`,
+            `${nextExp.units.toFixed(1)} CU · exp ${nextExp.days_until_expiry}d${nextExp.source === "estimated" ? " est" : ""}`
           )
         )}
       </span>
@@ -1125,35 +1256,48 @@ export function renderOverviewTab(snap: Snapshot): string {
       ${cloud.error ? `<div class="inline-error">${escapeHtml(cloud.error)}</div>` : ""}
       ${alertsHtml}
 
-      <div class="kpi-grid kpi-grid-hero">
-        <div class="kpi kpi-balance-hero">
+      <div class="kpi-grid kpi-grid-komodo">
+        <div class="kpi kpi-komodo">
           <div class="kpi-label-row">
-            <span class="kpi-label">${escapeHtml(t("可用余额", "Balance"))}</span>
-            <span class="kpi-sub">${escapeHtml(est !== null && est !== undefined ? t(`按当前速率约可用 ${est} 小时`, `~${est}h left at current rate`) : t("无持续扣费 · 90 天有效期", "No active burn · 90d validity"))}</span>
+            <span class="kpi-label">${escapeHtml(t("可用余额", "Available Balance"))}</span>
+            ${expiryInlineHtml || `<span class="tiny-label">${escapeHtml(t("90天有效", "90d batch"))}</span>`}
           </div>
           <div class="kpi-balance-main">
             <div class="kpi-value ${balanceTone}">
               ${balance !== null ? `${balance.toFixed(2)}<span class="kpi-unit"> CU</span>` : "--"}
             </div>
-            ${expiryInlineHtml}
+            <span class="kpi-pct-tag">${balance !== null ? `${Math.min(100, Math.round(balancePct))}%` : "--"}</span>
           </div>
-          <div class="progress-track" aria-hidden="true">
-            <div class="progress-fill ${balanceTone}" style="width: ${balancePct.toFixed(1)}%"></div>
+          <div class="progress-track progress-track-komodo" aria-hidden="true">
+            <div class="progress-fill progress-fill-komodo ${balance !== null && balance < 5 ? "tone-danger" : balance !== null && balance < 25 ? "tone-warn" : ""}" style="width: ${balancePct.toFixed(1)}%"></div>
           </div>
+          <div class="kpi-sub">${escapeHtml(est !== null && est !== undefined ? t(`按当前速率约可用 ${est} 小时`, `~${est}h left at current rate`) : t("无持续扣费 · 按需计费", "No active burn · pay as you go"))}</div>
         </div>
 
-        <div class="kpi ${rate && rate > 0 ? "kpi-burning" : ""}">
-          <div class="kpi-label">${escapeHtml(t("消耗速率", "Burn Rate"))}</div>
+        <div class="kpi kpi-komodo ${rate && rate > 0 ? "kpi-burning" : ""}">
+          <div class="kpi-label-row">
+            <span class="kpi-label">${escapeHtml(t("当前消耗速率", "Burn Rate"))}</span>
+            <span class="kpi-dot-state ${rate && rate > 0 ? "dot-warn" : "dot-ok"}">${escapeHtml(rate && rate > 0 ? t("计费中", "Billing") : t("待机", "Idle"))}</span>
+          </div>
           <div class="kpi-value ${rateTone}">
-            ${rate !== null ? `${rate.toFixed(2)}<span class="kpi-unit"> /hr</span>` : "--"}
+            ${rate !== null ? `${rate.toFixed(2)}<span class="kpi-unit"> CU/hr</span>` : "--"}
           </div>
-          <div class="kpi-sub">${escapeHtml(rate && rate > 0 ? t("闲置期间也会按时计费", "Bills continuously while active") : t("零消耗待机", "Idle · 0 burn"))}</div>
+          <div class="progress-track progress-track-komodo" aria-hidden="true">
+            <div class="progress-fill progress-fill-komodo ${rate && rate > 0 ? "tone-warn" : ""}" style="width: ${rate && rate > 0 ? Math.min(100, Math.max(8, (rate / 20) * 100)).toFixed(1) : "0"}%"></div>
+          </div>
+          <div class="kpi-sub">${escapeHtml(rate && rate > 0 ? t("闲置期间也会按时计费", "Bills continuously while active") : t("零消耗待机中", "0 CU/hr standby"))}</div>
         </div>
 
-        <div class="kpi">
-          <div class="kpi-label">${escapeHtml(t("活跃实例", "Runtimes"))}</div>
-          <div class="kpi-value">${count}</div>
-          <div class="kpi-sub">${escapeHtml(activeHwSummary)}</div>
+        <div class="kpi kpi-komodo">
+          <div class="kpi-label-row">
+            <span class="kpi-label">${escapeHtml(t("活跃云端实例", "Active Runtimes"))}</span>
+            <span class="tiny-label">${escapeHtml(activeHwSummary)}</span>
+          </div>
+          <div class="kpi-value">${count}<span class="kpi-unit"> ${escapeHtml(t("台", "active"))}</span></div>
+          <div class="progress-track progress-track-komodo" aria-hidden="true">
+            <div class="progress-fill progress-fill-komodo" style="width: ${count > 0 ? Math.min(100, count * 25) : 0}%"></div>
+          </div>
+          <div class="kpi-sub">${escapeHtml(snap.keepalive?.enabled ? t("4m 后台静默保活已开启", "4m background keep-alive ON") : t("后台保活已关闭", "Keep-alive OFF"))}</div>
         </div>
       </div>
 
@@ -1233,20 +1377,34 @@ function renderCuLedgerCard(snap: Snapshot): string {
 
   const trend = ledger.daily_trend || [];
   const maxCu = Math.max(1, ...trend.map((d) => d.cu || 0));
-  const W = 420;
-  const H = 82;
-  const padX = 6;
-  const barW = trend.length > 0 ? Math.max(6, (W - padX * 2) / trend.length - 4) : 16;
+  const W = 760;
+  const H = 116;
+  const padL = 34;
+  const padR = 10;
+  const padT = 8;
+  const padB = 18;
+  const plotW = W - padL - padR;
+  const plotH = H - padT - padB;
+  const barW = trend.length > 0 ? Math.max(12, Math.min(34, plotW / trend.length - 12)) : 22;
+
+  const gridLines = [0, 0.5, 1].map((frac) => {
+    const y = padT + plotH * (1 - frac);
+    const val = (maxCu * frac).toFixed(maxCu >= 10 ? 0 : 1);
+    return `
+      <line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" stroke="currentColor" stroke-opacity="0.09" stroke-dasharray="${frac === 0 ? "" : "3 3"}" />
+      <text x="${padL - 5}" y="${(y + 3).toFixed(1)}" text-anchor="end" font-size="9" font-family="ui-monospace,monospace" fill="currentColor" opacity="0.45">${val}</text>
+    `;
+  }).join("");
 
   const barsSvg = trend
     .map((d, idx) => {
-      const slot = (W - padX * 2) / Math.max(1, trend.length);
-      const x = padX + idx * slot + (slot - barW) / 2;
-      const actH = Math.max(0, ((d.active_cu || 0) / maxCu) * (H - 18));
-      const idlH = Math.max(0, ((d.idle_cu || 0) / maxCu) * (H - 18));
+      const slot = plotW / Math.max(1, trend.length);
+      const x = padL + idx * slot + (slot - barW) / 2;
+      const actH = Math.max(0, ((d.active_cu || 0) / maxCu) * plotH);
+      const idlH = Math.max(0, ((d.idle_cu || 0) / maxCu) * plotH);
       const totalH = actH + idlH;
-      const yIdl = H - 14 - totalH;
-      const yAct = H - 14 - actH;
+      const yIdl = padT + plotH - totalH;
+      const yAct = padT + plotH - actH;
       const showLbl = idx === 0 || idx === trend.length - 1 || idx % 3 === 0;
       const tipText = t(
         `${d.date}: 总计 ${d.cu.toFixed(2)} CU (活跃 ${d.active_cu.toFixed(2)} / 闲置 ${d.idle_cu.toFixed(2)}, ${d.sessions} 会话)`,
@@ -1255,10 +1413,10 @@ function renderCuLedgerCard(snap: Snapshot): string {
       return `
         <g>
           <title>${escapeHtml(tipText)}</title>
-          ${idlH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yIdl.toFixed(1)}" width="${barW.toFixed(1)}" height="${idlH.toFixed(1)}" rx="2" fill="#f59e0b" opacity="0.85" />` : ""}
-          ${actH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${actH.toFixed(1)}" rx="2" fill="#3b82f6" />` : ""}
-          ${totalH <= 0.4 ? `<rect x="${x.toFixed(1)}" y="${(H - 16).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="currentColor" opacity="0.16" />` : ""}
-          ${showLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(H - 2).toFixed(1)}" text-anchor="middle" font-size="9" fill="currentColor" opacity="0.55">${escapeHtml(d.label)}</text>` : ""}
+          ${idlH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yIdl.toFixed(1)}" width="${barW.toFixed(1)}" height="${idlH.toFixed(1)}" rx="2.5" fill="#a1a1aa" opacity="0.7" />` : ""}
+          ${actH > 0.4 ? `<rect x="${x.toFixed(1)}" y="${yAct.toFixed(1)}" width="${barW.toFixed(1)}" height="${actH.toFixed(1)}" rx="2.5" fill="#e37400" />` : ""}
+          ${totalH <= 0.4 ? `<rect x="${x.toFixed(1)}" y="${(padT + plotH - 2).toFixed(1)}" width="${barW.toFixed(1)}" height="2" rx="1" fill="currentColor" opacity="0.14" />` : ""}
+          ${showLbl ? `<text x="${(x + barW / 2).toFixed(1)}" y="${(H - 4).toFixed(1)}" text-anchor="middle" font-size="9" font-family="ui-monospace,monospace" fill="currentColor" opacity="0.5">${escapeHtml(d.label)}</text>` : ""}
         </g>
       `;
     })
@@ -1338,9 +1496,9 @@ function renderCuLedgerCard(snap: Snapshot): string {
       <div class="ledger-chart-box">
         <div class="p0-strip-row">
           <span class="tiny-label">${escapeHtml(t("近 14 天每日 CU 消耗", "Daily CU Spend (14d)"))}</span>
-          <span class="tiny-label"><span style="color:#3b82f6">■ ${escapeHtml(t("活跃计算", "Active"))}</span> · <span style="color:#f59e0b">■ ${escapeHtml(t("闲置待机", "Idle"))}</span></span>
+          <span class="tiny-label"><span class="legend-dot legend-dot-active"></span>${escapeHtml(t("活跃计算", "Active"))} &nbsp; <span class="legend-dot legend-dot-idle"></span>${escapeHtml(t("闲置待机", "Idle"))}</span>
         </div>
-        <svg class="ledger-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${barsSvg}</svg>
+        <svg class="ledger-chart-svg" viewBox="0 0 ${W} ${H}" preserveAspectRatio="xMidYMid meet">${gridLines}${barsSvg}</svg>
       </div>
       ${historyHtml}
     </section>

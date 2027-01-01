@@ -6,6 +6,10 @@
   - Archived every chip's attempts and outcomes across both Headless API Sniper (including every chip in multi-target fallback chains) and Web Sniper (including Chrome companion extension miss reports), surviving chip switches, hot reloads, restarts, and offline daemon handoffs.
   - Added one-time idempotent startup migration (`backfill_from_hub_log()`) importing earlier `[sniper]` / `[web_sniper]` entries from `logs/colabhub.log` so existing rounds are preserved.
   - Added `colab_sniper(action="logs"|"export_logs", mode="all"|"poll"|"web", log_hardware=..., log_level=..., log_search=..., log_limit=..., log_offset=...)` and an interactive **Full Archive** viewer in the Sniper dashboard with per-chip quick pills, mode/level/keyword filters, newest-first pagination (`+200` / `+1000`), path copy, and chronological `.log` export.
+- **Dashboard Visual Redesign (Komodo Neutral Light/Dark + Vast.ai Hardware Pricing Cards, `ui/src/views/overview.ts`, `ui/src/styles.css`, `ui/src/app.ts`)**:
+  - Adopted a cohesive shadcn/ui zinc surface hierarchy (`#FAFAFA` / `#FFFFFF` light, `#09090B` / `#111114` dark) with Colab warm amber (`#E37400`) as the single restrained brand accent, eliminating rainbow pill clutter and fixing light-mode log box contrast.
+  - Redesigned **Hardware & Pricing** into a responsive 3-column equal-height card grid with `All / GPU / TPU / CPU` segmented filters, clean architecture & full VRAM labels (zero truncation), real 7-day heatmap mini sparklines, tabular hero `CU/hr` pricing, and direct one-click **Launch** / **Snipe** actions.
+  - Upgraded the top quota KPI trio, active runtime `System Info` bar + dark-ink resource meter cards (VRAM / RAM / Disk), and the 14-day CU Ledger chart to full-width hairline-divided Komodo styling.
 
 ## v1.6.1 (2027-01-01)
 - Preserved caller-supplied timezone (`now_dt.tzinfo`) in `evaluate_off_peak_window()` and `next_off_peak_start()` on UTC CI runners.
