@@ -2,48 +2,36 @@ import { defineConfig } from 'vitepress'
 
 const sidebar = [
   {
-    text: '入门指南',
+    text: '指南',
     collapsed: false,
     items: [
-      { text: '文档总览', link: '/' },
-      { text: '快速开始', link: '/guide/getting-started' },
-      { text: '原生面板导览', link: '/guide/dashboard' },
-      { text: '典型工作流', link: '/guide/workflows' },
+      { text: '概述', link: '/' },
+      { text: '安装与登录', link: '/guide/getting-started' },
+      { text: '界面说明', link: '/guide/dashboard' },
+      { text: '常见用法', link: '/guide/workflows' },
     ],
   },
   {
-    text: '算力治理与任务',
+    text: '功能',
     collapsed: false,
     items: [
-      { text: '云端看门狗与 CU 账单', link: '/features/watchdog-and-cost' },
-      { text: '脱钩长任务与 0-Token 遥测', link: '/features/detached-jobs' },
-      { text: '进阶抢卡队列 (Sniper)', link: '/features/gpu-sniper' },
+      { text: '自动关机与账单', link: '/features/watchdog-and-cost' },
+      { text: '后台任务', link: '/features/detached-jobs' },
+      { text: '自动抢卡', link: '/features/gpu-sniper' },
+      { text: 'SSH 与端口转发', link: '/features/ssh-and-ports' },
+      { text: '代理设置', link: '/features/proxy-engine' },
+      { text: '保活与守护进程', link: '/features/keepalive-and-daemon' },
+      { text: 'Google Drive 与密钥', link: '/features/drive-and-secrets' },
     ],
   },
   {
-    text: '连接、网络与韧性',
+    text: '参考',
     collapsed: false,
     items: [
-      { text: 'ControlMaster SSH 与端口转发', link: '/features/ssh-and-ports' },
-      { text: '零依赖 6 级免 TUN 代理', link: '/features/proxy-engine' },
-      { text: '保活、独立守护与零重启', link: '/features/keepalive-and-daemon' },
-      { text: 'Drive 自愈与密钥保险库', link: '/features/drive-and-secrets' },
-    ],
-  },
-  {
-    text: 'API 与配置参考',
-    collapsed: false,
-    items: [
-      { text: 'MCP 工具参考 (38 Tools)', link: '/reference/mcp-tools' },
+      { text: 'MCP 工具', link: '/reference/mcp-tools' },
       { text: '配置与数据目录', link: '/reference/configuration' },
-    ],
-  },
-  {
-    text: '架构与运维',
-    collapsed: false,
-    items: [
-      { text: '系统架构与安全设计', link: '/architecture/overview' },
-      { text: '常见问题与故障排查', link: '/architecture/troubleshooting' },
+      { text: '架构说明', link: '/architecture/overview' },
+      { text: '常见问题', link: '/architecture/troubleshooting' },
       { text: '更新日志', link: '/changelog' },
     ],
   },
@@ -52,8 +40,7 @@ const sidebar = [
 export default defineConfig({
   lang: 'zh-CN',
   title: 'Antigravity-ColabHub',
-  description:
-    '面向 Google Antigravity 的原生 Google Colab MCP App 工作台技术文档：官方 OAuth、云端看门狗与 CU 账单、脱钩长任务、显存验收抢卡、ControlMaster SSH 端口转发、免 TUN 代理与零重启热重载。',
+  description: '在 Google Antigravity 中管理 Google Colab 实例的 MCP 插件与桌面面板。',
   base: '/Antigravity-ColabHub/',
   cleanUrls: true,
   lastUpdated: true,
@@ -65,19 +52,19 @@ export default defineConfig({
 
   themeConfig: {
     logo: '/logo.svg',
-    siteTitle: 'ColabHub Docs',
+    siteTitle: 'ColabHub',
 
     nav: [
-      { text: '入门', link: '/guide/getting-started', activeMatch: '^/guide/' },
-      { text: '功能指南', link: '/features/watchdog-and-cost', activeMatch: '^/features/' },
-      { text: 'MCP API', link: '/reference/mcp-tools', activeMatch: '^/reference/' },
-      { text: '架构', link: '/architecture/overview', activeMatch: '^/architecture/' },
+      { text: '指南', link: '/guide/getting-started', activeMatch: '^/guide/' },
+      { text: '功能', link: '/features/watchdog-and-cost', activeMatch: '^/features/' },
+      { text: 'MCP 工具', link: '/reference/mcp-tools', activeMatch: '^/reference/' },
+      { text: '常见问题', link: '/architecture/troubleshooting', activeMatch: '^/architecture/' },
       {
         text: 'v1.2.0',
         items: [
           { text: '更新日志', link: '/changelog' },
-          { text: 'GitHub 仓库', link: 'https://github.com/HyosungSink/Antigravity-ColabHub' },
-          { text: '提交 Issue', link: 'https://github.com/HyosungSink/Antigravity-ColabHub/issues' },
+          { text: 'GitHub', link: 'https://github.com/HyosungSink/Antigravity-ColabHub' },
+          { text: 'Issues', link: 'https://github.com/HyosungSink/Antigravity-ColabHub/issues' },
         ],
       },
     ],
@@ -104,7 +91,7 @@ export default defineConfig({
     },
 
     lastUpdated: {
-      text: '最后更新于',
+      text: '最后更新',
     },
 
     search: {
@@ -112,14 +99,14 @@ export default defineConfig({
       options: {
         translations: {
           button: {
-            buttonText: '搜索文档',
+            buttonText: '搜索',
             buttonAriaLabel: '搜索文档',
           },
           modal: {
-            noResultsText: '未找到相关文档',
-            resetButtonTitle: '清除搜索条件',
+            noResultsText: '没有找到相关内容',
+            resetButtonTitle: '清空',
             footer: {
-              selectText: '选择',
+              selectText: '打开',
               navigateText: '切换',
               closeText: '关闭',
             },
@@ -129,7 +116,7 @@ export default defineConfig({
     },
 
     footer: {
-      message: '基于 MIT License 开源 · Built for Google Antigravity',
+      message: 'MIT License',
       copyright: 'Copyright © 2026–present HyosungSink',
     },
   },

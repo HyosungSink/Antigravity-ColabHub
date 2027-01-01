@@ -1,61 +1,59 @@
-# 配置项、数据目录与环境变量参考
+# 配置与数据目录
 
-## 数据目录与持久化文件
+## 数据目录
 
-ColabHub 默认将所有运行时数据保存在 Antigravity 分配的 `${PLUGIN_DATA}` 目录（macOS/Linux 默认为 `~/.gemini/antigravity/plugin_data/colabhub/`）：
+运行时数据默认存放在 `~/.gemini/antigravity/plugin_data/colabhub/`（可通过 `--data-dir` 或 `COLABHUB_DATA_DIR` 修改）：
 
-| 路径 | 用途 | 是否包含敏感明文 |
-| :--- | :--- | :---: |
-| `settings.json` | 偏好设置、费率校准缓存、看门狗策略、代理配置、密钥掩码元数据 | 否（原子写 `os.replace`） |
-| `cu_ledger.json` | 持久化 CU 消费账单流水与活跃会话核算状态 | 否 |
-| `detached_jobs.json` | 云端脱钩长任务注册表与最新 0-Token 遥测缓存 | 否 |
-| `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话状态（Endpoint / Kernel ID） | 仅短期代理令牌 |
-| `ssh/id_ed25519` (+ `.pub`) | 自动生成的专用 Ed25519 SSH 密钥（权限 `0600`） | 本机私钥（仅当前用户可读） |
-| `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` 复用 Socket（过长路径自动回退 `/tmp/ch-ssh-<uid>/`） | 否 |
-| `daemon.pid` / `daemon.lock` / `daemon_status.json` | 独立守护进程单实例锁、PID 与心跳状态 | 否 |
-| `reload.trigger` | `supervisor.py` 零重启热重载触发信号文件 | 否 |
-| `logs/colabhub.log` / `logs/daemon.log` | 保活、看门狗、抢卡、SSH 与守护进程运行日志（已自动脱敏） | 否 |
+| 文件 | 用途 | 备注 |
+| :--- | :--- | :--- |
+| `settings.json` | 偏好设置、费率缓存、代理配置、关机默认值、密钥掩码元信息 | 原子写盘（`os.replace`） |
+| `cu_ledger.json` | 历史 CU 消耗记录 | 最多保留 500 条会话 |
+| `detached_jobs.json` | 后台任务元信息与最近解析结果 | 不含密钥明文 |
+| `accounts/<hash>/sessions.json` | 按账号隔离的 Colab 会话缓存（Endpoint / Kernel ID） | 仅含短期代理令牌 |
+| `ssh/id_ed25519` (+ `.pub`) | 自动生成的 SSH 密钥 | `0600` 权限，仅本机用户可读 |
+| `ssh/cm-<hash>.sock` | OpenSSH `ControlMaster` Socket | 路径过长时自动回退到 `/tmp/ch-ssh-<uid>/` |
+| `daemon.pid` / `daemon.lock` / `daemon_status.json` | 独立后台进程锁与状态 | 自动退出时清理 PID |
+| `reload.trigger` | `supervisor.py` 热重载触发文件 | 写入后自动消费 |
+| `logs/colabhub.log` / `logs/daemon.log` | 运行日志 | 已过滤密钥明文 |
 
-### 系统凭据库（OS Keychain）槽位
+### 系统钥匙串条目
 
-| Keyring Service 名 | 存储内容 |
+| Service 名称 | 存储内容 |
 | :--- | :--- |
-| `colabhub-accounts` | Google Colab 官方 OAuth 凭据（按账号 ID 隔离加密存储） |
-| `colabhub-secrets` | 零泄漏密钥保险库用户自定义环境变量明文（仅 `app_secrets` 可写，对 LLM 不可见） |
+| `colabhub-accounts` | 各 Google 账号的 OAuth 凭据 |
+| `colabhub-secrets` | 用户在设置页添加的环境变量明文 |
 
----
-
-## `settings.json` 核心配置项
+## `settings.json` 字段
 
 | 字段 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `keep_alive_enabled` | `bool` | `true` | 是否默认开启 4 分钟防断连静默保活 |
+| `keep_alive_enabled` | `bool` | `true` | 是否开启 4 分钟后台保活 |
 | `poll_interval_seconds` | `int` | `15` | 面板自动刷新间隔（`0 / 15 / 30 / 60` 秒） |
-| `default_accelerator` | `str` | `"CPU"` | 新建服务器默认硬件规格 |
-| `auto_check_updates` | `bool` | `true` | 启动时静默检查 GitHub Release 新版本 |
-| `balance_floor_cu` | `float` | `0.0` | 账户余额底线硬熔断阈值（`0` 表示关闭） |
-| `default_spending_cap_cu` | `float` | `0.0` | 默认单次会话消费上限（`0` 表示不限） |
-| `default_keep_paths` | `str` | `""` | 默认停机前同步路径（逗号分隔） |
-| `default_keep_dest_dir` | `str` | `"/content/drive/MyDrive/colabhub_keep"` | Keep Plan 云端 Drive 同步目录 |
-| `default_keep_local_dir` | `str` | `""` | Keep Plan 本机 Mac 拉回目录（免挂 Drive） |
-| `proxy_auto_discover` | `bool` | `true` | 无 TUN 且无系统代理时自动发现本机 Clash 端口（`auto_local`） |
-| `proxy_enabled` | `bool` | `false` | 是否启用固定独立免 TUN 代理 |
-| `proxy_url` | `str` | `""` | 主独立代理地址（`http://`、`https://`、`socks5://`、`socks5h://`） |
-| `proxy_fallback_urls` | `str` | `""` | 备用代理故障转移池（逗号分隔，自动 60s 熔断切换） |
-| `proxy_bypass` | `str` | `"localhost,127.0.0.1,::1"` | 绕过代理规则（支持通配符、CIDR、端口规则） |
-| `pricing_url` | `str` | `""` | 自定义远端费率 JSON（留空用默认源，填 `off` 禁用远端同步） |
+| `default_accelerator` | `str` | `"CPU"` | 新建实例时的默认机型 |
+| `auto_check_updates` | `bool` | `true` | 启动时检查 GitHub Release |
+| `balance_floor_cu` | `float` | `0.0` | 余额下限（`0` 为关闭） |
+| `default_spending_cap_cu` | `float` | `0.0` | 默认单次会话消费上限（`0` 为不限） |
+| `default_keep_paths` | `str` | `""` | 停机前默认备份的远端路径（逗号分隔） |
+| `default_keep_dest_dir` | `str` | `"/content/drive/MyDrive/colabhub_keep"` | Drive 备份目录 |
+| `default_keep_local_dir` | `str` | `""` | 本机拉回目录 |
+| `proxy_auto_discover` | `bool` | `true` | 无 TUN 且无系统代理时自动探测本地端口 |
+| `proxy_enabled` | `bool` | `false` | 是否启用固定独立代理 |
+| `proxy_url` | `str` | `""` | 固定独立代理地址 |
+| `proxy_fallback_urls` | `str` | `""` | 备用代理列表（逗号分隔） |
+| `proxy_bypass` | `str` | `"localhost,127.0.0.1,::1"` | 绕过代理的地址规则 |
+| `web_bridge_port` | `int` | `19731` | 网页抢卡本地桥接首选端口 |
+| `web_bridge_token` | `str` | 自动生成 | 网页抢卡本地桥接 Token |
+| `pricing_url` | `str` | `""` | 自定义远端费率 JSON 地址（填 `off` 禁用） |
 | `idle_alert_minutes` | `int` | `20` | 关闭保活时的闲置提醒阈值（分钟） |
-| `low_balance_threshold` | `float` | `20.0` | 低余额预警阈值（CU） |
-| `console_history_limit` | `int` | `10` | 控制台持久化历史条数（`1–50`） |
+| `low_balance_threshold` | `float` | `20.0` | 低余额提醒阈值（CU） |
+| `console_history_limit` | `int` | `10` | 控制台历史记录条数（`1–50`） |
 
----
+## 环境变量
 
-## 支持的环境变量
-
-| 环境变量 | 说明 |
+| 变量名 | 说明 |
 | :--- | :--- |
-| `COLABHUB_DATA_DIR` | 覆盖默认持久化数据目录（也可通过 `--data-dir` 传入） |
-| `COLABHUB_APP_HTML` | 开发调试时指定自定义 `dashboard.html` 路径，免重打包即时生效 |
-| `COLABHUB_SUPERVISED` | 由 `supervisor.py` 自动注入为 `"1"`，启用零重启热重载 |
-| `AGY_POWERTOOLS_PROXY_SPEC` | `agy-powertools` 注入的免 TUN 规范（支持 `<url>\|<bypass>` 格式，ColabHub 自动退让） |
-| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 启动前外部注入的代理环境变量（优先级高于内置独立代理，启动后由认证回环中继接管） |
+| `COLABHUB_DATA_DIR` | 指定数据目录，覆盖默认路径 |
+| `COLABHUB_APP_HTML` | 开发前端时直接指定本地 `dashboard.html` 路径 |
+| `COLABHUB_SUPERVISED` | 由 `supervisor.py` 自动设为 `"1"` |
+| `AGY_POWERTOOLS_PROXY_SPEC` | `agy-powertools` 传入的代理规范（`<url>\|<bypass>`），自动识别 |
+| `HTTPS_PROXY` / `HTTP_PROXY` / `NO_PROXY` | 外部进程代理环境变量 |

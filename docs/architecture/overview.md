@@ -1,91 +1,67 @@
-# 系统架构与安全设计
+# 架构说明
 
-## 总体架构分层
+## 进程与数据流
 
 ```text
-┌─────────────────────────────────────────────────────────────────────────────┐
-│                        Google Antigravity Host                              │
-│   ┌───────────────────────────────┐     ┌────────────────────────────────┐  │
-│   │ Native MCP App UI (Webview)   │     │ AI Agent (LLM Tool Calls)      │  │
-│   │ ui://colabhub/dashboard.html  │     │ 31 MODEL_AND_APP tools         │  │
-│   │ 37 tools (含 6 个 app_* 工具)  │     │ (无法访问 app_auth/app_secrets) │  │
-│   └───────────────┬───────────────┘     └───────────────┬────────────────┘  │
-└───────────────────┼─────────────────────────────────────┼───────────────────┘
-                    └──────────────────┬──────────────────┘
-                                       ▼ MCP JSON-RPC (stdio)
-                     ┌──────────────────────────────────────┐
-                     │ supervisor.py (Zero-Restart Hot-Swap)│
-                     └─────────────────┬────────────────────┘
-                                       ▼
-                     ┌──────────────────────────────────────┐
-                     │ server.py (FastMCP Server)           │
-                     │ • auth_adapter   • proxy_tunnel      │
-                     │ • watchdog       • cu_ledger         │
-                     │ • detached_jobs  • sniper            │
-                     │ • ssh_tunnel     • drive_mount       │
-                     │ • secrets_vault  • updater           │
-                     └──────┬───────────────────┬───────────┘
-                            │                   │
-       ┌────────────────────▼─────┐    ┌────────▼────────────────────────┐
-       │ daemon.py (独立后台守护)  │    │ LoopbackProxyRelay (127.0.0.1)  │
-       │ 关 IDE 仍保活/熔断/记账   │    │ 6 级路由 + 故障转移 + SSL-Safe  │
-       └──────────────────────────┘    └────────┬────────────────────────┘
-                                                │ HTTPS / WSS / SSH-WS
-                                                ▼
-                     ┌──────────────────────────────────────┐
-                     │ Google Colab Cloud VM                │
-                     │ • Jupyter Kernel + Contents API      │
-                     │ • /tmp/colabhub_jobs/<job_id>/       │
-                     │ • /tmp/colabhub_watchdog/watchdog.py │
-                     │ • /colab/ssh (ControlMaster 多路复用)│
-                     │ • /content/drive (FUSE + 原地自愈)    │
-                     └──────────────────────────────────────┘
+Antigravity Host
+ ├── Native MCP App UI (ui://colabhub/dashboard.html, 全部 38 个工具)
+ └── AI Agent (32 个模型可见工具，无法访问 app_* 内部工具)
+        │ MCP JSON-RPC (stdio)
+        ▼
+ supervisor.py (保持 stdio 连接，按需重启 server.py)
+        │
+        ▼
+ server.py (FastMCP Server)
+  ├── daemon.py                 独立后台进程（关闭 IDE 后继续保活、费用检查与记账）
+  ├── web_sniper_bridge.py      127.0.0.1:19731（接收浏览器扩展与 Webhook）
+  └── LoopbackProxyRelay        127.0.0.1:<随机端口>（统一处理代理与 NO_PROXY）
+        │ HTTPS / WSS / /colab/ssh
+        ▼
+ Google Colab VM
+  ├── Jupyter Kernel & Contents API
+  ├── /tmp/colabhub_jobs/<job_id>/
+  ├── /tmp/colabhub_watchdog/watchdog.py
+  ├── /colab/ssh (OpenSSH ControlMaster 复用)
+  └── /content/drive (Google Drive FUSE)
 ```
 
----
-
-## 服务端模块职责树
+## 目录结构
 
 ```text
 server/
-├── supervisor.py       # Stdio Hot-Swap Supervisor（~150ms 零重启热重载）
-├── daemon.py           # 脱离 IDE 独立守护进程（flock 单实例 + 0 实例自退）
-├── server.py           # FastMCP 服务入口、37 个工具注册与快照聚合
-├── auth_adapter.py     # 官方 google-colab-cli OAuth + OS Keychain 多账号封装
-├── secrets_vault.py    # OS Keychain 密钥保险库、静默内存注入与输出脱敏
-├── proxy_tunnel.py     # 零依赖纯 Python 6 级免 TUN 代理、故障转移池、SSL-Safe 管道与 RFC 6455 WS
-├── proxy_detect.py     # macOS/Win/Linux/WSL 系统代理、TUN 路由与本地端口扫描
-├── watchdog.py         # 云端 VM 自毁看门狗、+2h 续期、成本硬熔断与 Keep Plan 双轨同步
-├── cu_ledger.py        # 持久化双轨 CU 消费账单与活跃/闲置统计
-├── detached_jobs.py    # 云端脱钩长任务托管与 0-Token tqdm/Loss/Auto-ETA/报错解析
-├── sniper.py           # 进阶抢卡（Min VRAM 防降级、优先级回退、防重复开卡、预约、初始化）
-├── ssh_bridge.py       # 多账号免 TUN OpenSSH ProxyCommand 桥接与 Ed25519 自动密钥
-├── ssh_tunnel.py       # 单连接 ControlMaster 管理器与多路复用本地端口转发
-├── drive_mount.py      # Google 官方 credentials-propagation Drive 挂载与 FUSE 原地自愈
-├── keepalive.py        # 4 分钟静默 WebSocket 保活调度器
-├── runtime_manager.py  # 实例生命周期、硬件/机房探针与内核管理
-├── kernel_executor.py  # 同步 Python/Bash/Notebook 执行引擎
-├── file_transfer.py    # 云端单文件与整目录同步传输
-├── pricing.py          # 三层动态费率表（实测自动校准 > 远端 > 内置）
-├── renewal.py          # 90 天 FIFO 滚动过期估算
-├── alerts.py           # 90 分钟闲置倒计时与低余额预警
-└── updater.py          # 白名单域名 + SHA-256 + Zip Slip + 脏 Git 保护热更新器
+├── supervisor.py         stdio 监督进程，支持热重载 server.py
+├── daemon.py             独立后台守护进程（单实例文件锁 + 空闲自动退出）
+├── server.py             MCP 工具注册与状态聚合入口
+├── auth_adapter.py       OAuth 流程与系统钥匙串多账号存储
+├── secrets_vault.py      系统钥匙串环境变量管理、内存注入与输出脱敏
+├── proxy_tunnel.py       标准库 HTTP/HTTPS/SOCKS5/WebSocket 转发与备用代理切换
+├── proxy_detect.py       系统代理、TUN 路由与本地端口探测
+├── watchdog.py           云端自动关机脚本部署、费用上限检查与停机前备份
+├── cu_ledger.py          历史 CU 消耗记录与活跃/闲置拆分
+├── detached_jobs.py      云端后台任务管理与本地正则日志解析
+├── web_sniper_bridge.py  浏览器抢卡自动接管、Webhook 与 Chrome 扩展本地桥接
+├── sniper.py             后台轮询抢卡、显存检查、超时对账与 429 退避
+├── ssh_bridge.py         OpenSSH ProxyCommand 桥接与 Ed25519 密钥管理
+├── ssh_tunnel.py         ControlMaster 管理与本地端口转发
+├── drive_mount.py        Google Drive 挂载与 FUSE 异常重挂
+├── keepalive.py          4 分钟后台保活调度
+├── runtime_manager.py    实例创建、接管、硬件探测与内核管理
+├── kernel_executor.py    同步 Python/Bash/Notebook 执行
+├── file_transfer.py      文件与目录上传下载
+├── pricing.py            实测/远端/内置三层费率目录
+├── renewal.py            90 天过期时间估算
+├── alerts.py             闲置与低余额提示
+└── updater.py            GitHub Release 检查、SHA-256 校验与更新安装
+
+extension/                Chrome / Edge MV3 伴生扩展（网页抢卡）
+ui/                       TypeScript + esbuild 单文件 MCP App 前端
+docs/                     VitePress 在线文档
 ```
 
----
+## 安全设计要点
 
-## 安全与隐私边界设计
-
-1. **严格的 `visibility: ["app"]` 权限隔离**
-   - `app_auth`、`app_secrets`、`app_proxy`、`app_settings` 等涉及 OAuth 授权码、密钥明文、代理凭证与热更新覆写的工具全部仅对原生面板可见，彻底隔离于 LLM 决策链之外。
-2. **零明文落盘与全链路输出脱敏**
-   - OAuth Refresh Token 与用户自定义密钥均加密存于 macOS Keychain / 系统凭据库；远端执行注入只驻留进程内存；`scrub_secrets()` 对所有返回值与本地日志做明文掩码。
-3. **进程内认证回环代理防本机未授权借用**
-   - `LoopbackProxyRelay` 仅绑定 `127.0.0.1`，并强制校验每进程随机生成的 128-bit Basic Token（未认证请求直接返回 `HTTP 407`）。
-4. **热更新四重安全门禁**
-   - 下载与重定向 URL 严格校验 GitHub 官方白名单域名；
-   - 强制校验发布包 `SHA256SUMS` 摘要（不匹配立即拦截并清除缓存）；
-   - 解压前逐项校验防止 Zip Slip 路径穿越；
-   - 检测到未提交 Git 脏工作区时拒绝覆写，保护开发者本地修改。
-5. **原子写盘防配置损坏**
-   - `settings.json`、`cu_ledger.json`、`detached_jobs.json` 全部通过同目录临时文件 + `fsync` + `os.replace` 原子写入，防止并发或异常断电导致 JSON 损坏。
+- **前端/模型工具隔离**：涉及 OAuth 授权、用户密钥、代理配置与更新安装的 6 个 `app_*` 工具设置了 `visibility: ["app"]`，不会暴露给模型。
+- **凭据不落明文**：OAuth Token 和用户自定义环境变量保存在系统钥匙串；远端执行时只注入进程内存，并在返回输出和写日志前替换已知明文。
+- **本地服务隔离**：回环代理和网页抢卡桥接都只绑定 `127.0.0.1`。回环代理要求每次请求的 Basic 认证令牌，网页桥接校验随机 Token 并限制 CORS 来源为浏览器扩展与 `colab.research.google.com`。
+- **更新校验**：插件更新只允许下载 GitHub 官方域名下的发布包，校验 `SHA256SUMS`、检查压缩包内路径穿越，并在检测到 Git 未提交修改时拒绝覆盖。
+- **原子写入**：持久化 JSON 文件都先写临时文件再 `fsync` + `os.replace`，避免中途退出写坏配置。

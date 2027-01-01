@@ -1,58 +1,60 @@
-# 抢卡队列：网页端抢卡（路线 1）与后台 CLI 抢卡
+# 自动抢卡
 
-Google Colab 稀缺高端卡（`H100 / G4 / A100 80GB / L4 / V6E1`）在高峰期常出现旧 CLI 通道（`/tun/m/assign`）30 秒边缘超时（HTTP 503）且分配权重低于网页端的问题。Antigravity-ColabHub 提供**双模式抢卡**：
+Google Colab 的高端卡（`H100 / G4 / A100 80GB / L4`）在高峰期经常缺货，另外 `google-colab-cli` 当前走的 `/tun/m/assign` 接口在分配慢时容易卡在 30 秒返回 HTTP 503。
 
-1. **网页抢卡 · 路线 1（推荐 · 最高权重）**：由真实浏览器走 Colab Web 原生分配通道，抢到瞬间由 [server/web_sniper_bridge.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/web_sniper_bridge.py) 自动接管（`_adopt_assignment()`）并串联显存验收、密钥内存注入、Watchdog 与初始化任务；
-2. **后台 CLI 抢卡（无浏览器模式）**：由 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端纯后台轮询，适合夜间定时挂机与多账号轮询。
+ColabHub 提供两种抢卡方式：
 
----
+1. **浏览器抢卡 + 自动接管**：在真实浏览器里走 Colab 网页端分配，抢到后由 ColabHub 自动接管。高峰期成功率更高。
+2. **后台轮询抢卡**：不打开浏览器，由服务端在后台定时尝试分配，适合夜间挂机或多账号轮询。
 
-## 一、路线 1：网页端抢卡 + 本地自动接管（Web Adopt）
+## 方式一：浏览器抢卡 + 自动接管
 
-### 原理解耦：浏览器负责抢，ColabHub 负责干活
-你在 Chrome / Edge 的 `https://colab.research.google.com/` 上抢到的任意 GPU 实例，会立即出现在同一 Google 账号的 `client.list_assignments()` 中，并携带完整的 `runtime_proxy_info (url + token)`。
+你在 Chrome / Edge 的 `https://colab.research.google.com/` 上连上的任意实例，都会立即出现在同一账号的 `client.list_assignments()` 结果里，并带有完整的代理地址和临时令牌。
 
-ColabHub 的路线 1 通过 **本地 `127.0.0.1` 鉴权回环桥接**（默认固定端口 `19731`，持久化随机 Token，零 Cookie 窃取、严格 CORS 白名单）实现三种无缝接入方式：
+[server/web_sniper_bridge.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/web_sniper_bridge.py) 在本机启动一个只监听 `127.0.0.1` 的 HTTP 服务（默认端口 `19731`，带随机持久化 Token），支持三种配合方式：
 
-| 接入方式 | 是否需要安装扩展 | 触发延迟 | 适用场景 |
-| :--- | :---: | :---: | :--- |
-| **手动浏览器连接 + Web Adopt** | 无需扩展 | 5–8 秒（或点击「立即接管」瞬时接管） | 临时手动在 Colab 网页点连接后无缝转入 ColabHub 控制台 / SSH / 看门狗 |
-| **搭配 `colab-gpu-grabber` Webhook** | 已有第三方 MIT 扩展 | `< 100 ms`（Webhook 瞬时唤醒） | 已使用 `colab-gpu-grabber` v3.2.2，将 ColabHub Webhook URL 填入自定义推送即可 |
-| **内置 Chrome MV3 伴生扩展（`extension/`）** | 30 秒加载仓库自带扩展 | `< 100 ms`（双向联动） | 在 Antigravity 面板下发目标顺位，由浏览器自动切卡连接并实时回传状态 |
-
-### 接管后全自动流水线
-开启「网页接管监听」时，ColabHub 会先快照当前存量实例（`baseline_endpoints`）避免误接旧卡。一旦浏览器抢到新实例并触发 Webhook 或巡检命中，自动依次执行：
-
-1. **无缝纳管**：调用 `engine.adopt_web_assignment()` 注册为托管会话并设为当前激活实例；
-2. **内存静默密钥注入**：若 OS Keychain 密钥保险库已配置启用项，自动注入内核环境变量（绝不写云端磁盘）；
-3. **真实硬件与显存验收**：运行硬件探针获取真实 GPU 型号、显存与 GCP 机房；若设置了 `min_vram_gb=80` 且勾选「显存不达标自动释放重抽」，实测 40GB 降级 A100 时立即释放并继续等待；
-4. **自动部署云端看门狗**：按预设自动下发 `max_runtime_minutes`、`idle_stop_minutes`、`spending_cap_cu` 与 Keep Plan；
-5. **自动启动初始化长任务**：若配置了 `init_script`，自动以脱钩后台任务（`colab_job_start`）运行并发送 macOS 系统通知。
-
-### 安全与人工介入约束
-- **零 Cookie 窃取**：扩展不申请 `cookies` 权限，所有回环请求仅限 `127.0.0.1` + Bearer Token 校验，仅允许 `chrome-extension://` 与 `https://colab.research.google.com` 跨域来源；
-- **人机验证严格暂停**：伴生扩展在每次操作前均检测 Google 登录态与 reCAPTCHA / 人机验证弹窗；一旦触发，立即停止一切点击并回调 `POST /api/pause_human` 发出桌面提醒，等待你自己在 Chrome 中手动处理后点击恢复。
-
-### 本地桥接端点一览（`http://127.0.0.1:19731`）
-
-| 端点 | 鉴权 | 用途 |
+| 用法 | 需要装扩展吗 | 触发方式 |
 | :--- | :---: | :--- |
-| `GET /health` | 无需 | 存活探测（不返回任何敏感信息） |
-| `POST /webhook/<token>` | 路径 Token | 通用 Webhook（直接兼容 `colab-gpu-grabber` 自定义推送与 `curl`） |
-| `GET /api/state` | Bearer Token | 伴生扩展拉取 Antigravity 下发的目标卡型、顺位与暂停状态 |
-| `POST /api/heartbeat` | Bearer Token | 伴生扩展上报轮次、当前尝试卡型与标签页状态 |
-| `POST /api/acquired` | Bearer Token | 伴生扩展上报网页已连上算力，瞬时触发自动接管 |
-| `POST /api/pause_human` | Bearer Token | 检测到登录过期或人机验证时上报暂停并通知人工介入 |
+| 手动在浏览器点连接 | 不需要 | 每 8 秒巡检一次发现新实例，或点面板「立即接管当前网页实例」 |
+| 搭配 `colab-gpu-grabber`（MIT） | 使用你现有的扩展 | 把面板的 Webhook URL 填入扩展的自定义推送，抢到后立刻触发接管 |
+| 使用仓库自带的 Chrome 扩展（`extension/`） | 加载仓库内扩展 | 在 Antigravity 里设好目标机型，扩展自动操作已打开的 Colab 页面并回传状态 |
 
-### 伴生扩展安装步骤（30 秒）
-1. 在 Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启右上角「开发者模式」；
-2. 点击「加载已解压的扩展程序」，选择插件内的 `extension/` 目录（默认 `~/.gemini/config/plugins/colabhub/extension`）；
-3. 在 Antigravity ColabHub「排队抢卡 → 网页抢卡 · 路线 1」复制 **Bridge 地址** 与 **Bridge Token**，填入扩展弹窗并点击「保存并测试连接」。
+### 接管后会做什么
 
-### `colab_web_sniper` 调用示例
+开启监听时，ColabHub 会先记下当前账号已经运行着的实例列表，只对之后**新出现**的实例触发接管：
+
+1. 调用 `adopt_web_assignment()` 把实例加入本地管理并设为当前会话；
+2. 如果配置了钥匙串环境变量，注入到远端内核内存；
+3. 检测真实 GPU 型号、显存和机房区域。如果设置了 `min_vram_gb` 且开启了 `auto_reject_low_vram=True`，显存不够（例如只要 80GB 却分到 40GB A100）会自动停止该实例继续等；
+4. 如果配置了自动关机参数，自动部署云端关机脚本；
+5. 如果填了 `init_script`，自动作为后台任务执行，并发送 macOS 通知。
+
+### 隐私与人工验证处理
+
+- 伴生扩展不申请 `cookies` 权限，也不请求任何外部域名，只和本地 `127.0.0.1` 以及 `colab.research.google.com` 通信。
+- 每次点击前都会检查登录状态和 reCAPTCHA / 人机验证弹窗。如果出现验证，扩展会立刻停止操作并通知 ColabHub 暂停，等你自己在浏览器里处理完再点继续。
+
+### 本地桥接接口（`http://127.0.0.1:19731`）
+
+| 路径 | 认证方式 | 用途 |
+| :--- | :--- | :--- |
+| `GET /health` | 无 | 健康检查 |
+| `POST /webhook/<token>` | URL 中的 Token | 接收 `colab-gpu-grabber` 或自定义 Webhook 触发接管 |
+| `GET /api/state` | Bearer Token | 扩展读取当前监听状态和目标卡型 |
+| `POST /api/heartbeat` | Bearer Token | 扩展上报当前轮次和页面状态 |
+| `POST /api/acquired` | Bearer Token | 扩展通知网页已连接，触发接管 |
+| `POST /api/pause_human` | Bearer Token | 遇到登录过期或人机验证时上报暂停 |
+
+### 安装自带 Chrome 扩展
+
+1. 在 Chrome 打开 `chrome://extensions`（Edge 打开 `edge://extensions`），开启「开发者模式」。
+2. 点击「加载已解压的扩展程序」，选择 `~/.gemini/config/plugins/colabhub/extension`。
+3. 点击扩展图标，填入 ColabHub 抢卡页显示的 Bridge 地址和 Token，点「保存并测试连接」。
+
+### 工具示例
 
 ```text
-# 1. 启动网页接管监听（配合浏览器手动点连、colab-gpu-grabber Webhook 或伴生扩展）
+# 开启网页接管监听
 colab_web_sniper(
   action="start",
   accelerator="H100",
@@ -64,47 +66,29 @@ colab_web_sniper(
   init_script="pip install -q vllm && nvidia-smi"
 )
 
-# 2. 如果你已在浏览器手动连上了一张卡，直接一句话立即接管
+# 浏览器里已经连上了一台机器，直接接管
 colab_web_sniper(action="adopt_now", max_runtime_minutes=120)
 ```
 
----
+## 方式二：后台轮询抢卡
 
-## 二、后台 CLI 抢卡队列（无浏览器模式）
-
-无需打开浏览器时，仍可使用 `colab_sniper_start` 在后台纯 CLI 轮询抢卡，支持以下核心机制：
-
-### 1. 最低显存验收（Min VRAM Guard · 防 A100 40G 降级）
-Google Colab 申请 `A100` 时可能会分配 40GB 或 80GB 两种显存版本。设置 `min_vram_gb=80` 后：
-- 抢到实例后自动执行硬件探针读取真实 `nvidia-smi` 总显存；
-- 内置合理容差（`>= 20GB` 时容差 `2.0GB`，确保实测 `79.3 GB` 的 A100-SXM4-80GB 正常通过验收）；
-- 若实测为 `40.0 GB` 不达标，立即记录 `vram_rejections`、调用 `stop_runtime` 释放降级实例止损，并在下一周期继续重抽。
-
-### 2. 多规格优先级回退队列（Priority Fallback Queue）
-通过 `fallback_accelerators` 按严格优先级依次尝试多种规格，支持为单个条目附加 `:highmem` 或 `:std` 修饰符：
+不方便开浏览器时，可以用 [server/sniper.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/sniper.py) 在服务端后台轮询：
 
 ```text
 colab_sniper_start(
-  accelerator="H100",
-  fallback_accelerators="A100,L4,T4:highmem",
-  interval=30
+  accelerator="A100",
+  fallback_accelerators="L4,T4:highmem",
+  min_vram_gb=24,
+  interval=30,
+  start_at="01:30",
+  init_script="pip install -q vllm && nvidia-smi"
 )
 ```
 
-每轮轮询都会优先尝试 `H100` -> 再降级 `A100` -> 再降级 `L4` -> 最后 `T4 (High-RAM)`。
+主要行为说明：
 
-### 3. 防重复开卡对账（Anti-Duplicate Allocation Guard）
-网络抖动时，`client.assign()` 可能在 Google 已经成功分配 GPU 后才于本机侧报 `ReadTimeout`、`HTTP 503` 或 `SSLEOFError`。ColabHub 每次申请前先快照 `before_eps`，仅当请求抛出不确定类网络/超时异常时重新拉取 `list_assignments`，若发现新增端点 `after_eps - before_eps` 则直接接管，避免重复开出多张付费卡。
-
-### 4. HTTP 429 指数退避与 `Retry-After` 遵循
-遇 HTTP 429 或限流提示时自动触发退避：
-
-```text
-wait = min(300, max(base * 2^min(n, 4), Retry-After))
-```
-
-其中 `n` 为连续 429 次数，基础间隔 `base` 支持 `15–300` 秒自定义。
-
-### 5. 预约定时开抢与抢后自动初始化
-- **`start_at`**：支持本地 `HH:MM`（如 `"02:30"`，若今日已过自动顺延至明日）或完整 ISO 8601 时间戳；
-- **`init_script`**：抢到并通过显存验收后自动以脱钩后台任务（`colab_job_start`）执行初始化命令并触发 macOS 系统通知。
+- **显存检查（`min_vram_gb`）**：分配成功后读取真实 `nvidia-smi` 显存（>= 20GB 时留 2GB 容差，避免把实测 79.3GB 的 80GB A100 误拒）。不达标则自动释放并重试。
+- **多卡顺位（`fallback_accelerators`）**：按顺序依次尝试，单项支持 `:highmem` 或 `:std` 后缀。
+- **超时对账**：如果申请请求抛出超时或 502/503/504 等不确定错误，下一轮重试前会先查 `list_assignments()` 对比前后差异；如果后台其实已经分出了新卡，直接接管，避免重复开卡。
+- **429 退避**：遇到限流按 `min(300, max(base * 2^min(n, 4), Retry-After))` 延长等待（`n` 为连续 429 次数，上限 300 秒）。
+- **预约时间（`start_at`）**：支持本地 `HH:MM`（已过当天则顺延次日）或完整 ISO 时间戳。

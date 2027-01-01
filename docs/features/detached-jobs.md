@@ -1,58 +1,40 @@
-# 脱钩长任务托管与 0-Token 遥测
+# 后台任务
 
-同步执行工具（`run_colab_code` / `run_colab_shell`）受限于单次请求超时与 WebSocket 长连接稳定性，不适合持续数小时的模型训练或推理批处理。**Detached Jobs（[server/detached_jobs.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/detached_jobs.py)）**彻底解决这一痛点。
+`run_colab_code` 和 `run_colab_shell` 适合跑几十秒到一两分钟的脚本，受单次工具超时限制，不适合持续数小时的训练。需要长时间运行时，可以用后台任务功能（[server/detached_jobs.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/detached_jobs.py)）。
 
----
+## 运行方式
 
-## 1. 云端脱钩架构
+调用 `colab_job_start` 或在控制台点击「后台运行」后，服务端会做这几件事，然后立刻返回 `job_id`：
 
-调用 `colab_job_start`（或在控制台点击「后台脱钩运行」）后，ColabHub 在数秒内完成以下操作并立即返回 `job_id`：
+1. 在云端虚拟机创建 `/tmp/colabhub_jobs/<job_id>/`，写入：
+   - `payload.py` 或 `payload.sh`：提交的代码、命令或上传的本地脚本；
+   - `runner.py`：以独立进程组（`start_new_session=True`）启动子进程，设置 `PYTHONUNBUFFERED=1`，把 stdout 和 stderr 持续写入 `output.log`；
+   - `pid`、`exit_code`、`finished_at`：进程状态文件；
+   - `eta_until`：预计结束时间戳，供云端自动关机脚本参考，避免训练中途被误判为空闲。
+2. 如果在设置里启用了系统钥匙串密钥，会直接注入到子进程环境变量中，不会写进 `/tmp` 下的文件。
+3. 本机在 `<data_dir>/detached_jobs.json` 记录任务元信息，重启 Antigravity 后仍可继续查日志。
+4. 传入 `auto_stop_on_complete=True` 时，任务退出后 `runner.py` 会调用 `google.colab.runtime.unassign()` 自动释放虚拟机。
 
-1. 在 Colab VM 上创建隔离工作目录 `/tmp/colabhub_jobs/<job_id>/`：
-   - `payload.py` 或 `payload.sh`：用户提交的代码、命令或本地脚本文件；
-   - `runner.py`：以 `start_new_session=True`（独立 POSIX 进程组）拉起子进程，设置 `PYTHONUNBUFFERED=1`，合并 stdout/stderr 实时落盘至 `output.log`；
-   - `pid` / `exit_code` / `finished_at`：进程状态文件；
-   - `eta_until`：Auto-ETA 保护时间戳，联动云端看门狗防止误停机。
-2. 密钥保险库中已启用的环境变量通过子进程内存 `env` 静默注入，**绝不写入 `/tmp` 下的任何脚本或日志文件**。
-3. 本机 `<data_dir>/detached_jobs.json` 持久化任务元数据，即使重启 Antigravity 也能随时继续追踪日志。
-4. 若启用 `auto_stop_on_complete=True`，任务结束后 `runner.py` 会自动调用 `google.colab.runtime.unassign()` 释放实例停止计费。
+## 本地日志解析
 
----
+调用 `colab_job_logs(job_id=...)` 时，ColabHub 会在本地直接用正则分析拉回的日志文本（不消耗模型 Token），提取以下信息：
 
-## 2. 0-LLM-Token 本地遥测解析器
+- **进度与剩余时间**：识别 `tqdm` / Rich 进度条、`Step 1200/5000`、`Epoch 3/10`，也支持脚本主动打印 `COLABHUB_PROGRESS: 42.5%` 或 `PROGRESS: 42/100`。如果日志里没有自带剩余时间，会按已运行时间和当前百分比推算 ETA，并同步写入虚拟机的 `eta_until`。
+- **Loss 曲线**：解析常见的键值对日志和 HuggingFace Trainer 字典日志，例如：
 
-调用 `colab_job_logs(job_id=...)` 或在控制台点击「查看日志/曲线」时，ColabHub 在本地使用纯 Python 正则解析日志流（**0 LLM Token 消耗**），自动提取四类关键信息：
+  ```text
+  Step 100/1000 | loss: 2.4500 | val_loss: 2.6100 | lr: 1e-4
+  {'loss': 1.8200, 'eval_loss': 1.9500, 'learning_rate': 8e-5, 'epoch': 2}
+  ```
 
-### ① 进度识别与 Auto-ETA
-支持自动识别以下主流训练进度格式（按优先级匹配）：
-- **`tqdm` / Rich 进度条**：`45%|████▌     | 450/1000 [03:12<03:54, 2.34it/s]` → 提取百分比、步数、速率与原生剩余时间；
-- **自定义进度信号**：在脚本中打印 `COLABHUB_PROGRESS: 42.5%` 或 `PROGRESS: 42/100`；
-- **Step / Iter / Epoch 日志**：`Step 1200/5000`、`Epoch 3/10`。
+  区分 `loss` / `train_loss` 与 `val_loss` / `eval_loss`，最多保留 80 个采样点用于在控制台绘制折线图。
+- **报错定位**：标出包含 `Traceback`、`CUDA out of memory`、`OutOfMemoryError`、`RuntimeError`、`ERROR`、`Segmentation fault`、`Killed` 的行号，控制台点击即可滚动到对应行。
+- **日志脱敏**：返回前调用 `scrub_secrets()` 替换掉已配置的密钥明文。
 
-当日志未提供原生 ETA 时，解析器自动按已耗时与完成百分比线性外推 **Auto-ETA**，并在下次轮询时将预计完成时间戳写入 VM 的 `eta_until` 文件通知云端看门狗。
-
-### ② 实时 Loss 与指标提取
-自动兼容 HuggingFace Trainer 字典日志与常规键值日志：
-
-```text
-Step 100/1000 | loss: 2.4500 | val_loss: 2.6100 | lr: 1e-4
-{'loss': 1.8200, 'eval_loss': 1.9500, 'learning_rate': 8e-5, 'epoch': 2}
-```
-
-解析器会严格区分 `val_loss / eval_loss` 与 `loss / train_loss`（避免误匹配），提取至最多 80 个等距下采样点，在控制台直接绘制零依赖 **SVG 双曲线折线图**。
-
-### ③ 报错与 Traceback 行高亮
-自动扫描 `Traceback`、`CUDA out of memory`、`OutOfMemoryError`、`RuntimeError`、`ERROR`、`Segmentation fault`、`Killed` 等致命异常，记录精确行号并在 UI 顶部生成**可点击跳转的报错行按钮**。
-
-### ④ 密钥自动脱敏
-所有拉回的 `log_text` 均经过 `scrub_secrets()` 清洗，确保即便脚本误打印了环境变量也不会泄露给模型或用户屏幕。
-
----
-
-## 3. 常用工具调用示例
+## 示例
 
 ```text
-# 启动本地训练脚本（完结后自动停机）
+# 提交本地脚本并在结束后自动停止实例
 colab_job_start(
   file_path="./train.py",
   label="resnet50-finetune",
@@ -60,12 +42,12 @@ colab_job_start(
   auto_stop_on_complete=True
 )
 
-# 增量拉取尾部 200 行日志与 0-Token 遥测
+# 查看尾部 200 行日志及解析后的进度/指标
 colab_job_logs(job_id="job-a1b2c3d4", tail_lines=200)
 
-# 按字节偏移增量追看（适合长训练低开销轮询）
+# 按字节偏移增量读取
 colab_job_logs(job_id="job-a1b2c3d4", offset_bytes=65536)
 
-# 优雅终止整个进程组（含 DataLoader / DDP 子进程，不停止 VM）
+# 终止任务进程组（保留虚拟机）
 colab_job_stop(job_id="job-a1b2c3d4")
 ```

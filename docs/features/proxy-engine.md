@@ -1,54 +1,46 @@
-# 零依赖 6 级免 TUN 代理引擎
+# 代理设置
 
-[server/proxy_tunnel.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/proxy_tunnel.py) 与 [server/proxy_detect.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/proxy_detect.py) 完全基于 **Python 标准库**（`socket` / `ssl` / `select` / `struct`）实现，**零 `PySocks` / `socksio` / `python-socks` 第三方依赖**，覆盖 OAuth、Colab REST API、文件传输、Jupyter 内核 WebSocket、4 分钟静默保活、OpenSSH 桥接与 GitHub 热更新全链路。
+[server/proxy_tunnel.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/proxy_tunnel.py) 和 [server/proxy_detect.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/proxy_detect.py) 只用 Python 标准库实现了 HTTP、HTTPS、SOCKS5/SOCKS5h 和 WebSocket 代理转发，不需要额外装 `PySocks`，也不要求打开系统全局 TUN。
 
----
+ColabHub 内部启动一个只监听 `127.0.0.1` 的本地回环代理（带随机 Basic 认证），统一接管 OAuth、Colab API、文件上传下载、Jupyter WebSocket、后台保活、SSH 桥接和插件更新的流量。每次建立连接时动态决定上游出口，修改代理设置后直接生效，不需要重启服务。
 
-## 6 级智能路由优先级
+## 路由优先级
 
-ColabHub 的常驻认证回环中继（`LoopbackProxyRelay`，监听 `127.0.0.1:<随机端口>` + 每进程随机 Basic Token）会在**每次建连时动态解析路由**，任何修改或外部开关变化均**零重启即时生效**：
+按以下顺序从高到低匹配：
 
-| 优先级 | 路由模式 | 触发条件 | 代理失效行为 |
+| 顺序 | 模式 | 触发条件 | 代理不可用时的行为 |
 | :---: | :--- | :--- | :--- |
-| **1** | `powertools` | 检测到 `agy-powertools` 开启免 TUN（支持 `settings.json` 与 `AGY_POWERTOOLS_PROXY_SPEC` 管道格式） | 严格退让复用（`proxyEnabled: false` 时正确忽略残留环境变量） |
-| **2** | `env` | 外部进程显式注入 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 严格复用 |
-| **3** | `self` | 用户在面板勾选固定独立代理（支持 `http://` / `https://` / `socks5://` / `socks5h://` 及**备用代理故障转移池**） | 严格失败（HTTP 502）或切换至池中下一健康节点，绝不静默泄漏直连 |
-| **4** | `system` | 操作系统已启用代理（macOS `scutil --proxy` / Windows 注册表 / Linux GNOME `gsettings` / WSL） | 代理退出或不可达时清缓存并**自动回退直连** |
-| **5** | `auto_local` | **无 TUN 且无系统代理**，且未关闭「自动发现」：`<1ms` TCP 探活本机常见端口（`7897/7890/10808/10809/1080/20171`）并验证连通 Colab | 内存临时态生效（不写死配置），代理关闭后**自动回退直连** |
-| **6** | `direct` | 已检测到系统内核 TUN（如 macOS `utun5`）或用户选择强制直连 | 直接经内核网络栈出站 |
+| 1 | `powertools` | 检测到 `agy-powertools` 启用了免 TUN 代理（同时读取其配置和环境变量） | 沿用其配置（如果 `proxyEnabled: false`，会忽略残留环境变量） |
+| 2 | `env` | 进程启动前已设置 `HTTPS_PROXY` / `HTTP_PROXY` / `ALL_PROXY` | 沿用环境变量 |
+| 3 | `self` | 在设置页手动开启了独立代理（支持 `http://`、`https://`、`socks5://`、`socks5h://`） | 尝试备用代理列表；全部不可用时报错（HTTP 502），不会偷偷切直连 |
+| 4 | `system` | 读取到系统代理（macOS `scutil --proxy` / Windows 注册表 / Linux `gsettings` / WSL） | 代理退出后清除缓存并回退直连 |
+| 5 | `auto_local` | 既没开 TUN 也没开系统代理，且开启了「自动发现本机代理端口」：扫描 `7897 / 7890 / 10808 / 10809 / 1080 / 20171` 并测试连通性 | 仅在内存中生效，代理关闭后自动回退直连 |
+| 6 | `direct` | 检测到系统 TUN 路由（如 macOS `utun5`），或手动关闭了自动发现 | 直接由系统网络栈发包 |
 
----
+## 与 Clash / Mihomo / v2ray 配合
 
-## 如何与 Clash / Mihomo / v2ray 搭配？
+| 本机状态 | ColabHub 的处理方式 | 是否需要额外配置 |
+| :--- | :--- | :--- |
+| 开启了 TUN 模式 | 检测到 `utun` 路由，面板显示 `系统 TUN`，跳过本地端口扫描，避免套两层代理 | 不需要 |
+| 关了 TUN，开了系统代理 | 自动读取系统代理并转发过去 | 不需要 |
+| TUN 和系统代理都关了 | 自动扫描 `7897` 等常见端口，连通后临时走 `自动免 TUN` | 不需要 |
+| 非标准端口或带用户名密码 | 在设置页勾选固定独立代理，填入完整 URL 后保存 | 手动填一次 |
+| 海外网络直连，不希望误扫本地端口 | 在设置页取消勾选「自动发现本机代理端口」 | 取消勾选即可 |
 
-| 你的本机 Clash 状态 | ColabHub 自动表现 | 需要手动操作吗？ |
-| :--- | :--- | :---: |
-| **开了 Clash TUN 模式** | 识别到 `utun` 路由（如 `utun5 / 198.18.0.1`），显示 **`系统 TUN (utun5)`**，跳过本地端口扫描，避免双重代理 | 无需配置 |
-| **关了 TUN，开了「系统代理」** | 自动读取 macOS `scutil --proxy`，显示 **`系统代理`** 并直连 Clash 端口 | 无需配置 |
-| **关了 TUN，也关了「系统代理」** | 毫秒级扫描发现本机 `7897` 端口并验证通过，显示 **`自动免 TUN`** 临时接管 | 无需配置 |
-| **使用非标准端口或带账密代理** | 勾选「固定指定独立代理端口」填入 URL（如 `socks5://user:pass@127.0.0.1:1088`） | 保存即生效 |
-| **海外直连 / 防止误连本地端口** | 取消勾选「自动发现本机代理端口」，进入 **`强制应用层直连`** | 一键切换 |
+## 备用代理切换
 
----
-
-## 备用代理故障转移池（自动熔断与恢复）
-
-在设置页「备用代理故障转移池」中可填入多个备用代理（逗号分隔），例如：
+使用固定独立代理时，可以在设置页的「备用代理」里填多个地址（用逗号隔开）：
 
 ```text
 主代理: http://127.0.0.1:7897
-备用池: socks5://127.0.0.1:7898, http://127.0.0.1:10809
+备用代理: socks5://127.0.0.1:7898, http://127.0.0.1:10809
 ```
 
-- 当主代理发生连接拒绝、超时或认证失败时，ColabHub 自动将该节点标记为**熔断冷却 60 秒**，并立即无缝切换至池中下一个健康节点；
-- 冷却期满后自动重新纳入候选，实现自动恢复；
-- 设置页会实时展示当前处于冷却中的异常节点与剩余秒数。
+主代理出现连接拒绝、超时或认证失败时，会被临时标记冷却 60 秒，期间自动切换到下一个可用地址；60 秒后恢复候选。
 
----
+## 实现细节
 
-## 底层协议与工程细节
-
-- **SOCKS5 / SOCKS5h 远程 DNS**：默认通过 `ATYP=0x03` 发送目标域名给代理端解析，杜绝本地 DNS 污染与泄漏；完整支持 RFC 1929 用户名/密码认证。
-- **单线程 SSL-Safe 双向管道**：当上游代理为 `https://`（`ssl.SSLSocket`）时，自动切换单线程非阻塞多路复用状态机（显式处理 OpenSSL `pending()`、`SSLWantReadError`、`SSLWantWriteError` 与背压），避免多线程并发操作同一 `SSL*` 对象引发崩溃或死锁。
-- **明文 HTTP 绝对 URI 转发**：普通 `http://` 请求经过 `http://`/`https://` 上游代理时直接发绝对 URI，避免向不支持 `CONNECT :80` 的代理发送 CONNECT 握手。
-- **全链路统一绕过规则（NO_PROXY）**：`LoopbackProxyRelay` 统一执行通配符（`*.cn`）、后缀（`.corp.local`）、CIDR（`10.0.0.0/8`）及端口级（`host:8443`）绕过规则，同时覆盖 `requests`、`AuthorizedSession`、`google-colab-cli` 与 `websocket-client`。
+- **SOCKS5h 远端解析**：通过 `ATYP=0x03` 把目标域名交给代理端解析，支持 RFC 1929 用户名密码认证。
+- **HTTPS 上游代理**：当上游代理本身是 `https://` 时，改用单线程非阻塞循环处理 `ssl.SSLSocket` 双向读写，避免多线程并发操作同一个 OpenSSL 对象导致卡死。
+- **明文 HTTP**：走 HTTP/HTTPS 上游代理时发送绝对 URI，不强制对 80 端口发 `CONNECT`。
+- **绕过规则（`NO_PROXY`）**：统一在回环代理层匹配通配符（`*.cn`）、域名后缀（`.corp.local`）、CIDR（`10.0.0.0/8`）和带端口规则（`host:8443`）。
