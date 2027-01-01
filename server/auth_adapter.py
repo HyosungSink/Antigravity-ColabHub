@@ -140,22 +140,25 @@ def has_account_token(account_id: str) -> bool:
     return bool(_read_account_token(account_id))
 
 
-def _read_account_token(account_id: str) -> Optional[str]:
+def _read_account_token_with_source(
+    account_id: str, *, bypass_cache: bool = False
+) -> tuple[Optional[str], bool]:
     key = normalize_account_id(account_id)
     if not key:
-        return None
+        return None, False
     cache_key = (str(get_data_dir()), key)
     now = time.monotonic()
-    with _token_cache_lock:
-        cached = _token_mem_cache.get(cache_key)
-        if cached is not None and (now - cached[0]) < TOKEN_MEM_CACHE_TTL_SEC:
-            return cached[1]
+    if not bypass_cache:
+        with _token_cache_lock:
+            cached = _token_mem_cache.get(cache_key)
+            if cached is not None and (now - cached[0]) < TOKEN_MEM_CACHE_TTL_SEC:
+                return cached[1], True
     try:
         tok = keyring.get_password(MULTI_KEYRING_SERVICE, key)
         if tok:
             with _token_cache_lock:
                 _token_mem_cache[cache_key] = (now, tok)
-            return tok
+            return tok, False
         # Smooth migration fallback if user previously authenticated in colab-monitor
         legacy = keyring.get_password(LEGACY_MONITOR_KEYRING_SERVICE, key)
         if legacy:
@@ -165,11 +168,16 @@ def _read_account_token(account_id: str) -> Optional[str]:
                 pass
             with _token_cache_lock:
                 _token_mem_cache[cache_key] = (now, legacy)
-            return legacy
-        return None
+            return legacy, False
+        return None, False
     except Exception as exc:
         logger.warning("Failed reading token for account %s: %s", key, exc)
-        return None
+        return None, False
+
+
+def _read_account_token(account_id: str) -> Optional[str]:
+    tok, _ = _read_account_token_with_source(account_id)
+    return tok
 
 
 def _write_account_token(account_id: str, token_json: str) -> None:
@@ -214,6 +222,12 @@ def _refresh_request() -> Request:
 def _safe_close_session(sess: Any) -> None:
     if sess is None:
         return
+    auth_req_sess = getattr(sess, "_auth_request_session", None)
+    if auth_req_sess is not None and auth_req_sess is not sess:
+        try:
+            auth_req_sess.close()
+        except Exception:
+            pass
     try:
         sess.close()
     except Exception:
@@ -363,33 +377,47 @@ def load_credentials_for_account(
 
     lock = _get_account_lock(aid)
     with lock:
-        token_json = _read_account_token(aid)
+        token_json, from_mem = _read_account_token_with_source(aid)
         if not token_json:
             return None, f"账号 {aid} 的本地授权凭据已丢失，请重新授权", aid
 
-        try:
-            creds = Credentials.from_authorized_user_info(
-                json.loads(token_json), PUBLIC_SCOPES
-            )
-        except Exception as exc:
-            logger.warning("Corrupt token JSON for %s: %s", aid, exc)
-            return None, f"账号 {aid} 的授权凭据损坏，请重新授权", aid
+        def _parse_and_refresh(raw_tok: str) -> tuple[Optional[Credentials], Optional[str], bool]:
+            try:
+                c = Credentials.from_authorized_user_info(
+                    json.loads(raw_tok), PUBLIC_SCOPES
+                )
+            except Exception as exc:
+                logger.warning("Corrupt token JSON for %s: %s", aid, exc)
+                return None, f"账号 {aid} 的授权凭据损坏，请重新授权", True
 
-        if not creds.valid:
-            if creds.expired and creds.refresh_token:
-                try:
-                    req = _refresh_request()
+            if not c.valid:
+                if c.expired and c.refresh_token:
                     try:
-                        creds.refresh(req)
-                    finally:
-                        _safe_close_session(getattr(req, "session", None))
-                    _write_account_token(aid, creds.to_json())
-                    invalidate_session_pool(aid)
-                except Exception as exc:
-                    logger.warning("Token refresh failed for %s: %s", aid, exc)
-                    return None, f"账号 {aid} 授权已过期，请重新登录 ({exc})", aid
-            else:
-                return None, f"账号 {aid} 授权无效，请重新登录 Google Colab", aid
+                        req = _refresh_request()
+                        try:
+                            c.refresh(req)
+                        finally:
+                            _safe_close_session(getattr(req, "session", None))
+                        _write_account_token(aid, c.to_json())
+                        invalidate_session_pool(aid)
+                    except Exception as exc:
+                        logger.warning("Token refresh failed for %s: %s", aid, exc)
+                        return None, f"账号 {aid} 授权已过期，请重新登录 ({exc})", True
+                else:
+                    return None, f"账号 {aid} 授权无效，请重新登录 Google Colab", True
+            return c, None, False
+
+        creds, err, retryable = _parse_and_refresh(token_json)
+        if creds is None and retryable and from_mem:
+            invalidate_token_cache(aid)
+            fresh_tok, _ = _read_account_token_with_source(aid, bypass_cache=True)
+            if not fresh_tok:
+                return None, f"账号 {aid} 的本地授权凭据已丢失，请重新授权", aid
+            if fresh_tok != token_json:
+                creds, err, _ = _parse_and_refresh(fresh_tok)
+
+        if creds is None:
+            return None, err, aid
 
         return creds, None, aid
 
@@ -498,6 +526,7 @@ def _get_or_create_session(
             creds, auth_request=Request(session=refresh_sess)
         )
         session._auth_request_session = refresh_sess
+        session._pool_slot = (pool_slot or "default").strip() or "default"
         session.trust_env = False
         adapter = HTTPAdapter(pool_connections=8, pool_maxsize=8)
         session.mount("https://", adapter)
@@ -557,6 +586,7 @@ def format_network_error(exc: Exception) -> str:
     if isinstance(
         exc,
         (
+            TimeoutError,
             requests.exceptions.ReadTimeout,
             requests.exceptions.ConnectTimeout,
             requests.exceptions.Timeout,
@@ -576,6 +606,7 @@ def fetch_raw_ccu_info(
     account_id: Optional[str] = None,
     max_retries: int = 3,
     total_budget: float = 15.0,
+    pool_slot: Optional[str] = None,
 ) -> dict[str, Any]:
     """Fetch Colab CCU balance/burn rate with Keep-Alive reuse and bounded retry on TLS/proxy drops."""
     env = Prod()
@@ -585,6 +616,7 @@ def fetch_raw_ccu_info(
         COLAB_CLIENT_AGENT_HEADER["key"]: COLAB_CLIENT_AGENT_HEADER["value"],
     }
     cur_session = session
+    eff_slot = (pool_slot or getattr(session, "_pool_slot", None) or "ccu").strip() or "ccu"
     deadline = time.monotonic() + max(2.0, float(total_budget))
     retries_allowed = max(0, int(max_retries))
     backoffs = (0.35, 0.75, 1.35)
@@ -633,7 +665,7 @@ def fetch_raw_ccu_info(
             time.sleep(delay)
             if creds is not None:
                 cur_session = _get_or_create_session(
-                    creds, account_id=account_id, force_new=True
+                    creds, account_id=account_id, force_new=True, pool_slot=eff_slot
                 )
             elif account_id:
                 invalidate_session_pool(account_id)
@@ -678,9 +710,15 @@ def list_assignments_with_retry(
     account_id: Optional[str] = None,
     max_retries: int = 2,
     total_budget: float = 15.0,
+    pool_slot: Optional[str] = None,
 ) -> list[Any]:
     """Read-only list_assignments() wrapper with session rotation on transient TLS/proxy drops."""
     cur_client = client
+    eff_slot = (
+        pool_slot
+        or getattr(getattr(client, "session", None), "_pool_slot", None)
+        or "assignments"
+    ).strip() or "assignments"
     deadline = time.monotonic() + max(2.0, float(total_budget))
     retries_allowed = max(0, int(max_retries))
     backoffs = (0.35, 0.85)
@@ -718,7 +756,7 @@ def list_assignments_with_retry(
             time.sleep(delay)
             if creds is not None:
                 fresh_sess = _get_or_create_session(
-                    creds, account_id=account_id, force_new=True
+                    creds, account_id=account_id, force_new=True, pool_slot=eff_slot
                 )
                 cur_client = DualEngineClient(
                     Prod(),
@@ -953,6 +991,7 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
         except Exception as exc:
             logger.debug("Skipped cleaning gpu_leases for %s: %s", removed_id, exc)
     else:
+        invalidate_token_cache(None)
         invalidate_session_pool(None)
         try:
             from public_api import clear_specs_mem_cache

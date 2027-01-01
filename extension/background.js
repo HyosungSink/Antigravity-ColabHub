@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.7.7";
+const EXT_VERSION = "1.7.8";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -43,7 +43,127 @@ const DEFAULT_RUNTIME = {
 let tickInFlight = false;
 let runGeneration = 0;
 let pendingImmediateTick = false;
+const PASSIVE_TABS_SESSION_KEY = "passiveUsageTabs";
+const RECENT_CLOSED_TABS_SESSION_KEY = "recentClosedUsageTabs";
+const TAB_CLOSED_DEDUP_WINDOW_MS = 10000;
 const passiveUsageTabs = new Map();
+const recentClosedUsageTabs = new Map();
+
+function hasSessionStorage() {
+  return Boolean(
+    typeof chrome !== "undefined" &&
+      chrome.storage &&
+      chrome.storage.session &&
+      typeof chrome.storage.session.get === "function" &&
+      typeof chrome.storage.session.set === "function"
+  );
+}
+
+async function loadPassiveUsageTabs() {
+  if (hasSessionStorage()) {
+    try {
+      const data = await chrome.storage.session.get([PASSIVE_TABS_SESSION_KEY]);
+      const obj = data && data[PASSIVE_TABS_SESSION_KEY];
+      if (obj && typeof obj === "object") {
+        passiveUsageTabs.clear();
+        for (const [k, v] of Object.entries(obj)) {
+          if (v && typeof v === "object") {
+            const numKey = Number(k);
+            passiveUsageTabs.set(Number.isFinite(numKey) && String(numKey) === k ? numKey : k, v);
+          }
+        }
+      }
+    } catch {}
+  }
+  return passiveUsageTabs;
+}
+
+async function savePassiveUsageTabs() {
+  if (!hasSessionStorage()) return;
+  try {
+    const obj = {};
+    for (const [k, v] of passiveUsageTabs.entries()) {
+      obj[String(k)] = v;
+    }
+    await chrome.storage.session.set({ [PASSIVE_TABS_SESSION_KEY]: obj });
+  } catch {}
+}
+
+async function setPassiveUsageTab(tabId, entry) {
+  await loadPassiveUsageTabs();
+  passiveUsageTabs.set(tabId, entry);
+  await savePassiveUsageTabs();
+}
+
+async function getPassiveUsageTab(tabId) {
+  await loadPassiveUsageTabs();
+  return passiveUsageTabs.get(tabId) || null;
+}
+
+async function deletePassiveUsageTab(tabId) {
+  await loadPassiveUsageTabs();
+  const prev = passiveUsageTabs.get(tabId) || null;
+  if (prev) {
+    passiveUsageTabs.delete(tabId);
+    await savePassiveUsageTabs();
+  }
+  return prev;
+}
+
+async function getPassiveUsageTabsSnapshot() {
+  await loadPassiveUsageTabs();
+  return new Map(passiveUsageTabs);
+}
+
+async function clearRecentClosedTab(tabKey) {
+  const key = String(tabKey);
+  recentClosedUsageTabs.delete(key);
+  if (hasSessionStorage()) {
+    try {
+      const data = await chrome.storage.session.get([RECENT_CLOSED_TABS_SESSION_KEY]);
+      const obj = data && data[RECENT_CLOSED_TABS_SESSION_KEY];
+      if (obj && typeof obj === "object" && key in obj) {
+        const nextObj = { ...obj };
+        delete nextObj[key];
+        await chrome.storage.session.set({ [RECENT_CLOSED_TABS_SESSION_KEY]: nextObj });
+      }
+    } catch {}
+  }
+}
+
+async function claimTabClosedEvent(tabKey) {
+  const key = String(tabKey);
+  const nowMs = Date.now();
+  // Synchronous in-memory claim FIRST (using local SW clock) so concurrent pagehide + tabs.onRemoved never race.
+  const memPrev = recentClosedUsageTabs.get(key) || 0;
+  if (memPrev > 0 && nowMs - memPrev < TAB_CLOSED_DEDUP_WINDOW_MS) {
+    return false;
+  }
+  recentClosedUsageTabs.set(key, nowMs);
+  if (hasSessionStorage()) {
+    try {
+      const data = await chrome.storage.session.get([RECENT_CLOSED_TABS_SESSION_KEY]);
+      const obj = data && data[RECENT_CLOSED_TABS_SESSION_KEY];
+      if (obj && typeof obj === "object") {
+        const storedTs = Number(obj[key] || 0);
+        if (storedTs > 0 && storedTs !== nowMs && nowMs - storedTs < TAB_CLOSED_DEDUP_WINDOW_MS) {
+          recentClosedUsageTabs.set(key, storedTs);
+          return false;
+        }
+      }
+      const nextObj = {};
+      for (const [k, ts] of recentClosedUsageTabs.entries()) {
+        if (nowMs - ts < TAB_CLOSED_DEDUP_WINDOW_MS) {
+          nextObj[k] = ts;
+        } else {
+          recentClosedUsageTabs.delete(k);
+        }
+      }
+      await chrome.storage.session.set({ [RECENT_CLOSED_TABS_SESSION_KEY]: nextObj });
+    } catch {}
+  }
+  return true;
+}
 
 async function forwardPassiveUsageEvent(payload) {
   try {
@@ -55,19 +175,30 @@ async function forwardPassiveUsageEvent(payload) {
 
 if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
   chrome.tabs.onRemoved.addListener((tabId) => {
-    const prev = passiveUsageTabs.get(tabId);
-    if (!prev) return;
-    passiveUsageTabs.delete(tabId);
-    void forwardPassiveUsageEvent({
-      event: "tab_closed",
-      tab_id: String(tabId),
-      hardware: prev.hardware || "GPU",
-      is_cpu: Boolean(prev.is_cpu),
-      title: prev.title || "",
-      tab_url: prev.tab_url || "",
-      connected_ts: prev.connected_ts || Date.now(),
-      ts: Date.now(),
-    });
+    const tabKey = String(tabId);
+    const nowMs = Date.now();
+    const memPrev = recentClosedUsageTabs.get(tabKey) || 0;
+    if (memPrev > 0 && nowMs - memPrev < TAB_CLOSED_DEDUP_WINDOW_MS) {
+      return;
+    }
+    void (async () => {
+      const prev = await getPassiveUsageTab(tabId);
+      if (!prev) return;
+      const claimed = await claimTabClosedEvent(tabKey);
+      if (!claimed) return;
+      await deletePassiveUsageTab(tabId);
+      await forwardPassiveUsageEvent({
+        event: "tab_closed",
+        reason: "tab_removed",
+        tab_id: tabKey,
+        hardware: prev.hardware || "GPU",
+        is_cpu: Boolean(prev.is_cpu),
+        title: prev.title || "",
+        tab_url: prev.tab_url || "",
+        connected_ts: prev.connected_ts || nowMs,
+        ts: nowMs,
+      });
+    })();
   });
 }
 
@@ -133,12 +264,21 @@ async function callBridge(path, method = "GET", body = null) {
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) {
-      throw new Error(data.error || `HTTP ${res.status}`);
+      const err = new Error(data.error || `HTTP ${res.status}`);
+      err.status = res.status;
+      throw err;
     }
     return data;
   } finally {
     clearTimeout(timer);
   }
+}
+
+function isBridgeAuthError(err) {
+  if (!err) return false;
+  if (Number(err.status) === 401) return true;
+  const msg = String(err.message || err || "");
+  return /\b401\b|unauthorized|invalid\s+token/i.test(msg);
 }
 
 function isNotebookColabUrl(url) {
@@ -151,19 +291,38 @@ function isNotebookColabUrl(url) {
     u.includes("/notebooks/") ||
     u.includes("/notebook") ||
     u.includes("#fileId=") ||
-    u.includes("#scrollTo=") ||
-    u.includes("?authuser=")
+    u.includes("#scrollTo=")
   );
 }
 
-async function findColabTab() {
+async function findColabTab(preferredTabId = null, opts = {}) {
   const tabs = await chrome.tabs.query({ url: "https://colab.research.google.com/*" });
   if (!tabs || tabs.length === 0) return null;
   const liveTabs = tabs.filter((t) => !t.discarded && typeof t.id === "number");
   const pool = liveTabs.length > 0 ? liveTabs : tabs;
   const nbTabs = pool.filter((t) => isNotebookColabUrl(t.url));
   const preferred = nbTabs.length > 0 ? nbTabs : pool;
-  return preferred.find((t) => t.active) || preferred[0] || null;
+  if (opts && opts.preferActive) {
+    return preferred.find((t) => t.active) || preferred[0] || null;
+  }
+  if (typeof preferredTabId === "number") {
+    const owned = preferred.find((t) => t.id === preferredTabId);
+    if (owned) return owned;
+  }
+  // Prefer an idle/disconnected tab (especially scratch Untitled notebooks) over stealing a user's active working tab
+  const passiveMap = await getPassiveUsageTabsSnapshot();
+  const isIdle = (t) => typeof t.id !== "number" || !passiveMap.has(t.id);
+  const isScratch = (t) =>
+    /^(?:copy\s+of\s+)?(?:untitled|未命名|无标题|無標題)\d*(?:\.ipynb)?\b/i.test(
+      String(t.title || "").trim()
+    );
+  const idleScratch = preferred.find((t) => isIdle(t) && isScratch(t));
+  if (idleScratch) return idleScratch;
+  const idleBackground = preferred.find((t) => isIdle(t) && !t.active);
+  if (idleBackground) return idleBackground;
+  const idleAny = preferred.find((t) => isIdle(t));
+  if (idleAny) return idleAny;
+  return preferred.find((t) => !t.active) || preferred[0] || null;
 }
 
 function isColabOriginUrl(url) {
@@ -208,21 +367,9 @@ async function waitForTabComplete(tabId, timeoutMs = 12000) {
 }
 
 async function ensureNotebookColabTab() {
-  const existing = await findColabTab();
-  if (existing && typeof existing.id === "number") {
-    if (isNotebookColabUrl(existing.url)) {
-      return existing;
-    }
-    // Never spawn duplicate Untitled*.ipynb tabs while an existing Colab tab is still redirecting/loading
-    if (existing.status === "loading" || String(existing.url || "").includes("#create=true")) {
-      const done = (await waitForTabComplete(existing.id, 10000)) || existing;
-      if (done && !isColabOriginUrl(done.url) && !isTabLoadingColab(done)) {
-        return { loginRedirected: true, tab: done };
-      }
-      return done;
-    }
-  }
   const rt = await getRuntime();
+  // 1. ALWAYS check our dedicated sniper-owned tab FIRST so Web Sniper reuses its own tab
+  //    instead of hijacking whichever Colab notebook tab the user just focused!
   if (typeof rt.autoOpenedTabId === "number") {
     try {
       const tracked = await chrome.tabs.get(rt.autoOpenedTabId);
@@ -233,18 +380,52 @@ async function ensureNotebookColabTab() {
             if (!isColabOriginUrl(settled.url) && !isTabLoadingColab(settled)) {
               return { loginRedirected: true, tab: settled };
             }
-            return isColabOriginUrl(settled.url) ? settled : null;
+            if (isColabOriginUrl(settled.url)) {
+              return { ...settled, sniperOwned: true };
+            }
+          } else {
+            return { loginRedirected: true, tab: tracked };
           }
-          return { loginRedirected: true, tab: tracked };
-        }
-        if (isNotebookColabUrl(tracked.url)) {
-          return tracked;
+        } else if (isNotebookColabUrl(tracked.url)) {
+          return { ...tracked, sniperOwned: true };
+        } else if (
+          tracked.status === "loading" ||
+          String(tracked.url || "").includes("#create=true")
+        ) {
+          const done = (await waitForTabComplete(tracked.id, 10000)) || tracked;
+          if (done && !isColabOriginUrl(done.url) && !isTabLoadingColab(done)) {
+            return { loginRedirected: true, tab: done };
+          }
+          if (done && isNotebookColabUrl(done.url)) {
+            return { ...done, sniperOwned: true };
+          }
         }
       }
     } catch {
       await updateRuntime({ autoOpenedTabId: null });
     }
   }
+
+  // 2. Fall back to existing Colab tabs, preferring idle/disconnected tabs over active working notebooks
+  const existing = await findColabTab(rt.autoOpenedTabId);
+  if (existing && typeof existing.id === "number") {
+    if (isNotebookColabUrl(existing.url)) {
+      const passiveMap = await getPassiveUsageTabsSnapshot();
+      const existingBusy = passiveMap.has(existing.id);
+      if (!existingBusy) {
+        return { ...existing, sniperOwned: existing.id === rt.autoOpenedTabId };
+      }
+      // Existing notebook is actively running another workload; fall through to open a fresh dedicated sniper tab
+    } else if (existing.status === "loading" || String(existing.url || "").includes("#create=true")) {
+      // Never spawn duplicate Untitled*.ipynb tabs while an existing Colab tab is still redirecting/loading
+      const done = (await waitForTabComplete(existing.id, 10000)) || existing;
+      if (done && !isColabOriginUrl(done.url) && !isTabLoadingColab(done)) {
+        return { loginRedirected: true, tab: done };
+      }
+      return done;
+    }
+  }
+
   const now = Date.now();
   // Avoid spawning multiple tabs if we just auto-opened one within the last 90 seconds
   if (rt.autoOpenedAt && now - Number(rt.autoOpenedAt) < 90000) {
@@ -253,7 +434,7 @@ async function ensureNotebookColabTab() {
   try {
     await updateRuntime(
       { autoOpenedAt: now, state: "opening_tab", lastMessage: "正在 Chrome 自动打开新的 Colab 笔记本页..." },
-      "未检测到已打开的 Colab 笔记本页，自动新建 Colab 笔记本标签页"
+      "未检测到可用的空闲 Colab 笔记本页，自动新建专用抢卡标签页"
     );
     const created = await chrome.tabs.create({
       url: "https://colab.research.google.com/#create=true",
@@ -267,7 +448,7 @@ async function ensureNotebookColabTab() {
     if (settled && !isColabOriginUrl(settled.url) && !isTabLoadingColab(settled)) {
       return { loginRedirected: true, tab: settled };
     }
-    return settled;
+    return settled ? { ...settled, sniperOwned: true } : existing;
   } catch {
     return existing;
   }
@@ -411,7 +592,28 @@ async function runIdleHeartbeat() {
       if (freshRt.tabUrl) hbPayload.tab_url = freshRt.tabUrl;
     }
     await callBridge("/api/heartbeat", "POST", hbPayload);
-  } catch {
+  } catch (err) {
+    if (isBridgeAuthError(err)) {
+      const authMsg = "桥接 Token 已失效或轮换，请在 ColabHub 面板重新配对";
+      if (cfg.enabled) {
+        runGeneration += 1;
+        pendingImmediateTick = false;
+        await setConfig({ enabled: false });
+        await chrome.alarms.clear(ALARM_TICK);
+      }
+      await updateRuntime(
+        {
+          connectedToBridge: false,
+          remoteWatching: false,
+          remoteControlled: false,
+          state: "idle",
+          pendingAttempt: null,
+          lastMessage: authMsg,
+        },
+        authMsg
+      );
+      return;
+    }
     await updateRuntime({ connectedToBridge: false });
   }
 }
@@ -439,6 +641,27 @@ async function syncAndRunTick(forceAttempt = false) {
       });
     } catch (err) {
       if (isStale()) return;
+      if (isBridgeAuthError(err)) {
+        const authMsg = "桥接 Token 已失效或轮换，请在 ColabHub 面板重新配对";
+        await setConfig({ enabled: false });
+        if (myGen === runGeneration) {
+          await chrome.alarms.clear(ALARM_TICK);
+        }
+        await updateRuntime(
+          {
+            connectedToBridge: false,
+            remoteWatching: false,
+            remoteControlled: false,
+            state: "idle",
+            pendingAttempt: null,
+            currentTarget: "",
+            tabUrl: "",
+            lastMessage: authMsg,
+          },
+          `鉴权失败（HTTP 401），已自动停止抢卡：${authMsg}`
+        );
+        return;
+      }
       await updateRuntime(
         { connectedToBridge: false, lastMessage: `未连接 ColabHub: ${err.message}` },
         forceAttempt ? `连接 ColabHub 失败: ${err.message}` : ""
@@ -689,6 +912,11 @@ async function syncAndRunTick(forceAttempt = false) {
             hasNewGpu: Boolean(remoteState.backend_has_new_gpu),
           }
         : null;
+      const isSniperOwnedTab = Boolean(
+        tab.sniperOwned ||
+          (typeof curRt.autoOpenedTabId === "number" && tab.id === curRt.autoOpenedTabId)
+      );
+      const allowPreexistingDelete = Boolean(isSniperOwnedTab || Boolean(pendingPrev));
       const reply = await sendAttemptWithInjectFallback(tab.id, {
         type: "COLABHUB_RUN_ATTEMPT",
         target: targetHw,
@@ -696,6 +924,8 @@ async function syncAndRunTick(forceAttempt = false) {
         allowedTargets: targets,
         backendHints,
         attempt: nextAttempt,
+        sniperOwnedTab: isSniperOwnedTab,
+        allowPreexistingDelete,
       });
 
       if (isStale()) return;
@@ -710,6 +940,28 @@ async function syncAndRunTick(forceAttempt = false) {
 
       if (!reply || !reply.status) {
         throw new Error("页面脚本未返回状态，请刷新 Colab 标签页后重试");
+      }
+
+      if (reply.status === "foreign_busy_tab") {
+        // Protect user's pre-existing working tab: mark it busy so future ticks skip it and spawn a dedicated sniper tab
+        await setPassiveUsageTab(tab.id, {
+          hardware: String(reply.hardware || "GPU"),
+          is_cpu: String(reply.hardware || "").toUpperCase() === "CPU",
+          title: String(tab.title || ""),
+          tab_url: String(tab.url || ""),
+          connected_ts: Date.now(),
+        });
+        await updateRuntime(
+          {
+            autoOpenedAt: 0,
+            state: "sniping",
+            lastMessage:
+              reply.message || "检测到当前标签页正在运行其他实例，已保护未断开，下轮将改用专用标签页",
+          },
+          reply.message || "保护用户工作标签页，下轮自动改用专用抢卡标签页"
+        );
+        if (!isStale()) await scheduleNextAlarm(MIN_INTERVAL_SEC);
+        return;
       }
 
       if (reply.status === "paused_human") {
@@ -1008,8 +1260,21 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
       sender.tab &&
       /^http:\/\/127\.0\.0\.1(?::\d{1,5})?\/pair(?:$|[?#])/.test(String(sender.tab.url || ""))
   );
-  // Strictly allow messages only from this extension's own popup/pages (or loopback /pair content script for AUTO_PAIR)
-  if (!isPairContentScript && (!sender || sender.id !== chrome.runtime.id || sender.tab)) {
+  const isColabUsageContentScript = Boolean(
+    msg &&
+      msg.type === "COLABHUB_USAGE_EVENT" &&
+      sender &&
+      sender.id === chrome.runtime.id &&
+      sender.tab &&
+      /^https:\/\/colab\.research\.google\.com\//.test(String(sender.tab.url || ""))
+  );
+  // Strictly allow messages only from this extension's own popup/pages
+  // (plus loopback /pair content script for AUTO_PAIR, and colab.research.google.com content script for COLABHUB_USAGE_EVENT)
+  if (
+    !isPairContentScript &&
+    !isColabUsageContentScript &&
+    (!sender || sender.id !== chrome.runtime.id || sender.tab)
+  ) {
     sendResponse({ ok: false, error: "Unauthorized sender" });
     return false;
   }
@@ -1121,6 +1386,8 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           localTargets: String(msg.localTargets || "A100,L4").trim(),
           intervalSec: Math.max(MIN_INTERVAL_SEC, Math.min(300, Number(msg.intervalSec) || 30)),
         });
+        // Always update/clear ALARM_HEARTBEAT even when bridgeToken is cleared and callBridge throws
+        await ensureIdleHeartbeatAlarm();
         try {
           const remote = await callBridge("/api/state", "GET");
           await callBridge("/api/heartbeat", "POST", {
@@ -1128,7 +1395,6 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
             extension_version: EXT_VERSION,
             message: "扩展已连接 ColabHub 本地桥接",
           });
-          await ensureIdleHeartbeatAlarm();
           const rt = await updateRuntime(
             {
               connectedToBridge: true,
@@ -1221,36 +1487,69 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
         const ev = String(msg.event || "").toLowerCase();
         const nowMs = Number(msg.ts) || Date.now();
         let connectedTs = 0;
+        let hw = String(msg.hardware || "GPU");
+        let isCpu = Boolean(msg.is_cpu);
+        let title = String(msg.title || "");
+        let tabUrl = String(msg.tab_url || sender?.tab?.url || "");
         if (ev === "connected") {
+          await clearRecentClosedTab(tabKey);
           const entry = {
-            hardware: String(msg.hardware || "GPU"),
-            is_cpu: Boolean(msg.is_cpu),
-            title: String(msg.title || ""),
-            tab_url: String(msg.tab_url || sender?.tab?.url || ""),
+            hardware: hw,
+            is_cpu: isCpu,
+            title,
+            tab_url: tabUrl,
             connected_ts: nowMs,
           };
-          if (tid !== null) passiveUsageTabs.set(tid, entry);
+          if (tid !== null) await setPassiveUsageTab(tid, entry);
           connectedTs = nowMs;
-        } else if (ev === "disconnected" || ev === "tab_closed") {
-          const prev = tid !== null ? passiveUsageTabs.get(tid) : null;
-          if (tid !== null) passiveUsageTabs.delete(tid);
+        } else if (ev === "hardware_update") {
+          const prev = tid !== null ? await getPassiveUsageTab(tid) : null;
+          connectedTs = Number(prev?.connected_ts || nowMs);
+          const updated = {
+            hardware: hw,
+            is_cpu: isCpu,
+            title: title || String(prev?.title || ""),
+            tab_url: tabUrl || String(prev?.tab_url || ""),
+            connected_ts: connectedTs,
+          };
+          if (tid !== null) await setPassiveUsageTab(tid, updated);
+        } else if (ev === "tab_closed") {
+          const claimed = await claimTabClosedEvent(tabKey);
+          if (!claimed) {
+            sendResponse({ ok: true, deduplicated: true });
+            return;
+          }
+          const prev = tid !== null ? await deletePassiveUsageTab(tid) : null;
           connectedTs = Number(prev?.connected_ts || 0);
+          if (!msg.hardware && prev?.hardware) hw = prev.hardware;
+          if (!title && prev?.title) title = prev.title;
+          if (!tabUrl && prev?.tab_url) tabUrl = prev.tab_url;
+        } else if (ev === "disconnected") {
+          const prev = tid !== null ? await deletePassiveUsageTab(tid) : null;
+          connectedTs = Number(prev?.connected_ts || 0);
+          if (!msg.hardware && prev?.hardware) hw = prev.hardware;
+          if (!title && prev?.title) title = prev.title;
+          if (!tabUrl && prev?.tab_url) tabUrl = prev.tab_url;
         }
-        void forwardPassiveUsageEvent({
+        const payload = {
           event: ev,
           tab_id: tabKey,
-          hardware: String(msg.hardware || "GPU"),
-          is_cpu: Boolean(msg.is_cpu),
-          title: String(msg.title || ""),
-          tab_url: String(msg.tab_url || sender?.tab?.url || ""),
+          hardware: hw,
+          is_cpu: isCpu,
+          title,
+          tab_url: tabUrl,
           connected_ts: connectedTs || undefined,
           ts: nowMs,
-        });
+        };
+        if (msg.reason) {
+          payload.reason = String(msg.reason);
+        }
+        void forwardPassiveUsageEvent(payload);
         sendResponse({ ok: true });
         return;
       }
       if (msg.type === "NOTIFY_ACQUIRED_NOW") {
-        const tab = await findColabTab();
+        const tab = await findColabTab(null, { preferActive: true });
         const res = await callBridge("/api/acquired", "POST", {
           gpu_hint: "manual_trigger",
           tab_url: tab?.url || "",

@@ -771,10 +771,37 @@ def test_p1_4_sniper_run_uuid_prevents_resurrection_and_fresh_start_skips_disk_m
 def test_p1_5_stopped_worker_exits_before_post_acquire_and_lock_timeout_persists(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """[P1-5] Stopped worker exits right after _try_acquire_once before Drive/Watchdog/init/notify; lock timeout saves state."""
+    """[P1-5 / v1.7.8 P0-4] Stopped worker exits cleanly on failure; if a live GPU was already allocated mid-flight, it is finalized & persisted (never leaked); lock timeout saves state."""
     aid = _setup_account(tmp_path)
     monkeypatch.setattr(sniper, "load_credentials_for_account", lambda _a: (None, None, aid))
 
+    # 1. Stopped worker whose in-flight request fails (sess=None) exits immediately with zero side effects
+    in_fail = threading.Event()
+    release_fail = threading.Event()
+    fail_effects: list[str] = []
+
+    class _SlowFailEngine:
+        def create_runtime(self, **_kw):
+            in_fail.set()
+            release_fail.wait(timeout=4.0)
+            raise RuntimeError("RESOURCE_EXHAUSTED")
+
+    mgr_fail = sniper.SniperQueueManager(
+        engine=_SlowFailEngine(),
+        notify_fn=lambda _t, _b: fail_effects.append("notify"),
+        list_endpoints_fn=lambda _a: set(),
+        on_acquired=lambda _a: fail_effects.append("on_acquired"),
+    )
+    mgr_fail.start(accelerator="L4", interval=15)
+    assert in_fail.wait(timeout=4.0)
+    mgr_fail.stop()
+    release_fail.set()
+    time.sleep(0.2)
+    assert fail_effects == []
+    assert mgr_fail.get_status()["running"] is False
+    assert mgr_fail.get_status()["acquired_runtime"] is None
+
+    # 2. Stopped worker whose in-flight request already allocated a live billing GPU finalizes & persists it (v1.7.8 P0-4)
     in_create = threading.Event()
     release_create = threading.Event()
     side_effects: list[str] = []
@@ -811,9 +838,10 @@ def test_p1_5_stopped_worker_exits_before_post_acquire_and_lock_timeout_persists
     release_create.set()
     time.sleep(0.25)
 
-    assert side_effects == []
+    assert "watchdog" in side_effects and "notify" in side_effects
     assert mgr.get_status()["running"] is False
-    assert mgr.get_status()["acquired_runtime"] is None
+    assert mgr.get_status()["acquired_runtime"] is not None
+    assert mgr.get_status()["acquired_runtime"]["endpoint"] == "ep-late-win"
 
     # Verify lock timeout sets running=False AND persists it to sniper_state.json
     import daemon

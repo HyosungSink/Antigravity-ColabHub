@@ -91,12 +91,24 @@ _specs_mem_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
 
 
 _TOO_MANY_RUNTIMES_RE = re.compile(
-    r"too\s+many|too_many_runtimes|too_many_assignments|"
+    r"too\s+many\s+(?:active\s+|concurrent\s+)?(?:sessions?|runtimes?|assignments?|backends?)|"
+    r"too_many_(?:active_)?(?:runtimes?|assignments?|sessions?)|"
     r"max(?:imum)?\s+(?:concurrent\s+)?(?:active\s+)?(?:sessions?|runtimes?|assignments?)|"
     r"concurrent\s+(?:sessions?|runtimes?|assignments?)\s+limit|"
     r"(?:sessions?|runtimes?|assignments?)\s+limit\s+(?:reached|exceeded)|"
     r"terminate\s+(?:other|an\s+existing)\s+sessions?",
     flags=re.I,
+)
+
+_RATE_LIMIT_DETAIL_RE = re.compile(
+    r"rate[_ ]limit(?:ed|_exceeded)?|too[_ ]many[_ ]requests",
+    flags=re.I,
+)
+
+_ACCOUNT_POLICY_403_TOKENS = (
+    "TOO_MANY_ACTIVE_RUNTIMES",
+    "QUOTA_EXCEEDED_USAGE_TIME",
+    "DENYLIST",
 )
 
 
@@ -290,7 +302,7 @@ def normalize_runtime_name(raw: Optional[str]) -> str:
 
 def _quota_project_403_reason(body: str) -> Optional[str]:
     u = (body or "").upper()
-    if any(k in u for k in ("TOO_MANY_ACTIVE_RUNTIMES", "QUOTA_EXCEEDED_USAGE_TIME", "DENYLIST")):
+    if any(k in u for k in _ACCOUNT_POLICY_403_TOKENS):
         return None
     if "PROJECT_DELETED" in u or "PROJECT HAS BEEN DELETED" in u:
         return "PROJECT_DELETED"
@@ -649,7 +661,13 @@ class DualEngineClient(Client):
             )
         except ColabRequestError as exc:
             if get_status_code(exc) == 412:
-                raise TooManyAssignmentsError(str(exc)) from exc
+                detail = _extract_google_error_detail(
+                    str(exc), getattr(exc, "response_body", None)
+                )
+                pre_exc = _make_precondition_exception(detail, raw_exc=exc)
+                if pre_exc is exc:
+                    raise
+                raise pre_exc from exc
             raise
 
     def _assign_public_v1beta(
@@ -756,8 +774,9 @@ class DualEngineClient(Client):
                     )
                     object.__setattr__(assign_obj, "runtime_name", rt.name)
                     return assign_obj
-                is_rate_limit_429 = code == 8 and any(
-                    k in detail.lower() for k in ("rate limit", "too many requests")
+                is_rate_limit_429 = code == 8 and bool(
+                    _RATE_LIMIT_DETAIL_RE.search(detail)
+                    or _RATE_LIMIT_DETAIL_RE.search(op.model_dump_json())
                 )
                 fake_resp = requests.Response()
                 if is_rate_limit_429:
@@ -843,13 +862,22 @@ class DualEngineClient(Client):
             # (re-raise so anti-duplicate reconciliation runs instead of allocating a duplicate paid GPU).
             if getattr(exc, "_colabhub_no_tunnel_fallback", False):
                 raise
-            # Never fall back to legacy /tun/m/assign on genuine capacity/quota/rate-limit answers from Public API
+            # Never fall back to legacy /tun/m/assign on genuine capacity/quota/rate-limit/account-policy answers from Public API
             grpc_code = getattr(exc, "grpc_code", None)
             st_code = get_status_code(exc) if isinstance(exc, ColabRequestError) else None
             body_up = str(getattr(exc, "response_body", "") or "").upper()
+            msg_up = str(exc or "").upper()
+            reason_up = str(getattr(getattr(exc, "response", None), "reason", "") or "").upper()
+            combined_403_up = f"{body_up} {msg_up} {reason_up}"
+            is_account_policy_403 = (
+                isinstance(exc, ColabRequestError)
+                and st_code == 403
+                and any(tok in combined_403_up for tok in _ACCOUNT_POLICY_403_TOKENS)
+            )
             is_capacity_or_limit = (
                 grpc_code in (8, 9)
                 or st_code == 429
+                or is_account_policy_403
                 or "RESOURCE_EXHAUSTED" in body_up
                 or (isinstance(exc, ColabRequestError) and st_code == 503 and grpc_code == 8)
             )

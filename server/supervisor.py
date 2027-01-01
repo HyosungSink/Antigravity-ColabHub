@@ -216,6 +216,7 @@ class StdioHotSwapSupervisor:
                     self._crash_paused = True
                     burst_old_proc = self._child
                     self._child = None
+                    self._child_gen += 1
                     burst_dropped_ids = list(self._in_flight_ids)
                     self._in_flight_ids.clear()
                     self._in_flight_drained.set()
@@ -258,13 +259,26 @@ class StdioHotSwapSupervisor:
         t0 = time.monotonic()
 
         try:
-            # Wait briefly for any in-flight RPC (e.g. install_update response) to finish sending.
-            self._in_flight_drained.wait(timeout=3.0)
+            with self._lock:
+                reader_exited = self._child_reader_exited
+            child_alive = (
+                old_proc is not None
+                and old_proc.poll() is None
+                and not reader_exited
+            )
+            if child_alive:
+                # Wait briefly for any in-flight RPC (e.g. install_update response) to finish sending.
+                self._in_flight_drained.wait(timeout=3.0)
 
             with self._lock:
                 dropped_ids = list(self._in_flight_ids)
                 self._in_flight_ids.clear()
                 self._in_flight_drained.set()
+                # Detach old child and bump generation BEFORE terminating or synthesizing errors
+                # so _child_stdout_reader cannot forward a late real response for any dropped_id.
+                if self._child is old_proc:
+                    self._child = None
+                self._child_gen += 1
 
             sys.stderr.write(f"[colabhub-supervisor] Hot-swapping server child ({reason})...\n")
             self._terminate_child(old_proc)
@@ -279,7 +293,13 @@ class StdioHotSwapSupervisor:
                 return
 
             new_proc = self._spawn_child()
-            replayed = self._replay_handshake(new_proc)
+            with self._lock:
+                has_queued_init = self._pending_has_leading_initialize(self._pending_lines)
+            if has_queued_init:
+                # Real host initialize is already queued in FIFO order; skip synthetic replay to avoid double initialize.
+                replayed = True
+            else:
+                replayed = self._replay_handshake(new_proc)
 
             if not replayed or new_proc.poll() is not None:
                 self._terminate_child(new_proc)
@@ -296,7 +316,7 @@ class StdioHotSwapSupervisor:
                     )
                 return
 
-            if replayed:
+            if replayed and not has_queued_init:
                 elapsed_ms = int((time.monotonic() - t0) * 1000)
                 sys.stderr.write(f"[colabhub-supervisor] Hot-swap complete in {elapsed_ms} ms\n")
                 self._write_host(json.dumps({"jsonrpc": "2.0", "method": "notifications/tools/list_changed"}))
@@ -324,6 +344,23 @@ class StdioHotSwapSupervisor:
             threading.Thread(
                 target=self.hot_swap, args=("reload_trigger_queued",), daemon=True
             ).start()
+
+    @staticmethod
+    def _pending_has_leading_initialize(lines: list[str]) -> bool:
+        """Return True if queued host lines contain an `initialize` RPC before any other request."""
+        for raw in lines:
+            try:
+                m = json.loads(raw)
+            except ValueError:
+                return False
+            if not isinstance(m, dict):
+                return False
+            method = m.get("method")
+            if method == "initialize":
+                return True
+            if "id" in m and method is not None:
+                return False
+        return False
 
     @staticmethod
     def _extract_request_ids(lines: list[str]) -> list[Any]:
@@ -392,6 +429,11 @@ class StdioHotSwapSupervisor:
                             self._in_flight_ids.discard(msg["id"])
                             if not self._in_flight_ids:
                                 self._in_flight_drained.set()
+                    if not is_current:
+                        continue
+                else:
+                    with self._lock:
+                        is_current = self._child is proc and self._child_gen == gen
                     if not is_current:
                         continue
 

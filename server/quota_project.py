@@ -220,7 +220,7 @@ def _gcp_request(
             "当前 OAuth 授权缺少所需权限范围 (ACCESS_TOKEN_SCOPE_INSUFFICIENT)，请点击「重新授权」并勾选全部权限后重试。",
             status=403,
         )
-    if is_tos_not_accepted_error(text):
+    if status >= 400 and is_tos_not_accepted_error(text):
         tos_url = build_gcp_tos_consent_url(email)
         raise QuotaProjectError(
             "TOS_NOT_ACCEPTED",

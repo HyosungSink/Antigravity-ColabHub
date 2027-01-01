@@ -678,12 +678,14 @@ class WatchdogManager:
         self._events: list[dict[str, Any]] = []
         # Track first-seen timestamp & starting balance per active endpoint for Spending Cap math
         self._runtime_baselines: dict[str, dict[str, Any]] = {}
-        # endpoint -> account_id scope
-        self._tripped_endpoints: dict[str, str] = {}
+        # endpoint -> {"scope": account_id, "tripped_at": epoch} (bounded TTL prevents stuck breakers after crash/reload)
+        self._tripped_endpoints: dict[str, dict[str, Any]] = {}
         # endpoint -> {endpoint, session, hardware, account_id, reason, kind, shutdown_at, notified}
         self._pending_warnings: dict[str, dict[str, Any]] = {}
         # endpoint -> epoch until which quiet-hours shutdown is snoozed after user cancellation
         self._snooze_quiet_until: dict[str, float] = {}
+
+    TRIPPED_ENDPOINT_TTL_SEC = 180.0
 
     @staticmethod
     def _runtime_state_path() -> Path:
@@ -715,11 +717,22 @@ class WatchdogManager:
                 if isinstance(rb, dict)
                 else {}
             )
-            self._tripped_endpoints = (
-                {str(k): str(v) for k, v in te.items()}
-                if isinstance(te, dict)
-                else {}
-            )
+            loaded_tripped: dict[str, dict[str, Any]] = {}
+            if isinstance(te, dict):
+                for k, v in te.items():
+                    ep_k = str(k)
+                    if isinstance(v, dict):
+                        loaded_tripped[ep_k] = {
+                            "scope": str(v.get("scope") or ""),
+                            "tripped_at": float(v.get("tripped_at") or 0.0),
+                        }
+                    else:
+                        # Legacy string entries carry no timestamp -> treat as expired so stuck breakers self-heal
+                        loaded_tripped[ep_k] = {
+                            "scope": str(v or ""),
+                            "tripped_at": 0.0,
+                        }
+            self._tripped_endpoints = loaded_tripped
             self._pending_warnings = (
                 {str(k): dict(v) for k, v in pw.items() if isinstance(v, dict)}
                 if isinstance(pw, dict)
@@ -1012,6 +1025,26 @@ class WatchdogManager:
             except ValueError:
                 pass
         return {"ok": True, "enabled": bool(policy.get("enabled", True)), "pid": None}
+
+    def sync_quiet_hours_to_active_vms(self) -> dict[str, Any]:
+        """Best-effort push of updated quiet_hours_* preferences to all active cloud VM watchdogs."""
+        policies = self._load_policies()
+        synced: list[str] = []
+        failed: dict[str, str] = {}
+        for ep, pol in policies.items():
+            if not isinstance(pol, dict) or not pol.get("enabled"):
+                continue
+            acct = str(pol.get("account_id") or "")
+            try:
+                s, _ = self._engine.resolve_or_create_session(
+                    session=ep, auto_create=False, account=acct
+                )
+                self._deploy_policy_to_vm(s, pol, account=acct)
+                synced.append(ep)
+            except Exception as exc:
+                failed[ep] = str(exc)[:180]
+                logger.debug("Quiet-hours VM watchdog sync skipped for %s: %s", ep, exc)
+        return {"synced": synced, "failed": failed}
 
     def configure(
         self,
@@ -1379,8 +1412,9 @@ class WatchdogManager:
             idle_min = int((pol or {}).get("idle_stop_minutes") or (pol or {}).get("idle_timeout_minutes") or 0)
             if not (isinstance(pol, dict) and pol.get("enabled") and idle_min > 0):
                 continue
-            # Only probe when caller confirms kernel is idle so we never block behind running training
-            if str(a.get("kernel_status") or "").lower() != "idle":
+            # Skip only when kernel is explicitly busy so we never block behind running training;
+            # still poll VMs whose kernel_status is idle, ready, None, or "".
+            if str(a.get("kernel_status") or "").strip().lower() == "busy":
                 continue
             try:
                 s, _ = self._engine.resolve_or_create_session(
@@ -1462,8 +1496,17 @@ class WatchdogManager:
                     if ep not in active_eps:
                         self._runtime_baselines.pop(ep, None)
                         self._tripped_endpoints.pop(ep, None)
-                for ep, trip_scope in list(self._tripped_endpoints.items()):
-                    if normalize_account_id(trip_scope) == scope and ep not in active_eps:
+                for ep, trip_info in list(self._tripped_endpoints.items()):
+                    if isinstance(trip_info, dict):
+                        trip_scope = normalize_account_id(trip_info.get("scope"))
+                        tripped_at = float(trip_info.get("tripped_at") or 0.0)
+                    else:
+                        trip_scope = normalize_account_id(str(trip_info or ""))
+                        tripped_at = 0.0
+                    # Expire legacy/stale tripped entries (>180s) so crash/reload during Keep Plan rsync never locks out breakers
+                    if tripped_at <= 0.0 or (now - tripped_at) > self.TRIPPED_ENDPOINT_TTL_SEC:
+                        self._tripped_endpoints.pop(ep, None)
+                    elif trip_scope == scope and ep not in active_eps:
                         self._tripped_endpoints.pop(ep, None)
                 for ep, w in list(self._pending_warnings.items()):
                     if normalize_account_id(w.get("account_id")) == scope and ep not in active_eps:
@@ -1683,7 +1726,7 @@ class WatchdogManager:
                         reason = f"触发账户余额底线硬熔断（余额 {balance_val:.2f} CU ≤ 底线 {balance_floor:.2f} CU）"
 
                     if reason:
-                        self._tripped_endpoints[ep] = scope
+                        self._tripped_endpoints[ep] = {"scope": scope, "tripped_at": now}
                         self._pending_warnings.pop(ep, None)
                         stop_candidates.append(
                             {

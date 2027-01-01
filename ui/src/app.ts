@@ -32,7 +32,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.7.7" }, {});
+const app = new App({ name: "ColabHub", version: "1.7.8" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -1119,8 +1119,8 @@ function shouldSkipSilentRender(): boolean {
     state.showAccountDrawer ||
     state.showBillingEditor ||
     (state.activeTab === "sniper" && state.sniperLogTab === "archive") ||
-    (state.activeTab === "history" && !state.toastMessage) ||
-    (state.activeTab === "console" && !state.toastMessage)
+    state.activeTab === "history" ||
+    state.activeTab === "console"
   );
 }
 
@@ -1128,6 +1128,16 @@ function updateSyncTimeLabel() {
   const sub = document.getElementById("sync-time-label");
   if (sub && state.currentSnapshot) {
     sub.textContent = formatLocalTime(state.currentSnapshot.updated_at);
+  }
+  const isSyncingLive = Boolean(state.currentSnapshot?.syncing || state.isRefreshing);
+  const badge = document.querySelector<HTMLElement>(".brand-sub .sync-badge");
+  if (badge && !isSyncingLive) {
+    badge.remove();
+  }
+  const refreshBtn = document.getElementById("btn-refresh") as HTMLButtonElement | null;
+  if (refreshBtn) {
+    refreshBtn.classList.toggle("is-spinning", isSyncingLive);
+    refreshBtn.disabled = state.isRefreshing;
   }
 }
 
@@ -1147,9 +1157,14 @@ function applySnapshotFromResult(result: any, silent = false) {
     bootFallbackTimer = null;
   }
 
-  // Invalidate any stale in-flight silent refresh / sniper poll
+  const incomingSyncing = Boolean((snap as Snapshot).syncing);
+  // Invalidate any stale in-flight silent refresh / sniper poll,
+  // EXCEPT when a warm cached snapshot (syncing=true) arrives while a live refresh
+  // (e.g. bootFallbackTimer) is already in flight so that live refresh is not discarded.
   if (!silent) {
-    state.refreshEpoch++;
+    if (!(incomingSyncing && state.isRefreshing)) {
+      state.refreshEpoch++;
+    }
     state.sniperPollEpoch++;
   }
   state.currentSnapshot = snap as Snapshot;
@@ -1234,6 +1249,9 @@ async function refreshNow(silent = false) {
     });
     if (myEpoch !== state.refreshEpoch) return;
     if (res.isError) {
+      if (state.currentSnapshot?.syncing) {
+        state.currentSnapshot = { ...state.currentSnapshot, syncing: false };
+      }
       if (!silent) showToast(t("刷新失败，请稍后重试", "Refresh failed. Please try again."), "error");
     } else {
       state.isRefreshing = false;
@@ -1241,8 +1259,13 @@ async function refreshNow(silent = false) {
       rendered = true;
     }
   } catch (err: any) {
-    if (myEpoch === state.refreshEpoch && !silent) {
-      showToast(`${t("刷新失败", "Refresh error")}: ${err?.message || err}`, "error");
+    if (myEpoch === state.refreshEpoch) {
+      if (state.currentSnapshot?.syncing) {
+        state.currentSnapshot = { ...state.currentSnapshot, syncing: false };
+      }
+      if (!silent) {
+        showToast(`${t("刷新失败", "Refresh error")}: ${err?.message || err}`, "error");
+      }
     }
   } finally {
     state.isRefreshing = false;
@@ -2566,6 +2589,35 @@ function resetAccountTransientState() {
   state.sniperAccountDraft = "";
   state.webBridgeSecrets = null;
   state.webSniperShowBridgeToken = false;
+
+  // Clear Usage & Billing (ledger history) state so previous account data/filters never bleed across accounts
+  state.ledgerHistoryHw = "";
+  state.ledgerHistoryAccount = "";
+  state.ledgerHistoryReason = "";
+  state.ledgerHistoryDateFrom = "";
+  state.ledgerHistoryDateTo = "";
+  state.ledgerHistorySearch = "";
+  state.ledgerHistoryEntries = [];
+  state.ledgerHistoryTotalMatched = 0;
+  state.ledgerHistoryTotalArchived = 0;
+  state.ledgerHistoryHasMore = false;
+  state.ledgerHistoryNextOffset = 0;
+  state.ledgerHistoryByHw = {};
+  state.ledgerHistoryAccounts = [];
+  state.ledgerHistoryTotals = null;
+  state.ledgerHistoryError = null;
+  state.ledgerHistoryLastExportPath = "";
+  state.ledgerHistoryLoadedOnce = false;
+  state.ledgerHistoryEpoch++;
+
+  // Clear account-scoped / sensitive creation & sniper init drafts (e.g. tokens in env/startup code)
+  state.createNameDraft = "";
+  state.createWorkDirDraft = "/content";
+  state.createPackagesDraft = "";
+  state.createEnvDraft = "";
+  state.createStartupCodeDraft = "";
+  state.showAdvancedCreate = false;
+  state.sniperInitScriptDraft = "";
 }
 
 async function handleBeginAuth(fromAddPanel = false) {
@@ -2635,6 +2687,9 @@ async function handleCompleteAuth(fromAddPanel = false) {
       state.showAddAccountForm = false;
       state.showAccountDrawer = false;
       applySnapshotFromResult(res);
+      if (state.activeTab === "history") {
+        void handleLoadLedgerHistory({ append: false, limit: 50 });
+      }
     }
   } catch (err: any) {
     state.authError = `${t("提交授权码失败", "Submit auth code error")}: ${err?.message || err}`;
@@ -2663,6 +2718,9 @@ async function handleSwitchAccount(accountId: string) {
       state.renamingAccountId = null;
       state.confirmingRemoveAccountId = null;
       applySnapshotFromResult(res);
+      if (state.activeTab === "history") {
+        void handleLoadLedgerHistory({ append: false, limit: 50 });
+      }
     }
   } catch (err: any) {
     showToast(`${t("切换账号失败", "Switch account error")}: ${err?.message || err}`, "error");
@@ -4495,14 +4553,6 @@ function bindEvents() {
   document.getElementById("btn-supervisor-reload")?.addEventListener("click", () => {
     void handleDaemonAction("reload");
   });
-  document.getElementById("btn-toggle-ledger")?.addEventListener("click", () => {
-    state.showLedgerHistory = !state.showLedgerHistory;
-    if (state.showLedgerHistory) {
-      void handleLoadLedgerHistory({ append: false, limit: 50 });
-    } else {
-      render();
-    }
-  });
   root.querySelectorAll<HTMLButtonElement>("[data-ledger-hw]").forEach((btn) => {
     btn.addEventListener("click", () => {
       state.ledgerHistoryHw = btn.dataset.ledgerHw || "";
@@ -4708,9 +4758,6 @@ function bindEvents() {
   });
   document.getElementById("tab-history")?.addEventListener("click", () => {
     setActiveTab("history");
-  });
-  document.getElementById("btn-goto-console")?.addEventListener("click", () => {
-    setActiveTab("console");
   });
   document.getElementById("btn-goto-console-create")?.addEventListener("click", () => {
     state.showCreateForm = true;

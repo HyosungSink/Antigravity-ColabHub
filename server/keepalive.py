@@ -487,67 +487,95 @@ class KeepAliveManager:
     def stop(self) -> None:
         self._stop_event.set()
 
+    def _has_running_detached_jobs(self) -> bool:
+        try:
+            p = get_data_dir() / "detached_jobs.json"
+            if not p.is_file():
+                return False
+            raw = json.loads(p.read_text(encoding="utf-8"))
+            if isinstance(raw, list):
+                return any(isinstance(it, dict) and it.get("status") == "running" for it in raw)
+        except Exception:
+            pass
+        return False
+
+    def _run_post_hook_on_cadence(self, last_post_hook_mono: float) -> float:
+        now_m = time.monotonic()
+        if last_post_hook_mono <= 0.0 or (now_m - last_post_hook_mono) >= float(self._interval):
+            post_hook = self._post_sweep_hook
+            if post_hook is not None:
+                try:
+                    post_hook()
+                except Exception as p_exc:
+                    logger.debug("Post-sweep hook error: %s", p_exc)
+            return now_m
+        return last_post_hook_mono
+
+    def _loop_tick(self, last_post_hook_mono: float) -> tuple[float, float]:
+        keep_on = self.is_enabled()
+        has_cost_guard = False
+        s_now: dict[str, Any] = {}
+        try:
+            s_now = load_settings()
+            prefs_now = collect_preferences(s_now)
+            pols_now = s_now.get("watchdog_policies") or {}
+            has_cost_guard = bool(
+                has_any_balance_floor(s_now)
+                or bool(prefs_now.get("quiet_hours_enabled", False))
+                or float(prefs_now.get("default_spending_cap_cu") or 0.0) > 0
+                or (
+                    isinstance(pols_now, dict)
+                    and any(isinstance(v, dict) and v.get("enabled") for v in pols_now.values())
+                )
+            )
+        except Exception:
+            has_cost_guard = False
+
+        has_running_jobs = self._has_running_detached_jobs()
+        daemon_active = False
+        try:
+            from daemon import is_daemon_alive_and_fresh
+
+            daemon_active = is_daemon_alive_and_fresh()
+        except Exception:
+            daemon_active = False
+
+        sweep_urgent = False
+        if keep_on or has_cost_guard or has_running_jobs:
+            # If standalone detached daemon is already alive & fresh, skip duplicate timer sweeps
+            if not daemon_active:
+                try:
+                    sweep_reason = "timer" if keep_on else ("watchdog" if has_cost_guard else "jobs")
+                    res = self.run_sweep(
+                        reason=sweep_reason,
+                        skip_keepalive=not keep_on,
+                    )
+                    last_post_hook_mono = time.monotonic()
+                    sweep_urgent = bool(res.get("urgent_pending"))
+                except Exception as exc:
+                    logger.debug("Keep-alive/watchdog/jobs timer sweep error: %s", exc)
+            else:
+                # Standalone daemon owns cloud sweeps, but MCP Server must still run
+                # _post_sweep_hook() on normal cadence for dfs_push token refresh & SSH tunnels.
+                last_post_hook_mono = self._run_post_hook_on_cadence(last_post_hook_mono)
+        else:
+            # Even when keep-alive and cost guards are both OFF, keep DriveFS dfs_push
+            # token refresh & SSH forward healing running on normal cadence!
+            last_post_hook_mono = self._run_post_hook_on_cadence(last_post_hook_mono)
+
+        urgent = _has_urgent_watchdog_pending(
+            settings_data=s_now, hook_urgent=sweep_urgent
+        )
+        sleep_sec = min(15.0, float(self._interval)) if urgent else float(self._interval)
+        return last_post_hook_mono, sleep_sec
+
     def _loop(self) -> None:
         # Initial brief delay so server finishes startup handshake first
         if self._stop_event.wait(20.0):
             return
         last_post_hook_mono = 0.0
         while not self._stop_event.is_set():
-            keep_on = self.is_enabled()
-            has_cost_guard = False
-            s_now: dict[str, Any] = {}
-            try:
-                s_now = load_settings()
-                prefs_now = collect_preferences(s_now)
-                pols_now = s_now.get("watchdog_policies") or {}
-                has_cost_guard = bool(
-                    has_any_balance_floor(s_now)
-                    or bool(prefs_now.get("quiet_hours_enabled", False))
-                    or float(prefs_now.get("default_spending_cap_cu") or 0.0) > 0
-                    or (isinstance(pols_now, dict) and any(
-                        isinstance(v, dict) and v.get("enabled") for v in pols_now.values()
-                    ))
-                )
-            except Exception:
-                has_cost_guard = False
-
-            sweep_urgent = False
-            if keep_on or has_cost_guard:
-                # If standalone detached daemon is already alive & fresh, skip duplicate timer sweeps
-                daemon_active = False
-                try:
-                    from daemon import is_daemon_alive_and_fresh
-
-                    daemon_active = is_daemon_alive_and_fresh()
-                except Exception:
-                    daemon_active = False
-                if not daemon_active:
-                    try:
-                        res = self.run_sweep(
-                            reason="timer" if keep_on else "watchdog",
-                            skip_keepalive=not keep_on,
-                        )
-                        last_post_hook_mono = time.monotonic()
-                        sweep_urgent = bool(res.get("urgent_pending"))
-                    except Exception as exc:
-                        logger.debug("Keep-alive/watchdog timer sweep error: %s", exc)
-                else:
-                    # Standalone daemon owns cloud sweeps, but MCP Server must still run
-                    # _post_sweep_hook() on normal cadence for dfs_push token refresh & SSH tunnels.
-                    now_m = time.monotonic()
-                    if last_post_hook_mono <= 0.0 or (now_m - last_post_hook_mono) >= float(self._interval):
-                        post_hook = self._post_sweep_hook
-                        if post_hook is not None:
-                            try:
-                                post_hook()
-                            except Exception as p_exc:
-                                logger.debug("Post-sweep hook error (daemon active): %s", p_exc)
-                        last_post_hook_mono = now_m
-
-            urgent = _has_urgent_watchdog_pending(
-                settings_data=s_now, hook_urgent=sweep_urgent
-            )
-            sleep_sec = min(15.0, float(self._interval)) if urgent else float(self._interval)
+            last_post_hook_mono, sleep_sec = self._loop_tick(last_post_hook_mono)
             if self._stop_event.wait(sleep_sec):
                 break
 
@@ -555,6 +583,13 @@ class KeepAliveManager:
         with self._lock:
             item = self._telemetry_cache.get(endpoint)
             return dict(item) if item else None
+
+    def clear_telemetry(self, endpoint: Optional[str] = None) -> None:
+        with self._lock:
+            if endpoint is None:
+                self._telemetry_cache.clear()
+            else:
+                self._telemetry_cache.pop(endpoint, None)
 
     def _record_event(self, message: str, level: str = "info") -> None:
         ev = {

@@ -99,8 +99,13 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 return srv._tool_result(snapshot, verbose=verbose)
 
             if act == "ledger":
+                resolved_ledger_acct = (
+                    (srv.resolve_account_id(srv.load_settings(), account, strict=False) or account.strip())
+                    if (account or "").strip()
+                    else ""
+                )
                 summary = await asyncio.to_thread(
-                    srv.ledger_manager.get_summary, days=days, account_id=account
+                    srv.ledger_manager.get_summary, days=days, account_id=resolved_ledger_acct
                 )
                 text = (
                     f"CU Ledger — 今日: {summary['today_cu']:.2f} CU | 7天: {summary['days_7_cu']:.2f} CU | "
@@ -114,10 +119,15 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
 
             if act == "ledger_history":
+                resolved_ledger_acct = (
+                    (srv.resolve_account_id(srv.load_settings(), account, strict=False) or account.strip())
+                    if (account or "").strip()
+                    else ""
+                )
                 hist = await asyncio.to_thread(
                     srv.ledger_manager.query_history,
                     hardware=hardware,
-                    account=account,
+                    account=resolved_ledger_acct,
                     stop_reason=stop_reason,
                     date_from=date_from,
                     date_to=date_to,
@@ -139,11 +149,16 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
 
             if act == "ledger_export":
+                resolved_ledger_acct = (
+                    (srv.resolve_account_id(srv.load_settings(), account, strict=False) or account.strip())
+                    if (account or "").strip()
+                    else ""
+                )
                 exp = await asyncio.to_thread(
                     srv.ledger_manager.export_history,
                     fmt=export_format,
                     hardware=hardware,
-                    account=account,
+                    account=resolved_ledger_acct,
                     stop_reason=stop_reason,
                     date_from=date_from,
                     date_to=date_to,
@@ -253,6 +268,9 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     account_id=resolved_aid,
                     hardware=hw_lbl,
                     shape=sh_lbl,
+                    rate_hourly=srv._lookup_catalog_rate_for_hardware(
+                        hw_lbl, high_mem=(sh_lbl == "High-RAM"), account_id=resolved_aid
+                    ),
                     source="colabhub",
                     specs=srv.engine.get_cached_specs(sess.endpoint, account_id=resolved_aid),
                 )
@@ -310,7 +328,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     srv.drive_mount_manager.clear_endpoint(target_id)
                     srv.web_sniper_manager.clear_endpoint(target_id)
                     srv.gpu_lease_manager.clear_endpoint(target_id)
-                srv.ledger_manager.close_runtime(canonical_ep or target, stop_reason="manual")
+                    srv.keepalive_manager.clear_telemetry(target_id)
+                srv.invalidate_telemetry_cache()
+                resolved_stop_aid = srv.resolve_account_id(srv.load_settings(), account, strict=False) or ""
+                srv.ledger_manager.close_runtime(
+                    canonical_ep or target,
+                    account_id=resolved_stop_aid,
+                    stop_reason="manual",
+                )
                 srv._invalidate_accounts_cache()
                 snap = await asyncio.to_thread(
                     srv._collect_snapshot, f"已停止并释放实例 {label}", False, False, account
@@ -490,6 +515,8 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 )
                 s = await asyncio.to_thread(srv.engine.restart_kernel, session=session, account=account)
                 srv.mark_endpoint_active(s.endpoint)
+                srv.invalidate_telemetry_cache(getattr(s, "url", None))
+                srv.keepalive_manager.clear_telemetry(s.endpoint)
                 snap = await asyncio.to_thread(
                     srv._collect_snapshot, f"已重启内核：{s.name}", False, False, account
                 )
@@ -719,16 +746,38 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         session: str = "",
         timeout: int = 300,
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> types.CallToolResult:
         try:
+            await asyncio.to_thread(
+                srv._check_lease_for_session,
+                session,
+                account=account,
+                owner=owner,
+                force=force,
+                action_label="安装依赖包",
+            )
+            install_kwargs: dict[str, Any] = {
+                "packages": packages,
+                "requirements_file": requirements_file,
+                "session": session,
+                "auto_create": False,
+                "timeout": float(timeout),
+                "account": account,
+            }
+            try:
+                sig_params = inspect.signature(srv.engine.install_packages).parameters
+                has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig_params.values())
+                if has_varkw or "owner" in sig_params:
+                    install_kwargs["owner"] = owner
+                if has_varkw or "force" in sig_params:
+                    install_kwargs["force"] = force
+            except (TypeError, ValueError):
+                pass
             res = await asyncio.to_thread(
                 srv.engine.install_packages,
-                packages=packages,
-                requirements_file=requirements_file,
-                session=session,
-                auto_create=False,
-                timeout=float(timeout),
-                account=account,
+                **install_kwargs,
             )
             if res.get("endpoint"):
                 srv.mark_endpoint_active(res["endpoint"], account_id=account or None)
@@ -768,14 +817,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         act = (action or "logs").strip().lower()
         try:
             if act == "start":
-                if auto_stop_on_complete:
+                if (session or "").strip() or not (accelerator or "").strip():
                     await asyncio.to_thread(
                         srv._check_lease_for_session,
                         session,
                         account=account,
                         owner=owner,
                         force=force,
-                        action_label="任务完成后自动停机",
+                        action_label="任务完成后自动停机" if auto_stop_on_complete else "启动后台任务",
                     )
                 start_kwargs: dict[str, Any] = {
                     "code": code,
@@ -1604,6 +1653,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
                 )
             if act == "extend":
+                await asyncio.to_thread(
+                    srv._check_lease_for_session,
+                    session,
+                    account=account,
+                    owner=owner,
+                    force=force,
+                    action_label="延长看门狗定时关机",
+                )
                 res = await asyncio.to_thread(
                     srv.watchdog_manager.extend,
                     session=session,
@@ -1620,6 +1677,14 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                     structuredContent={"ok": True, "result": res, "snapshot": snap},
                 )
             if act == "cancel_shutdown":
+                await asyncio.to_thread(
+                    srv._check_lease_for_session,
+                    session,
+                    account=account,
+                    owner=owner,
+                    force=force,
+                    action_label="取消看门狗关机",
+                )
                 res = await asyncio.to_thread(
                     srv.watchdog_manager.cancel_pending_shutdown,
                     session=session,

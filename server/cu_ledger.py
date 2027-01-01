@@ -20,8 +20,10 @@ import csv
 import json
 import logging
 import os
+import re
 import threading
 import time
+import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Optional
@@ -92,6 +94,59 @@ def _iso_from_ts(ts: float) -> str:
 
 def _local_day_key(ts: float) -> str:
     return datetime.fromtimestamp(ts).strftime("%Y-%m-%d")
+
+
+def _entry_local_day(entry: dict[str, Any]) -> str:
+    """Resolve an entry's local YYYY-MM-DD day, converting UTC ended_at to local tz when day is missing."""
+    raw_day = str(entry.get("day") or "").strip()
+    if len(raw_day) >= 10:
+        return raw_day[:10]
+    ended_ts = _safe_float(entry.get("ended_ts"))
+    if ended_ts is not None and ended_ts > 0:
+        return _local_day_key(ended_ts)
+    ended_at = str(entry.get("ended_at") or "").strip()
+    if ended_at:
+        dt_obj = parse_iso_timestamp(ended_at)
+        if dt_obj is not None:
+            return _local_day_key(dt_obj.timestamp())
+        return ended_at[:10]
+    return ""
+
+
+_PLAIN_NUMBER_RE = re.compile(r"^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$")
+
+
+def _sanitize_csv_cell(val: Any) -> Any:
+    """Neutralize Excel/Numbers CSV formula injection while preserving plain numeric values."""
+    if val is None:
+        return ""
+    if not isinstance(val, str):
+        return val
+    if not val:
+        return ""
+    if val[0] in ("=", "+", "-", "@", "\t", "\r"):
+        if val[0] in ("+", "-") and _PLAIN_NUMBER_RE.match(val.strip()):
+            return val
+        return "'" + val
+    return val
+
+
+def _is_tpu_hw(hw: str) -> bool:
+    u = str(hw or "").strip().upper()
+    return u in ("V5E1", "V6E1", "V2-8", "TPU") or u.startswith("V5") or u.startswith("V6")
+
+
+def _web_hw_matches(web_hw: str, rec_hw: str) -> bool:
+    """Match Colab Web hardware labels against tracked runtime hardware without cross-matching CPU/GPU/TPU."""
+    wh = str(web_hw or "").strip().upper()
+    rh = str(rec_hw or "").strip().upper()
+    if not wh or not rh:
+        return False
+    if wh == "GPU":
+        return rh != "CPU" and not _is_tpu_hw(rh)
+    if wh == "TPU":
+        return _is_tpu_hw(rh)
+    return rh == wh
 
 
 def _safe_float(val: Any) -> Optional[float]:
@@ -315,9 +370,71 @@ class CuLedgerManager:
             "schema_version": 1,
             "total_archived": 0,
             "by_hardware": {},
+            "by_account": {},
             "accounts": [],
             "migrated_from_ledger": False,
         }
+
+    def _is_index_missing_or_corrupt(self) -> bool:
+        ip = self._index_path()
+        if not ip.is_file():
+            return True
+        try:
+            raw = json.loads(ip.read_text(encoding="utf-8"))
+            if not isinstance(raw, dict):
+                return True
+            if not isinstance(raw.get("by_hardware"), dict) or not isinstance(raw.get("by_account"), dict):
+                return True
+            ap = self._archive_path()
+            if int(raw.get("total_archived") or 0) <= 0 and ap.is_file() and ap.stat().st_size > 0:
+                return True
+            return False
+        except Exception:
+            return True
+
+    def _rebuild_index_from_archive_locked(self, *, migrated_from_ledger: bool = True) -> dict[str, Any]:
+        """Rebuild total_archived, by_hardware, and by_account directly from sessions.jsonl."""
+        ap = self._archive_path()
+        total = 0
+        by_hw: dict[str, int] = {}
+        by_acct: dict[str, dict[str, Any]] = {}
+        accts: set[str] = set()
+        if ap.is_file():
+            try:
+                with ap.open("r", encoding="utf-8") as fh:
+                    for line in fh:
+                        line = line.strip()
+                        if not line:
+                            continue
+                        try:
+                            obj = json.loads(line)
+                        except Exception:
+                            continue
+                        if not isinstance(obj, dict):
+                            continue
+                        total += 1
+                        hw = str(obj.get("hardware") or "CPU").strip().upper() or "CPU"
+                        by_hw[hw] = int(by_hw.get(hw) or 0) + 1
+                        aid = normalize_account_id(obj.get("account_id"))
+                        if aid:
+                            accts.add(aid)
+                        acct_bucket = by_acct.setdefault(aid, {"total": 0, "by_hardware": {}})
+                        acct_bucket["total"] = int(acct_bucket.get("total") or 0) + 1
+                        acct_hw = acct_bucket["by_hardware"]
+                        acct_hw[hw] = int(acct_hw.get(hw) or 0) + 1
+            except OSError as exc:
+                logger.debug("Failed rebuilding usage archive index.json: %s", exc)
+        idx = {
+            "schema_version": 1,
+            "total_archived": total,
+            "by_hardware": by_hw,
+            "by_account": by_acct,
+            "accounts": sorted(accts),
+            "migrated_from_ledger": migrated_from_ledger,
+            "updated_at": datetime.now(timezone.utc).isoformat(),
+        }
+        self._write_index(idx)
+        return idx
 
     def _write_index(self, idx: dict[str, Any]) -> None:
         try:
@@ -329,8 +446,20 @@ class CuLedgerManager:
         if not entries:
             return
         ap = self._archive_path()
-        idx = self._read_index()
+        if ap.is_file() and ap.stat().st_size > 0 and self._is_index_missing_or_corrupt():
+            idx = self._rebuild_index_from_archive_locked(migrated_from_ledger=True)
+        else:
+            idx = self._read_index()
         by_hw = dict(idx.get("by_hardware") or {})
+        raw_by_acct = idx.get("by_account")
+        by_acct: dict[str, dict[str, Any]] = {}
+        if isinstance(raw_by_acct, dict):
+            for k, v in raw_by_acct.items():
+                if isinstance(v, dict):
+                    by_acct[str(k)] = {
+                        "total": int(v.get("total") or 0),
+                        "by_hardware": dict(v.get("by_hardware") or {}),
+                    }
         accts = set(str(a) for a in (idx.get("accounts") or []) if a)
         total = int(idx.get("total_archived") or 0)
 
@@ -345,6 +474,10 @@ class CuLedgerManager:
                     aid = normalize_account_id(clean.get("account_id"))
                     if aid:
                         accts.add(aid)
+                    acct_bucket = by_acct.setdefault(aid, {"total": 0, "by_hardware": {}})
+                    acct_bucket["total"] = int(acct_bucket.get("total") or 0) + 1
+                    acct_hw = acct_bucket["by_hardware"]
+                    acct_hw[hw] = int(acct_hw.get(hw) or 0) + 1
                     total += 1
             try:
                 os.chmod(ap, 0o600)
@@ -353,6 +486,7 @@ class CuLedgerManager:
             idx["schema_version"] = 1
             idx["total_archived"] = total
             idx["by_hardware"] = by_hw
+            idx["by_account"] = by_acct
             idx["accounts"] = sorted(accts)
             idx["updated_at"] = datetime.now(timezone.utc).isoformat()
             self._write_index(idx)
@@ -360,12 +494,13 @@ class CuLedgerManager:
             logger.debug("Failed appending to usage archive: %s", exc)
 
     def _ensure_archive_migrated_locked(self, data: dict[str, Any]) -> None:
-        """Idempotently import pre-existing cu_ledger.json sessions into unlimited sessions.jsonl."""
+        """Idempotently import pre-existing cu_ledger.json sessions and rebuild index.json if missing/corrupt."""
+        ap = self._archive_path()
+        idx_corrupt = self._is_index_missing_or_corrupt()
         idx = self._read_index()
-        if idx.get("migrated_from_ledger"):
+        if idx.get("migrated_from_ledger") and not idx_corrupt:
             return
         existing_sessions = [s for s in (data.get("sessions") or []) if isinstance(s, dict)]
-        ap = self._archive_path()
         existing_ids: set[str] = set()
         if ap.is_file():
             try:
@@ -383,6 +518,10 @@ class CuLedgerManager:
             except OSError:
                 pass
 
+        # Rebuild index first when missing/corrupt and sessions.jsonl already has records
+        if idx_corrupt and ap.is_file() and ap.stat().st_size > 0:
+            self._rebuild_index_from_archive_locked(migrated_from_ledger=bool(idx.get("migrated_from_ledger")))
+
         # Append in chronological order (oldest first, newest last)
         to_append: list[dict[str, Any]] = []
         for s in reversed(existing_sessions):
@@ -395,9 +534,28 @@ class CuLedgerManager:
 
         if to_append:
             self._append_archive_lines_locked(to_append)
-        idx2 = self._read_index()
-        idx2["migrated_from_ledger"] = True
-        self._write_index(idx2)
+        if self._is_index_missing_or_corrupt():
+            self._rebuild_index_from_archive_locked(migrated_from_ledger=True)
+        else:
+            idx2 = self._read_index()
+            idx2["migrated_from_ledger"] = True
+            self._write_index(idx2)
+
+    def get_active_account_ids(self) -> list[str]:
+        """Return distinct normalized account IDs that currently have active ledger records."""
+        with self._lock:
+            data = self._load()
+            active = data.get("active") or {}
+            out: list[str] = []
+            seen: set[str] = set()
+            for rec in active.values():
+                if not isinstance(rec, dict):
+                    continue
+                aid = normalize_account_id(rec.get("account_id"))
+                if aid and aid not in seen:
+                    seen.add(aid)
+                    out.append(aid)
+            return out
 
     def ensure_archive_ready(self) -> dict[str, Any]:
         """Public idempotent startup/query hook ensuring legacy ledger entries are backfilled."""
@@ -721,6 +879,14 @@ class CuLedgerManager:
                 if rec_scope != scope:
                     continue
                 if ep not in live_eps:
+                    # 15s grace window for brand-new ColabHub/Web sessions so an out-of-order
+                    # poll never prematurely archives a 0s session as reclaimed_or_external.
+                    if (
+                        rec.get("start_precision") in ("exact_colabhub", "exact_web")
+                        and not rec.get("pending_web_disconnect")
+                        and (now - float(rec.get("started_ts") or 0.0)) < 15.0
+                    ):
+                        continue
                     # Integrate final slice since last heartbeat before closing
                     dt = min(MAX_HEARTBEAT_GAP_SEC, max(0.0, now - float(rec.get("last_ts") or now)))
                     if dt > 0:
@@ -866,7 +1032,7 @@ class CuLedgerManager:
             if scope and t_scope and t_scope != scope:
                 continue
             t_hw = str(tab.get("hardware") or "").strip().upper()
-            if t_hw and t_hw not in ("GPU", "TPU") and t_hw != norm_hw:
+            if t_hw and not _web_hw_matches(t_hw, norm_hw):
                 continue
             return tab
         return None
@@ -879,10 +1045,11 @@ class CuLedgerManager:
         rate_lookup_fn: Optional[Any] = None,
         now_ts: Optional[float] = None,
     ) -> dict[str, Any]:
-        """Process passive Colab Web connect/disconnect events from Chrome extension.
+        """Process passive Colab Web connect/hardware_update/disconnect/tab_closed events from Chrome extension.
 
-        Captures exact web start/end timestamps and synthesizes an archived usage record for
-        ephemeral short sessions (<45s) that started and ended between API polls.
+        Captures exact web start/end timestamps, upgrades generic GPU/TPU hardware labels once
+        resolved in Colab UI, and synthesizes an archived usage record for ephemeral short sessions
+        (<45s) on explicit runtime disconnect.
         """
         now = now_ts if now_ts is not None else time.time()
         ev = str(payload.get("event") or "").strip().lower()
@@ -915,14 +1082,121 @@ class CuLedgerManager:
                 }
                 return {"ok": True, "event": "connected", "trigger_sync": True, "recorded_ephemeral": False}
 
-            if ev in ("disconnected", "tab_closed"):
+            if ev == "hardware_update":
+                tracked = self._web_tabs.get(tab_key)
+                if tracked is None:
+                    p_conn = _safe_float(payload.get("connected_ts"))
+                    c_ts = (p_conn / 1000.0 if p_conn > 1e12 else p_conn) if p_conn is not None else ts
+                    tracked = {
+                        "tab_key": tab_key,
+                        "connected_ts": c_ts,
+                        "hardware": raw_hw,
+                        "account_id": scope,
+                        "title": title,
+                        "tab_url": str(payload.get("tab_url") or "")[:240],
+                        "matched_endpoint": None,
+                    }
+                    self._web_tabs[tab_key] = tracked
+                else:
+                    if raw_hw and (raw_hw not in ("GPU", "TPU") or not tracked.get("hardware")):
+                        tracked["hardware"] = raw_hw
+                    if title:
+                        tracked["title"] = title
+                    if scope and not tracked.get("account_id"):
+                        tracked["account_id"] = scope
+
+                eff_hw = str(tracked.get("hardware") or raw_hw).strip().upper()
+                new_rate = 0.0
+                if callable(rate_lookup_fn) and eff_hw not in ("", "GPU", "TPU"):
+                    try:
+                        r_val = rate_lookup_fn(eff_hw)
+                        if isinstance(r_val, (int, float)) and float(r_val) > 0:
+                            new_rate = float(r_val)
+                    except Exception:
+                        pass
+
+                matched_ep = str(tracked.get("matched_endpoint") or "")
+                updated_active = False
+                if eff_hw not in ("", "GPU", "TPU"):
+                    with file_lock(self._lock_path()):
+                        data = self._load()
+                        active: dict[str, dict[str, Any]] = data["active"]
+                        target_rec = active.get(matched_ep) if matched_ep else None
+                        if target_rec is None:
+                            for ep_cand, rec_cand in active.items():
+                                rec_scope = normalize_account_id(rec_cand.get("account_id"))
+                                if scope and rec_scope and rec_scope != scope:
+                                    continue
+                                if rec_cand.get("start_precision") == "exact_web" and str(rec_cand.get("hardware") or "").upper() in ("GPU", "TPU"):
+                                    if _web_hw_matches(str(rec_cand.get("hardware") or ""), eff_hw):
+                                        target_rec = rec_cand
+                                        tracked["matched_endpoint"] = ep_cand
+                                        break
+                        if target_rec is not None:
+                            prev_rate = float(target_rec.get("rate_hourly") or 0.0)
+                            target_rec["hardware"] = eff_hw
+                            if new_rate > 0:
+                                if prev_rate <= 0.0 and float(target_rec.get("estimated_cu") or 0.0) <= 0.0:
+                                    elapsed_zero = max(
+                                        0.0,
+                                        float(target_rec.get("last_ts") or now)
+                                        - float(target_rec.get("started_ts") or now),
+                                    )
+                                    if elapsed_zero > 0:
+                                        target_rec["estimated_cu"] = (elapsed_zero / 3600.0) * new_rate
+                                target_rec["rate_hourly"] = new_rate
+                            updated_active = True
+                            try:
+                                self._save(data)
+                            except OSError:
+                                pass
+
+                return {
+                    "ok": True,
+                    "event": "hardware_update",
+                    "hardware": eff_hw,
+                    "rate_hourly": new_rate,
+                    "updated_active": updated_active,
+                    "trigger_sync": not bool(tracked.get("matched_endpoint")),
+                    "recorded_ephemeral": False,
+                }
+
+            if ev == "tab_closed":
+                reason = str(payload.get("reason") or "").strip().lower()
+                if reason == "pagehide_reload" or "reload" in reason:
+                    # Page reload does not terminate the Colab VM; keep tracking intact
+                    return {
+                        "ok": True,
+                        "event": "tab_closed",
+                        "reason": reason,
+                        "trigger_sync": False,
+                        "recorded_ephemeral": False,
+                    }
+                # Closing a browser tab does NOT guarantee the Colab VM stopped;
+                # drop tab tracking and trigger a real API sync instead of synthesizing a fake disconnect.
+                self._web_tabs.pop(tab_key, None)
+                return {
+                    "ok": True,
+                    "event": "tab_closed",
+                    "reason": reason or "tab_removed",
+                    "trigger_sync": True,
+                    "recorded_ephemeral": False,
+                }
+
+            if ev == "disconnected":
                 tracked = self._web_tabs.pop(tab_key, None)
                 conn_ts = float((tracked or {}).get("connected_ts") or 0.0)
                 if conn_ts <= 0.0:
                     p_conn = _safe_float(payload.get("connected_ts"))
                     if p_conn is not None:
                         conn_ts = p_conn / 1000.0 if p_conn > 1e12 else p_conn
-                hw = str((tracked or {}).get("hardware") or raw_hw or "CPU").strip().upper()
+                tracked_hw = str((tracked or {}).get("hardware") or "").strip().upper()
+                if raw_hw and raw_hw not in ("GPU", "TPU"):
+                    hw = raw_hw
+                elif tracked_hw and tracked_hw not in ("GPU", "TPU"):
+                    hw = tracked_hw
+                else:
+                    hw = tracked_hw or raw_hw or "CPU"
                 sess_title = title or str((tracked or {}).get("title") or "")
                 matched_ep = str((tracked or {}).get("matched_endpoint") or "")
 
@@ -939,19 +1213,45 @@ class CuLedgerManager:
                             pass
                         return {"ok": True, "event": ev, "trigger_sync": True, "recorded_ephemeral": False}
 
-                    # Check if ANY active runtime in this scope matches this hardware (will be closed by immediate sync)
+                    # Match active runtimes in this scope using strict GPU/TPU/CPU rules;
+                    # prefer external/web sessions over ColabHub-managed VMs unless exact hardware match.
+                    hw_matches: list[tuple[str, dict[str, Any]]] = []
                     for ep, rec in active.items():
                         rec_scope = normalize_account_id(rec.get("account_id"))
                         if scope and rec_scope and rec_scope != scope:
                             continue
-                        rec_hw = str(rec.get("hardware") or "").upper()
-                        if hw in ("GPU", "TPU") or rec_hw == hw:
-                            rec["pending_web_disconnect"] = True
-                            try:
-                                self._save(data)
-                            except OSError:
-                                pass
-                            return {"ok": True, "event": ev, "trigger_sync": True, "recorded_ephemeral": False}
+                        rec_hw = str(rec.get("hardware") or "").strip().upper()
+                        if _web_hw_matches(hw, rec_hw):
+                            hw_matches.append((ep, rec))
+
+                    chosen_match: Optional[tuple[str, dict[str, Any]]] = None
+                    external_matches = [
+                        item for item in hw_matches if item[1].get("start_precision") != "exact_colabhub"
+                    ]
+                    if external_matches:
+                        exact_ext = [
+                            item
+                            for item in external_matches
+                            if hw not in ("GPU", "TPU")
+                            and str(item[1].get("hardware") or "").strip().upper() == hw
+                        ]
+                        chosen_match = exact_ext[0] if exact_ext else external_matches[0]
+                    elif hw not in ("GPU", "TPU"):
+                        exact_ch = [
+                            item
+                            for item in hw_matches
+                            if str(item[1].get("hardware") or "").strip().upper() == hw
+                        ]
+                        if exact_ch:
+                            chosen_match = exact_ch[0]
+
+                    if chosen_match is not None:
+                        chosen_match[1]["pending_web_disconnect"] = True
+                        try:
+                            self._save(data)
+                        except OSError:
+                            pass
+                        return {"ok": True, "event": ev, "trigger_sync": True, "recorded_ephemeral": False}
 
                     # Also avoid duplicating if a recent closed session already overlaps [conn_ts-15s, ts+15s]
                     if conn_ts > 0.0:
@@ -1034,6 +1334,7 @@ class CuLedgerManager:
         self,
         endpoint_or_name: str,
         *,
+        account_id: str = "",
         stop_reason: str = "manual",
         balance_val: Optional[float] = None,
         now_ts: Optional[float] = None,
@@ -1043,6 +1344,7 @@ class CuLedgerManager:
         target = (endpoint_or_name or "").strip()
         if not target:
             return None
+        scope = normalize_account_id(account_id)
 
         with self._lock, file_lock(self._lock_path()):
             data = self._load()
@@ -1050,10 +1352,15 @@ class CuLedgerManager:
             active: dict[str, dict[str, Any]] = data["active"]
             match_ep = None
             if target in active:
-                match_ep = target
-            else:
+                rec_scope = normalize_account_id(active[target].get("account_id"))
+                if not scope or not rec_scope or rec_scope == scope:
+                    match_ep = target
+            if match_ep is None:
                 for ep, rec in active.items():
                     if rec.get("session") == target:
+                        rec_scope = normalize_account_id(rec.get("account_id"))
+                        if scope and rec_scope and rec_scope != scope:
+                            continue
                         match_ep = ep
                         break
             if not match_ep:
@@ -1092,16 +1399,30 @@ class CuLedgerManager:
         self, active_raw: dict[str, dict[str, Any]], *, scope: str, now: float
     ) -> list[dict[str, Any]]:
         live_entries: list[dict[str, Any]] = []
+        same_scope_count: dict[str, int] = {}
         for _ep, rec in active_raw.items():
-            if scope and normalize_account_id(rec.get("account_id")) not in ("", scope):
+            r_scope = normalize_account_id(rec.get("account_id"))
+            same_scope_count[r_scope] = same_scope_count.get(r_scope, 0) + 1
+        for _ep, rec in active_raw.items():
+            r_scope = normalize_account_id(rec.get("account_id"))
+            if scope and r_scope not in ("", scope):
                 continue
+            rec_copy = dict(rec)
+            dt = min(MAX_HEARTBEAT_GAP_SEC, max(0.0, now - float(rec_copy.get("last_ts") or now)))
+            if dt > 0:
+                eff_rate = float(rec_copy.get("rate_hourly") or 0.0)
+                rec_copy["estimated_cu"] = float(rec_copy.get("estimated_cu") or 0.0) + (dt / 3600.0) * eff_rate
+                if rec_copy.get("last_state") == "active":
+                    rec_copy["active_seconds"] = float(rec_copy.get("active_seconds") or 0.0) + dt
+                else:
+                    rec_copy["idle_seconds"] = float(rec_copy.get("idle_seconds") or 0.0) + dt
             live_entries.append(
                 self._finalize_record(
-                    dict(rec),
+                    rec_copy,
                     now=now,
                     stop_reason="running",
                     balance_val=None,
-                    is_single_runtime=(len(active_raw) == 1),
+                    is_single_runtime=(same_scope_count.get(r_scope, 0) == 1),
                 )
             )
         return live_entries
@@ -1113,7 +1434,7 @@ class CuLedgerManager:
         account_id: str = "",
         now_ts: Optional[float] = None,
     ) -> dict[str, Any]:
-        """Compute today/7d/30d totals, active vs idle split, daily trend points, and archive stats."""
+        """Compute today/7d/30d totals, active vs idle split, daily trend points, and account-scoped archive stats."""
         now = now_ts if now_ts is not None else time.time()
         trend_days = max(7, min(30, int(days or 14)))
         scope = normalize_account_id(account_id)
@@ -1121,13 +1442,23 @@ class CuLedgerManager:
         with self._lock:
             data = self._load()
             idx = self._read_index()
-            if not idx.get("migrated_from_ledger") and (data.get("sessions") or []):
+            needs_rebuild = self._is_index_missing_or_corrupt()
+            if (not idx.get("migrated_from_ledger") and (data.get("sessions") or [])) or needs_rebuild:
                 with file_lock(self._lock_path()):
                     data = self._load()
                     self._ensure_archive_migrated_locked(data)
                     idx = self._read_index()
             active_raw = dict(data["active"])
             closed_raw = list(data["sessions"])
+            # When hot cache hits 500 cap (or archive has more entries), scan full archive so 30d totals never truncate
+            use_full_archive = (
+                len(closed_raw) >= MAX_HOT_LEDGER_SESSIONS
+                or int(idx.get("total_archived") or 0) > len(closed_raw)
+            )
+            if use_full_archive:
+                full_archived = self._read_all_archived_sessions()
+                if full_archived:
+                    closed_raw = full_archived
 
         today_dt = datetime.fromtimestamp(now)
         today_str = today_dt.strftime("%Y-%m-%d")
@@ -1164,7 +1495,7 @@ class CuLedgerManager:
         month_idle_cu = 0.0
 
         for entry in all_entries:
-            day = str(entry.get("day") or str(entry.get("ended_at") or "")[:10])
+            day = _entry_local_day(entry)
             spent = float(entry.get("spent_cu") or 0.0)
             act_cu = float(entry.get("active_cu") or 0.0)
             idl_cu = float(entry.get("idle_cu") or 0.0)
@@ -1185,7 +1516,18 @@ class CuLedgerManager:
                 b["sessions"] += 1
 
         idle_pct = round((month_idle_cu / month_cu) * 100.0, 1) if month_cu > 0 else 0.0
-        arch_total = max(int(idx.get("total_archived") or 0), len(closed_raw))
+        by_account_idx = idx.get("by_account") if isinstance(idx.get("by_account"), dict) else {}
+        if scope:
+            acct_entry = by_account_idx.get(scope) if isinstance(by_account_idx.get(scope), dict) else {}
+            arch_total = max(
+                int(acct_entry.get("total") or 0),
+                sum(1 for s in closed_filtered if normalize_account_id(s.get("account_id")) == scope),
+            )
+            arch_by_hw = dict(acct_entry.get("by_hardware") or {})
+        else:
+            arch_total = max(int(idx.get("total_archived") or 0), len(closed_raw))
+            arch_by_hw = dict(idx.get("by_hardware") or {})
+
         return {
             "today_cu": round(today_cu, 2),
             "days_7_cu": round(week_cu, 2),
@@ -1196,14 +1538,15 @@ class CuLedgerManager:
             "total_sessions": len(closed_filtered),
             "active_sessions": len(live_entries),
             "archive_total": arch_total + len(live_entries),
-            "archive_by_hardware": dict(idx.get("by_hardware") or {}),
+            "archive_by_hardware": arch_by_hw,
             "archive_file_path": str(self._archive_path()),
             "daily_trend": [day_buckets[d] for d in ordered_days],
             "recent_sessions": all_entries[:20],
         }
 
-    def query_history(
-        self,
+    @staticmethod
+    def _filter_history_rows(
+        all_rows: list[dict[str, Any]],
         *,
         hardware: str = "",
         account: str = "",
@@ -1211,30 +1554,13 @@ class CuLedgerManager:
         date_from: str = "",
         date_to: str = "",
         search: str = "",
-        limit: int = 50,
-        offset: int = 0,
-        include_active: bool = True,
-        now_ts: Optional[float] = None,
-    ) -> dict[str, Any]:
-        """Query the unlimited machine usage archive with filters, totals, and pagination."""
-        now = now_ts if now_ts is not None else time.time()
+    ) -> tuple[list[dict[str, Any]], dict[str, Any], dict[str, int], set[str], dict[str, int]]:
         hw_filter = (hardware or "").strip().upper()
         acct_filter = normalize_account_id(account)
         reason_filter = (stop_reason or "").strip().lower()
         df = (date_from or "").strip()[:10]
         dt_to = (date_to or "").strip()[:10]
         q = (search or "").strip().lower()
-        lim = max(1, min(1000, int(limit or 50)))
-        off = max(0, int(offset or 0))
-
-        with self._lock, file_lock(self._lock_path()):
-            data = self._load()
-            self._ensure_archive_migrated_locked(data)
-            active_raw = dict(data["active"])
-            archived = self._read_all_archived_sessions()
-
-        live_entries = self._build_live_entries(active_raw, scope="", now=now) if include_active else []
-        all_rows = [*live_entries, *archived]
 
         by_hw_all: dict[str, int] = {}
         accounts_all: set[str] = set()
@@ -1267,7 +1593,7 @@ class CuLedgerManager:
             rr = str(row.get("stop_reason") or "").strip().lower()
             if reason_filter and rr != reason_filter:
                 continue
-            rday = str(row.get("day") or str(row.get("ended_at") or "")[:10])[:10]
+            rday = _entry_local_day(row)[:10]
             if df and rday and rday < df:
                 continue
             if dt_to and rday and rday > dt_to:
@@ -1299,6 +1625,55 @@ class CuLedgerManager:
             tot_act_cu += float(row.get("active_cu") or 0.0)
             tot_idl_cu += float(row.get("idle_cu") or 0.0)
 
+        totals = {
+            "sessions": len(matched),
+            "duration_seconds": tot_dur,
+            "active_seconds": tot_act_sec,
+            "idle_seconds": tot_idl_sec,
+            "spent_cu": round(tot_spent, 3),
+            "active_cu": round(tot_act_cu, 3),
+            "idle_cu": round(tot_idl_cu, 3),
+        }
+        return matched, totals, by_hw_all, accounts_all, stop_reasons_all
+
+    def query_history(
+        self,
+        *,
+        hardware: str = "",
+        account: str = "",
+        stop_reason: str = "",
+        date_from: str = "",
+        date_to: str = "",
+        search: str = "",
+        limit: int = 50,
+        offset: int = 0,
+        include_active: bool = True,
+        now_ts: Optional[float] = None,
+    ) -> dict[str, Any]:
+        """Query the unlimited machine usage archive with filters, totals, and pagination."""
+        now = now_ts if now_ts is not None else time.time()
+        lim = max(1, min(1000, int(limit or 50)))
+        off = max(0, int(offset or 0))
+
+        with self._lock, file_lock(self._lock_path()):
+            data = self._load()
+            self._ensure_archive_migrated_locked(data)
+            active_raw = dict(data["active"])
+            archived = self._read_all_archived_sessions()
+
+        live_entries = self._build_live_entries(active_raw, scope="", now=now) if include_active else []
+        all_rows = [*live_entries, *archived]
+
+        matched, totals, by_hw_all, accounts_all, stop_reasons_all = self._filter_history_rows(
+            all_rows,
+            hardware=hardware,
+            account=account,
+            stop_reason=stop_reason,
+            date_from=date_from,
+            date_to=date_to,
+            search=search,
+        )
+
         page = matched[off : off + lim]
         has_more = (off + len(page)) < len(matched)
 
@@ -1324,15 +1699,7 @@ class CuLedgerManager:
             "accounts": sorted(accounts_all),
             "stop_reasons": stop_reasons_all,
             "file_path": str(self._archive_path()),
-            "totals": {
-                "sessions": len(matched),
-                "duration_seconds": tot_dur,
-                "active_seconds": tot_act_sec,
-                "idle_seconds": tot_idl_sec,
-                "spent_cu": round(tot_spent, 3),
-                "active_cu": round(tot_act_cu, 3),
-                "idle_cu": round(tot_idl_cu, 3),
-            },
+            "totals": totals,
         }
 
     def export_history(
@@ -1347,43 +1714,37 @@ class CuLedgerManager:
         search: str = "",
         include_active: bool = True,
     ) -> dict[str, Any]:
-        """Export filtered unlimited machine usage history as UTF-8-BOM CSV or JSON."""
+        """Export filtered unlimited machine usage history as UTF-8-BOM CSV or JSON in a single locked pass."""
         clean_fmt = (fmt or "csv").strip().lower()
         if clean_fmt not in ("csv", "json"):
             raise ValueError(f"不支持的导出格式：{fmt}（仅支持 csv 或 json）")
 
-        # Pull all matching rows without pagination cap
-        res = self.query_history(
+        now = time.time()
+        with self._lock, file_lock(self._lock_path()):
+            data = self._load()
+            self._ensure_archive_migrated_locked(data)
+            active_raw = dict(data["active"])
+            archived = self._read_all_archived_sessions()
+
+        live_entries = self._build_live_entries(active_raw, scope="", now=now) if include_active else []
+        all_rows = [*live_entries, *archived]
+        rows, totals, _by_hw, _accts, _reasons = self._filter_history_rows(
+            all_rows,
             hardware=hardware,
             account=account,
             stop_reason=stop_reason,
             date_from=date_from,
             date_to=date_to,
             search=search,
-            limit=1000,
-            offset=0,
-            include_active=include_active,
         )
-        rows = list(res["entries"])
-        next_off = res["next_offset"]
-        while res["has_more"]:
-            res = self.query_history(
-                hardware=hardware,
-                account=account,
-                stop_reason=stop_reason,
-                date_from=date_from,
-                date_to=date_to,
-                search=search,
-                limit=1000,
-                offset=next_off,
-                include_active=include_active,
-            )
-            rows.extend(res["entries"])
-            next_off = res["next_offset"]
 
         ts_tag = datetime.now().strftime("%Y%m%d-%H%M%S")
-        hw_tag = f"-{hardware.strip().upper()}" if (hardware or "").strip() else ""
-        out_path = self._exports_dir() / f"colabhub-usage{hw_tag}-{ts_tag}.{clean_fmt}"
+        hw_clean = re.sub(r"[^A-Z0-9_-]+", "", (hardware or "").strip().upper())[:24]
+        hw_tag = f"-{hw_clean}" if hw_clean else ""
+        exports_dir = self._exports_dir()
+        out_path = exports_dir / f"colabhub-usage{hw_tag}-{ts_tag}.{clean_fmt}"
+        if out_path.resolve().parent != exports_dir.resolve():
+            raise ValueError("非法的导出目标路径")
 
         if clean_fmt == "json":
             payload = {
@@ -1397,18 +1758,28 @@ class CuLedgerManager:
                     "date_to": date_to or None,
                     "search": search or None,
                 },
-                "totals": res["totals"],
+                "totals": totals,
                 "sessions": rows,
             }
             atomic_write_json(out_path, payload)
         else:
-            tmp_path = out_path.with_suffix(".csv.tmp")
-            with tmp_path.open("w", encoding="utf-8-sig", newline="") as fh:
-                writer = csv.DictWriter(fh, fieldnames=list(EXPORT_CSV_COLUMNS), extrasaction="ignore")
-                writer.writeheader()
-                for row in rows:
-                    writer.writerow({k: ("" if row.get(k) is None else row.get(k)) for k in EXPORT_CSV_COLUMNS})
-            os.replace(tmp_path, out_path)
+            tmp_path = out_path.parent / f".{out_path.name}.{os.getpid()}.{uuid.uuid4().hex[:6]}.tmp"
+            try:
+                with tmp_path.open("w", encoding="utf-8-sig", newline="") as fh:
+                    writer = csv.DictWriter(fh, fieldnames=list(EXPORT_CSV_COLUMNS), extrasaction="ignore")
+                    writer.writeheader()
+                    for row in rows:
+                        writer.writerow(
+                            {k: _sanitize_csv_cell(row.get(k)) for k in EXPORT_CSV_COLUMNS}
+                        )
+                os.replace(tmp_path, out_path)
+            except Exception:
+                try:
+                    if tmp_path.exists():
+                        tmp_path.unlink()
+                except OSError:
+                    pass
+                raise
             try:
                 os.chmod(out_path, 0o600)
             except OSError:
@@ -1420,5 +1791,5 @@ class CuLedgerManager:
             "path": str(out_path),
             "count": len(rows),
             "size_bytes": out_path.stat().st_size if out_path.is_file() else 0,
-            "totals": res["totals"],
+            "totals": totals,
         }

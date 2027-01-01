@@ -24,7 +24,7 @@ from typing import Any, Mapping, Optional
 import keyring
 from keyring.errors import KeyringError, PasswordDeleteError
 
-from settings import load_settings, update_settings
+from settings import load_settings, settings_path, update_settings
 
 logger = logging.getLogger("colabhub.secrets")
 
@@ -52,6 +52,7 @@ _RESERVED_NAMES = frozenset(
 
 _cache_lock = threading.RLock()
 _cached_values: Optional[dict[str, str]] = None
+_cached_settings_sig: Optional[tuple[str, int, int, int]] = None
 # Stale-while-revalidate snapshot used by cache-only scrubbing; never cleared on invalidate.
 _last_known_values: dict[str, str] = {}
 _cache_generation: int = 0
@@ -62,10 +63,22 @@ _ephemeral_scrub_tokens: dict[str, str] = {}
 _filter_tls = threading.local()
 
 
+def _settings_file_sig() -> tuple[str, int, int, int]:
+    """Return `(path, mtime_ns, size, ino)` for cross-process settings.json change detection."""
+    path = settings_path()
+    path_str = str(path)
+    try:
+        st = path.stat()
+        return (path_str, int(st.st_mtime_ns), int(st.st_size), int(st.st_ino))
+    except OSError:
+        return (path_str, 0, 0, 0)
+
+
 def invalidate_secrets_cache() -> None:
-    global _cached_values, _cache_generation
+    global _cached_values, _cached_settings_sig, _cache_generation
     with _cache_lock:
         _cached_values = None
+        _cached_settings_sig = None
         _cache_generation += 1
 
 
@@ -190,6 +203,11 @@ def set_secret(
     if isinstance(existing, dict) and clean_name not in existing and len(existing) >= MAX_SECRETS_COUNT:
         raise ValueError(f"密钥数量已达上限（最多 {MAX_SECRETS_COUNT} 项）")
 
+    # Remember any previous Keychain value BEFORE overwriting so rotated secrets stay scrubbed.
+    old_val, old_err = _read_keyring_secret(clean_name)
+    if old_val and not old_err:
+        _remember_seen_secret(clean_name, old_val)
+
     _write_keyring_secret(clean_name, clean_val)
     _remember_seen_secret(clean_name, clean_val)
     masked = mask_secret_preview(clean_val)
@@ -277,10 +295,11 @@ def delete_secret(name: str) -> dict[str, Any]:
 
 
 def get_enabled_secrets() -> dict[str, str]:
-    """Load all enabled secrets from OS Keychain into memory (for silent injection & scrubbing)."""
-    global _cached_values, _last_known_values
+    """Load all enabled secrets from OS Keychain into memory (auto-reloads when settings.json changes cross-process)."""
+    global _cached_values, _cached_settings_sig, _last_known_values
+    cur_sig = _settings_file_sig()
     with _cache_lock:
-        if _cached_values is not None:
+        if _cached_values is not None and _cached_settings_sig == cur_sig:
             return dict(_cached_values)
         gen_before = _cache_generation
 
@@ -297,11 +316,13 @@ def get_enabled_secrets() -> dict[str, str]:
             resolved[item["name"]] = val
             _remember_seen_secret(item["name"], val)
 
-    # Never poison the cache when keyring transiently failed or a concurrent mutation bumped generation.
+    sig_after = _settings_file_sig()
+    # Never poison the cache when keyring transiently failed or a concurrent mutation bumped generation / settings.json.
     if not any_error:
         with _cache_lock:
-            if _cache_generation == gen_before:
+            if _cache_generation == gen_before and sig_after == cur_sig:
                 _cached_values = dict(resolved)
+                _cached_settings_sig = cur_sig
                 _last_known_values = dict(resolved)
     elif resolved:
         with _cache_lock:

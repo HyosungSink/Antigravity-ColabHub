@@ -20,6 +20,11 @@ REQUIRED_ARTIFACTS = (
     "mcp_config.json",
     "server/supervisor.py",
     "server/server.py",
+    "server/daemon.py",
+    "server/ssh_bridge.py",
+    "assets/pricing_catalog.json",
+    "skills/colabhub/SKILL.md",
+    "rules/AGENTS.md",
     "ui/dist/dashboard.html",
     "extension/manifest.json",
 )
@@ -116,6 +121,63 @@ def _check_versions(expected_version: str, expect_tag: str | None = None) -> Non
             f"Version mismatch: plugin.json={expected_version} vs docs/.vitepress/config.mts={m_vp.group(1) if m_vp else 'missing'}"
         )
 
+    wsb_path = ROOT / "server" / "web_sniper_bridge.py"
+    if wsb_path.is_file():
+        wsb_txt = wsb_path.read_text(encoding="utf-8")
+        m_wsb = re.search(
+            r'"service"\s*:\s*"colabhub-web-bridge"\s*,\s*"version"\s*:\s*"([^"]+)"',
+            wsb_txt,
+        )
+        if not m_wsb or m_wsb.group(1) != expected_version:
+            raise RuntimeError(
+                f"Version mismatch: plugin.json={expected_version} vs server/web_sniper_bridge.py={m_wsb.group(1) if m_wsb else 'missing'}"
+            )
+
+    settings_ts_path = ROOT / "ui" / "src" / "views" / "settings.ts"
+    if settings_ts_path.is_file():
+        settings_ts = settings_ts_path.read_text(encoding="utf-8")
+        m_sts = re.search(r'current_version\s*\|\|\s*"([^"]+)"', settings_ts)
+        if not m_sts or m_sts.group(1) != expected_version:
+            raise RuntimeError(
+                f"Version mismatch: plugin.json={expected_version} vs ui/src/views/settings.ts={m_sts.group(1) if m_sts else 'missing'}"
+            )
+
+    readme_path = ROOT / "README.md"
+    if readme_path.is_file():
+        readme_txt = readme_path.read_text(encoding="utf-8")
+        m_rm = re.search(r"img\.shields\.io/badge/version-v(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)-", readme_txt)
+        if not m_rm or m_rm.group(1) != expected_version:
+            raise RuntimeError(
+                f"Version mismatch: plugin.json={expected_version} vs README.md={m_rm.group(1) if m_rm else 'missing'}"
+            )
+
+    docs_index_path = ROOT / "docs" / "index.md"
+    if docs_index_path.is_file():
+        docs_idx = docs_index_path.read_text(encoding="utf-8")
+        m_di = re.search(r'doc-version-tag">v(\d+\.\d+\.\d+(?:-[A-Za-z0-9.]+)?)<', docs_idx)
+        if not m_di or m_di.group(1) != expected_version:
+            raise RuntimeError(
+                f"Version mismatch: plugin.json={expected_version} vs docs/index.md={m_di.group(1) if m_di else 'missing'}"
+            )
+
+    dash_html_path = ROOT / "ui" / "dist" / "dashboard.html"
+    if dash_html_path.is_file():
+        dash_html = dash_html_path.read_text(encoding="utf-8", errors="replace")
+        m_dash = re.search(r'name\s*:\s*"ColabHub"\s*,\s*version\s*:\s*"([^"]+)"', dash_html)
+        if m_dash:
+            if m_dash.group(1) != expected_version:
+                raise RuntimeError(
+                    f"Version mismatch: plugin.json={expected_version} vs ui/dist/dashboard.html={m_dash.group(1)}"
+                )
+        elif (
+            f'version:"{expected_version}"' not in dash_html
+            and f'version: "{expected_version}"' not in dash_html
+            and f'"{expected_version}"' not in dash_html
+        ):
+            raise RuntimeError(
+                f"Version mismatch: plugin.json={expected_version} not found in ui/dist/dashboard.html"
+            )
+
     tag = (expect_tag or "").strip()
     if not tag and (
         os.environ.get("GITHUB_REF_TYPE") == "tag"
@@ -165,7 +227,13 @@ def main(argv: list[str] | None = None) -> int:
 
     for rel_dir in INCLUDE_DIRS:
         base = ROOT / rel_dir
-        if not base.exists():
+        cur = ROOT
+        for part in Path(rel_dir).parts:
+            cur = cur / part
+            if cur.is_symlink():
+                sys.stderr.write(f"ERROR: Refusing to package symlinked directory: {cur.relative_to(ROOT)}\n")
+                return 1
+        if not base.exists() or not base.is_dir():
             sys.stderr.write(f"ERROR: Missing required directory: {rel_dir}\n")
             return 1
         for dirpath, dirnames, filenames in os.walk(base, followlinks=False):

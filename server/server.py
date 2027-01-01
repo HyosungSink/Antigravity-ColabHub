@@ -56,6 +56,7 @@ from cu_ledger import CuLedgerManager, map_watchdog_stop_reason  # noqa: E402
 from daemon import (  # noqa: E402
     acquire_mcp_server_lock,
     get_daemon_status,
+    is_daemon_alive_and_fresh,
     release_mcp_server_lock,
     start_detached_daemon,
     stop_detached_daemon,
@@ -228,11 +229,16 @@ DASHBOARD_DISK_CACHE_MAX_AGE_SEC = 7 * 24 * 3600
 TELEMETRY_FRESH_TTL_SEC = 25.0
 TELEMETRY_STALE_MAX_SEC = 300.0
 
+_CLOUD_IO_RESULT_TIMEOUT_SEC = 20.0
+_SINGLE_FLIGHT_WAIT_TIMEOUT_SEC = 25.0
+
 _cloud_io_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="colabhub-cloud")
+_snapshot_refresh_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="colabhub-snap")
 _other_accounts_cache_lock = threading.Lock()
 _other_accounts_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 
 _snapshot_cache_lock = threading.Lock()
+_snapshot_cache_gen: int = 0
 _snapshot_mem_cache: dict[tuple[str, str], tuple[float, float, dict[str, Any], dict[str, Any]]] = {}
 _inflight_lock = threading.Lock()
 _inflight_refreshes: dict[tuple[str, str], Future[dict[str, Any]]] = {}
@@ -262,6 +268,8 @@ def _save_snapshot_cache(
     viewed_aid: Optional[str],
     cloud: dict[str, Any],
     accounts: dict[str, Any],
+    *,
+    expected_gen: Optional[int] = None,
 ) -> None:
     if not cloud.get("authenticated") or cloud.get("assignments_failed"):
         return
@@ -270,15 +278,21 @@ def _save_snapshot_cache(
     c_copy = copy.deepcopy(cloud)
     a_copy = copy.deepcopy(accounts)
     key = _snapshot_cache_key(viewed_aid)
+    active_aid = get_active_account_id(load_settings())
     with _snapshot_cache_lock:
+        if expected_gen is not None and _snapshot_cache_gen != expected_gen:
+            return
         _snapshot_mem_cache[key] = (now_mono, now_wall, c_copy, a_copy)
         # Also store under __default__ when this is the active account
-        active_aid = get_active_account_id(load_settings())
         if not viewed_aid or (active_aid and viewed_aid == active_aid):
             _snapshot_mem_cache[_snapshot_cache_key(None)] = (now_mono, now_wall, c_copy, a_copy)
 
     # Persist lightweight scrubbed cache to disk for instant open across restarts
     try:
+        if expected_gen is not None:
+            with _snapshot_cache_lock:
+                if _snapshot_cache_gen != expected_gen:
+                    return
         path = _dashboard_cache_path()
         raw_disk: dict[str, Any] = {}
         if path.is_file():
@@ -301,6 +315,10 @@ def _save_snapshot_cache(
         if len(entries) > 12:
             oldest_k = min(entries.items(), key=lambda kv: float((kv[1] or {}).get("saved_at") or 0.0))[0]
             entries.pop(oldest_k, None)
+        if expected_gen is not None:
+            with _snapshot_cache_lock:
+                if _snapshot_cache_gen != expected_gen:
+                    return
         atomic_write_json(path, {"schema_version": 1, "entries": entries})
     except Exception as exc:
         logger.debug("Skipped persisting dashboard cache: %s", exc)
@@ -354,9 +372,11 @@ def _invalidate_snapshot_cache(
     *,
     clear_disk: bool = False,
 ) -> None:
+    global _snapshot_cache_gen
     cur_dir = str(get_data_dir())
     norm_aid = (account_id or "").strip().lower()
     with _snapshot_cache_lock:
+        _snapshot_cache_gen += 1
         if not norm_aid:
             for k in [ck for ck in _snapshot_mem_cache if ck[0] == cur_dir]:
                 _snapshot_mem_cache.pop(k, None)
@@ -415,9 +435,17 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
         except Exception as ccu_exc:
             logger.debug("Background CCU fetch failed for %s (continuing watchdog/ledger): %s", account_id, ccu_exc)
 
-        # Weight per-VM hourly rates by hardware catalog instead of flat-splitting onto CPU VMs
-        base_cat, _ = load_pricing_catalog(force_remote=False)
-        models = base_cat.get("models") or {}
+        # Weight per-VM hourly rates by merged (live-calibrated) hardware catalog
+        base_cat, pricing_meta = load_pricing_catalog(force_remote=False)
+        models, _ = build_merged_catalog(
+            base_cat,
+            pricing_meta["source"],
+            load_settings(),
+            [],
+            [],
+            [],
+            account_id=account_id,
+        )
         weights: list[float] = []
         hw_labels: list[str] = []
         shapes: list[str] = []
@@ -427,7 +455,12 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
             hw_labels.append(hw)
             shapes.append(sh)
             m = models.get(hw) or {}
-            r = m.get("rate_high_mem") if (sh == "High-RAM" and m.get("rate_high_mem") is not None) else m.get("rate_standard")
+            use_hm = (
+                sh == "High-RAM"
+                and m.get("supports_high_mem")
+                and m.get("rate_high_mem") is not None
+            )
+            r = m.get("rate_high_mem") if use_hm else m.get("rate_standard")
             weights.append(float(r) if isinstance(r, (int, float)) and float(r) > 0 else (0.07 if hw == "CPU" else 1.0))
         sum_w = sum(weights) or 1.0
 
@@ -484,8 +517,11 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                 drive_mount_manager.clear_endpoint(ep)
                 web_sniper_manager.clear_endpoint(ep)
                 gpu_lease_manager.clear_endpoint(ep)
+                keepalive_manager.clear_telemetry(ep)
+                invalidate_telemetry_cache()
                 ledger_manager.close_runtime(
                     ep,
+                    account_id=account_id,
                     stop_reason=map_watchdog_stop_reason(str(trig.get("reason") or "")),
                     balance_val=usage_dict.get("balance"),
                 )
@@ -533,11 +569,27 @@ def _mark_live_usage_poll() -> None:
         _last_live_usage_poll_mono = time.monotonic()
 
 
-def _lookup_catalog_rate_for_hardware(hw: str) -> float:
+def _lookup_catalog_rate_for_hardware(
+    hw: str, *, high_mem: bool = False, account_id: str = ""
+) -> float:
     try:
-        base_cat, _ = load_pricing_catalog(force_remote=False)
-        m = (base_cat.get("models") or {}).get(str(hw or "").upper()) or {}
-        r = m.get("rate_standard")
+        base_cat, pricing_meta = load_pricing_catalog(force_remote=False)
+        merged_cat, _ = build_merged_catalog(
+            base_cat,
+            pricing_meta["source"],
+            load_settings(),
+            [],
+            [],
+            [],
+            account_id=account_id or None,
+        )
+        m = merged_cat.get(str(hw or "").upper()) or {}
+        use_hm = (
+            high_mem
+            and m.get("supports_high_mem")
+            and m.get("rate_high_mem") is not None
+        )
+        r = m.get("rate_high_mem") if use_hm else m.get("rate_standard")
         return float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
     except Exception:
         return 0.0
@@ -549,14 +601,15 @@ def _on_sniper_acquired(acq: dict[str, Any], *, source: str) -> None:
         if ep:
             aid = str(acq.get("account_id") or acq.get("account") or "").strip()
             hw = str(acq.get("hardware") or "GPU").strip().upper()
-            sh = "High-RAM" if acq.get("high_mem") else "Standard"
+            is_hm = bool(acq.get("high_mem"))
+            sh = "High-RAM" if is_hm else "Standard"
             ledger_manager.record_session_start(
                 ep,
                 session=str(acq.get("session") or ep),
                 account_id=aid,
                 hardware=hw,
                 shape=sh,
-                rate_hourly=_lookup_catalog_rate_for_hardware(hw),
+                rate_hourly=_lookup_catalog_rate_for_hardware(hw, high_mem=is_hm, account_id=aid),
                 source=source,
                 specs=acq.get("specs") if isinstance(acq.get("specs"), dict) else None,
             )
@@ -567,11 +620,22 @@ def _on_sniper_acquired(acq: dict[str, Any], *, source: str) -> None:
 
 
 def _handle_web_usage_event(payload: dict[str, Any]) -> dict[str, Any]:
-    active_aid = get_active_account_id(load_settings()) or ""
+    settings_cur = load_settings()
+    raw_payload_acct = str(payload.get("account_id") or "").strip()
+    resolved_aid = ""
+    if raw_payload_acct:
+        matched = resolve_account_id(settings_cur, raw_payload_acct, strict=False)
+        if matched:
+            resolved_aid = matched
+        elif not (isinstance(settings_cur.get("accounts"), dict) and settings_cur.get("accounts")):
+            if "@" in raw_payload_acct and not any(ch.isspace() for ch in raw_payload_acct):
+                resolved_aid = raw_payload_acct.lower()
+    if not resolved_aid:
+        resolved_aid = get_active_account_id(settings_cur) or ""
     res = ledger_manager.handle_web_usage_event(
         payload,
-        account_id=active_aid,
-        rate_lookup_fn=_lookup_catalog_rate_for_hardware,
+        account_id=resolved_aid,
+        rate_lookup_fn=lambda hw: _lookup_catalog_rate_for_hardware(hw, account_id=resolved_aid),
     )
     if res.get("trigger_sync"):
         _usage_watcher_wake.set()
@@ -579,91 +643,146 @@ def _handle_web_usage_event(payload: dict[str, Any]) -> dict[str, Any]:
 
 
 def _run_lightweight_usage_poll_once(force: bool = False) -> None:
-    """Fast low-overhead poll catching short non-extension web sessions & sampling GPU load peaks."""
+    """Fast low-overhead poll catching short non-extension web sessions & sampling GPU load peaks across accounts."""
+    if is_daemon_alive_and_fresh():
+        return
     with _usage_poll_lock:
         since_last = time.monotonic() - _last_live_usage_poll_mono
     if not force and since_last < 25.0:
         return
     settings_cur = load_settings()
-    aid = get_active_account_id(settings_cur)
-    if not aid or not has_account_token(aid):
+    active_aid = get_active_account_id(settings_cur)
+
+    # Check active account first, then all registered accounts and any account with active ledger entries
+    target_aids: list[str] = []
+    seen_aids: set[str] = set()
+
+    def _add_aid(cand: Optional[str]) -> None:
+        c = (cand or "").strip().lower()
+        if c and c not in seen_aids and has_account_token(c):
+            seen_aids.add(c)
+            target_aids.append(c)
+
+    _add_aid(active_aid)
+    for acct in list_registered_accounts(settings_cur):
+        _add_aid(acct.get("id"))
+    for ledger_aid in ledger_manager.get_active_account_ids():
+        _add_aid(ledger_aid)
+
+    if not target_aids:
         return
-    creds, _err, resolved_aid = load_credentials_for_account(aid)
-    if creds is None:
-        return
-    _, client_assign = create_colab_client(creds, account_id=resolved_aid, pool_slot="usage")
-    assignments = list_assignments_with_retry(
-        client_assign, creds=creds, account_id=resolved_aid, max_retries=1, total_budget=8.0
-    )
-    _mark_live_usage_poll()
 
-    # Check whether ledger currently tracks any active VM for this account
-    cur_summary = ledger_manager.get_summary(days=7, account_id=resolved_aid or "")
-    had_active = int(cur_summary.get("active_sessions") or 0) > 0
-    if not assignments and not had_active:
-        return
+    base_cat, pricing_meta = load_pricing_catalog(force_remote=False)
+    polled_any = False
 
-    usage_dict: Optional[dict[str, Any]] = None
-    try:
-        sess_ccu, _ = create_colab_client(creds, account_id=resolved_aid, pool_slot="ccu")
-        raw_ccu = fetch_raw_ccu_info(
-            sess_ccu, timeout=6.0, creds=creds, account_id=resolved_aid, max_retries=1, total_budget=8.0
-        )
-        usage_dict = {
-            "balance": raw_ccu.get("currentBalance"),
-            "rate_hourly": raw_ccu.get("consumptionRateHourly"),
-        }
-    except Exception:
-        pass
+    for target_aid in target_aids:
+        creds, _err, resolved_aid = load_credentials_for_account(target_aid)
+        if creds is None:
+            continue
+        eff_aid = resolved_aid or target_aid
+        _, client_assign = create_colab_client(creds, account_id=eff_aid, pool_slot="usage")
+        try:
+            assignments = list_assignments_with_retry(
+                client_assign,
+                creds=creds,
+                account_id=eff_aid,
+                max_retries=1,
+                total_budget=8.0,
+                pool_slot="usage",
+            )
+            polled_any = True
+        except Exception as exc:
+            logger.debug("Lightweight usage poll skipped for %s: %s", eff_aid, exc)
+            continue
 
-    base_cat, _ = load_pricing_catalog(force_remote=False)
-    models = base_cat.get("models") or {}
-    local_by_ep = {}
-    try:
-        local_by_ep = {s.endpoint: s for s in open_state_store(resolved_aid).list().values()}
-    except Exception:
-        pass
+        # Check whether ledger currently tracks any active VM for this account
+        cur_summary = ledger_manager.get_summary(days=7, account_id=eff_aid)
+        had_active = int(cur_summary.get("active_sessions") or 0) > 0
+        if not assignments and not had_active:
+            continue
 
-    items: list[dict[str, Any]] = []
-    for a in assignments:
-        hw = hardware_label(a.accelerator.value)
-        sh = shape_display_label(a.machine_shape)
-        m = models.get(hw) or {}
-        r = m.get("rate_high_mem") if (sh == "High-RAM" and m.get("rate_high_mem") is not None) else m.get("rate_standard")
-        rate_hr = float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
-        telem = fetch_jupyter_telemetry(
-            a.runtime_proxy_info.url,
-            a.runtime_proxy_info.token,
-            timeout=2.5,
-            include_kernels=False,
-            use_cache=False,
-        )
-        jstatus = telem.get("jupyter_status") or {}
-        specs = _merge_live_telemetry_into_specs(
-            engine.get_cached_specs(a.endpoint, account_id=resolved_aid), telem
-        )
-        local = local_by_ep.get(a.endpoint)
-        items.append(
-            {
-                "endpoint": a.endpoint,
-                "name": local.name if local else a.endpoint,
-                "hardware": hw,
-                "shape": sh,
-                "rate_hourly": rate_hr,
-                "kernel_status": "busy" if (local and local.running) else telem.get("kernel_status"),
-                "jupyter_started": jstatus.get("started"),
-                "specs": specs,
+        usage_dict: Optional[dict[str, Any]] = None
+        try:
+            sess_ccu, _ = create_colab_client(creds, account_id=eff_aid, pool_slot="ccu")
+            raw_ccu = fetch_raw_ccu_info(
+                sess_ccu,
+                timeout=6.0,
+                creds=creds,
+                account_id=eff_aid,
+                max_retries=1,
+                total_budget=8.0,
+                pool_slot="ccu",
+            )
+            usage_dict = {
+                "balance": raw_ccu.get("currentBalance"),
+                "rate_hourly": raw_ccu.get("consumptionRateHourly"),
             }
+        except Exception:
+            pass
+
+        merged_cat, _ = build_merged_catalog(
+            base_cat,
+            pricing_meta["source"],
+            settings_cur,
+            [],
+            [],
+            [],
+            account_id=eff_aid,
+        )
+        local_by_ep = {}
+        try:
+            local_by_ep = {s.endpoint: s for s in open_state_store(eff_aid).list().values()}
+        except Exception:
+            pass
+
+        items: list[dict[str, Any]] = []
+        for a in assignments:
+            hw = hardware_label(a.accelerator.value)
+            sh = shape_display_label(a.machine_shape)
+            m = merged_cat.get(hw) or {}
+            use_hm = (
+                sh == "High-RAM"
+                and m.get("supports_high_mem")
+                and m.get("rate_high_mem") is not None
+            )
+            r = m.get("rate_high_mem") if use_hm else m.get("rate_standard")
+            rate_hr = float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
+            telem = fetch_jupyter_telemetry(
+                a.runtime_proxy_info.url,
+                a.runtime_proxy_info.token,
+                timeout=2.5,
+                include_kernels=False,
+                use_cache=False,
+            )
+            jstatus = telem.get("jupyter_status") or {}
+            specs = _merge_live_telemetry_into_specs(
+                engine.get_cached_specs(a.endpoint, account_id=eff_aid), telem
+            )
+            local = local_by_ep.get(a.endpoint)
+            items.append(
+                {
+                    "endpoint": a.endpoint,
+                    "name": local.name if local else a.endpoint,
+                    "hardware": hw,
+                    "shape": sh,
+                    "rate_hourly": rate_hr,
+                    "kernel_status": "busy" if (local and local.running) else telem.get("kernel_status"),
+                    "jupyter_started": jstatus.get("started"),
+                    "specs": specs,
+                }
+            )
+
+        active_job_eps = {
+            str(j.get("endpoint") or "")
+            for j in detached_job_manager.list_jobs(account=eff_aid, limit=20)
+            if j.get("status") == "running"
+        }
+        ledger_manager.record_heartbeat(
+            items, usage_dict, account_id=eff_aid, active_job_endpoints=active_job_eps
         )
 
-    active_job_eps = {
-        str(j.get("endpoint") or "")
-        for j in detached_job_manager.list_jobs(account=resolved_aid or "", limit=20)
-        if j.get("status") == "running"
-    }
-    ledger_manager.record_heartbeat(
-        items, usage_dict, account_id=resolved_aid or "", active_job_endpoints=active_job_eps
-    )
+    if polled_any:
+        _mark_live_usage_poll()
 
 
 def _start_usage_watcher() -> None:
@@ -735,17 +854,48 @@ web_sniper_manager = WebSniperManager(
 web_sniper_manager.set_usage_event_hook(_handle_web_usage_event)
 
 
+def _handle_auto_created_session(
+    sess: Any, account: str = "", source: str = "colabhub"
+) -> None:
+    try:
+        ep = str(getattr(sess, "endpoint", "") or "").strip()
+        if not ep:
+            return
+        resolved_aid = resolve_account_id(load_settings(), account, strict=False) or ""
+        hw_lbl = hardware_label(getattr(sess, "accelerator", "") or "")
+        raw_shape = str(getattr(sess, "machine_shape", "") or "").upper()
+        is_hm = raw_shape.endswith("HIGHMEM") or raw_shape == "HIGH_RAM"
+        sh_lbl = "High-RAM" if is_hm else "Standard"
+        ledger_manager.record_session_start(
+            ep,
+            session=str(getattr(sess, "name", "") or ep),
+            account_id=resolved_aid,
+            hardware=hw_lbl,
+            shape=sh_lbl,
+            rate_hourly=_lookup_catalog_rate_for_hardware(
+                hw_lbl, high_mem=is_hm, account_id=resolved_aid
+            ),
+            source=source,
+            specs=engine.get_cached_specs(ep, account_id=resolved_aid),
+        )
+    except Exception as exc:
+        logger.debug("Recording auto-created session start skipped: %s", exc)
+
+
 def _handle_auto_stopped_endpoint(endpoint: str, account: str = "") -> None:
     ep = (endpoint or "").strip()
     if not ep:
         return
+    resolved_aid = resolve_account_id(load_settings(), account, strict=False) or ""
     terminal_pty_manager.close_for_endpoint(ep)
     watchdog_manager.clear_endpoint(ep)
     ssh_tunnel_manager.stop_endpoint(ep)
     drive_mount_manager.clear_endpoint(ep)
     web_sniper_manager.clear_endpoint(ep)
     gpu_lease_manager.clear_endpoint(ep)
-    ledger_manager.close_runtime(ep, stop_reason="auto_stop")
+    keepalive_manager.clear_telemetry(ep)
+    invalidate_telemetry_cache()
+    ledger_manager.close_runtime(ep, account_id=resolved_aid, stop_reason="auto_stop")
     _invalidate_accounts_cache(account or None)
 
 
@@ -769,15 +919,18 @@ def _check_lease_for_session(
         except Exception:
             ep = ""
     if ep:
+        resolved_aid = resolve_account_id(load_settings(), account, strict=False) or account
         gpu_lease_manager.check_mutation_allowed(
             ep,
             caller_owner=owner,
             force=force,
             action_label=action_label,
+            account_id=resolved_aid,
         )
     return ep
 
 
+engine._on_auto_create = _handle_auto_created_session  # type: ignore[attr-defined]
 engine._on_auto_stop = _handle_auto_stopped_endpoint  # type: ignore[attr-defined]
 
 
@@ -1103,8 +1256,8 @@ def _collect_colab_cloud(
     else:
         email = get_user_email(creds) or cached_email or resolved_aid
 
-    session_ccu, _ = create_colab_client(creds, account_id=resolved_aid, pool_slot="ccu")
-    _, client_assign = create_colab_client(creds, account_id=resolved_aid, pool_slot="assignments")
+    with _snapshot_cache_lock:
+        cloud_start_gen = _snapshot_cache_gen
 
     usage_data: Optional[dict[str, Any]] = None
     eligible_gpus: list[str] = []
@@ -1114,27 +1267,40 @@ def _collect_colab_cloud(
     errors: list[str] = []
     auto_notice: Optional[str] = None
 
-    # Fetch CCU usage and active runtimes CONCURRENTLY over independent keep-alive sessions
-    fut_ccu = _cloud_io_pool.submit(
-        fetch_raw_ccu_info,
-        session_ccu,
-        8.0,
-        creds=creds,
-        account_id=resolved_aid,
-        max_retries=3,
-        total_budget=15.0,
-    )
-    fut_assign = _cloud_io_pool.submit(
-        list_assignments_with_retry,
-        client_assign,
-        creds=creds,
-        account_id=resolved_aid,
-        max_retries=2,
-        total_budget=15.0,
-    )
+    # Create thread-local pooled sessions INSIDE each worker thread so AuthorizedSessions are never shared across threads
+    def _run_ccu() -> dict[str, Any]:
+        session_ccu, _ = create_colab_client(
+            creds, account_id=resolved_aid, pool_slot="ccu"
+        )
+        return fetch_raw_ccu_info(
+            session_ccu,
+            8.0,
+            creds=creds,
+            account_id=resolved_aid,
+            max_retries=3,
+            total_budget=15.0,
+            pool_slot="ccu",
+        )
+
+    def _run_assign() -> list[Any]:
+        _, client_assign = create_colab_client(
+            creds, account_id=resolved_aid, pool_slot="assignments"
+        )
+        return list_assignments_with_retry(
+            client_assign,
+            creds=creds,
+            account_id=resolved_aid,
+            max_retries=2,
+            total_budget=15.0,
+            pool_slot="assignments",
+        )
+
+    # Fetch CCU usage and active runtimes CONCURRENTLY over independent thread-local keep-alive sessions
+    fut_ccu = _cloud_io_pool.submit(_run_ccu)
+    fut_assign = _cloud_io_pool.submit(_run_assign)
 
     try:
-        raw_ccu = fut_ccu.result()
+        raw_ccu = fut_ccu.result(timeout=_CLOUD_IO_RESULT_TIMEOUT_SEC)
         raw_bal = raw_ccu.get("currentBalance")
         has_bal = isinstance(raw_bal, (int, float))
         balance = round(float(raw_bal), 2) if has_bal else None
@@ -1159,6 +1325,10 @@ def _collect_colab_cloud(
                 acct_settings = get_account_settings(settings, resolved_aid)
         renewal = compute_renewal_info(acct_settings)
         renewal["next_expiring"] = compute_expiring_info(acct_settings, balance)
+    except TimeoutError as exc:
+        fut_ccu.cancel()
+        logger.warning("Timed out fetching Colab CCU info: %s", exc)
+        errors.append(f"用量查询失败：{format_network_error(exc)}")
     except Exception as exc:
         logger.warning("Failed fetching Colab CCU info: %s", exc)
         errors.append(f"用量查询失败：{format_network_error(exc)}")
@@ -1173,11 +1343,14 @@ def _collect_colab_cloud(
 
     assignments_failed = False
     try:
-        assignments = fut_assign.result()
+        assignments = fut_assign.result(timeout=_CLOUD_IO_RESULT_TIMEOUT_SEC)
         active_eps = {a.endpoint for a in assignments}
-        engine.prune_specs_cache(active_eps, account_id=resolved_aid)
-        drive_mount_manager.prune_endpoints(active_eps, account_id=resolved_aid)
-        ssh_tunnel_manager.prune_endpoints(active_eps, account_id=resolved_aid)
+        with _snapshot_cache_lock:
+            cloud_still_fresh = _snapshot_cache_gen == cloud_start_gen
+        if cloud_still_fresh:
+            engine.prune_specs_cache(active_eps, account_id=resolved_aid)
+            drive_mount_manager.prune_endpoints(active_eps, account_id=resolved_aid)
+            ssh_tunnel_manager.prune_endpoints(active_eps, account_id=resolved_aid)
 
         # Serve fresh/warm telemetry immediately (0ms) and refresh stale entries asynchronously;
         # when cached_specs already exist for a VM, avoid blocking 2.5s on cold Jupyter proxy handshakes.
@@ -1281,6 +1454,11 @@ def _collect_colab_cloud(
                     "drive_mount_job": drive_mount_manager.get_job_for_endpoint(a.endpoint),
                 }
             )
+    except TimeoutError as exc:
+        fut_assign.cancel()
+        assignments_failed = True
+        logger.warning("Timed out listing Colab assignments: %s", exc)
+        errors.append(f"实例列表查询失败：{format_network_error(exc)}")
     except Exception as exc:
         assignments_failed = True
         logger.warning("Failed listing Colab assignments: %s", exc)
@@ -1399,9 +1577,10 @@ def _compose_snapshot_from_cached_cloud(
         pass
 
     assignments = cloud_out.get("assignments") or []
-    active_eps_set = {str(a.get("endpoint") or "") for a in assignments if isinstance(a, dict)}
+    # Never pass stale cached active_endpoints into list_leases(), or cached SWR snapshots
+    # will silently prune newly acquired live GPU leases from gpu_leases.json!
     live_leases = gpu_lease_manager.list_leases(
-        active_endpoints=active_eps_set if active_eps_set else None,
+        active_endpoints=None,
         account_id=viewed_aid or "",
         filter_by_account=bool(viewed_aid),
     )
@@ -1438,12 +1617,59 @@ def _compose_snapshot_from_cached_cloud(
     alerts = evaluate_alerts(assignments, usage_obj, prefs, account_id=viewed_aid)
     active_jobs_list = detached_job_manager.list_jobs(account=viewed_aid or "", limit=15)
 
-    # Refresh account labels from current settings without network I/O
-    accts_out = copy.deepcopy(accounts_overview)
-    reg_by_id = {r["id"]: r for r in list_registered_accounts(settings)}
-    for item in accts_out.get("items") or []:
-        if isinstance(item, dict) and item.get("id") in reg_by_id:
-            item["label"] = reg_by_id[item["id"]].get("label") or ""
+    # Refresh accounts.items & active_id from live settings so sign-out/add/rename never show stale accounts
+    accts_out = copy.deepcopy(accounts_overview) if isinstance(accounts_overview, dict) else {}
+    live_registered = list_registered_accounts(settings)
+    live_active_id = get_active_account_id(settings) or viewed_aid
+    cached_items_by_id = {
+        str(item.get("id")): item
+        for item in (accts_out.get("items") or [])
+        if isinstance(item, dict) and item.get("id")
+    }
+    refreshed_items: list[dict[str, Any]] = []
+    refreshed_total_bal = 0.0
+    for reg in live_registered:
+        rid = reg["id"]
+        prev_item = cached_items_by_id.get(rid)
+        if prev_item is not None:
+            merged_item = {
+                **prev_item,
+                "id": rid,
+                "email": reg.get("email") or prev_item.get("email") or rid,
+                "label": reg.get("label") or "",
+                "active": rid == live_active_id,
+            }
+        else:
+            merged_item = {
+                **reg,
+                "active": rid == live_active_id,
+                "authenticated": has_account_token(rid),
+                "balance": None,
+                "rate_hourly": 0.0,
+                "assignments_count": 0,
+                "error": None,
+            }
+        if isinstance(merged_item.get("balance"), (int, float)):
+            refreshed_total_bal += float(merged_item["balance"])
+        refreshed_items.append(merged_item)
+    valid_reg_ids = {r["id"] for r in live_registered}
+    refreshed_burning = [
+        b
+        for b in (accts_out.get("other_burning_accounts") or [])
+        if isinstance(b, dict) and b.get("id") in valid_reg_ids and b.get("id") != viewed_aid
+    ]
+    accts_out["active_id"] = live_active_id
+    accts_out["count"] = len(refreshed_items)
+    accts_out["items"] = refreshed_items
+    accts_out["total_balance"] = round(refreshed_total_bal, 2)
+    accts_out["other_burning_accounts"] = refreshed_burning
+    accts_out["other_active_count"] = sum(
+        max(int(b.get("assignments_count") or 0), 1 if float(b.get("rate_hourly") or 0.0) > 0 else 0)
+        for b in refreshed_burning
+    )
+    accts_out["other_rate_hourly"] = round(
+        sum(float(b.get("rate_hourly") or 0.0) for b in refreshed_burning), 2
+    )
 
     proxy_state = inspect_proxy_state(collect_proxy_config(settings), include_secrets=False)
     snap: dict[str, Any] = {
@@ -1486,10 +1712,16 @@ def _collect_snapshot_live(
     account: str = "",
     force_all_accounts: bool = False,
 ) -> dict[str, Any]:
+    with _snapshot_cache_lock:
+        start_gen = _snapshot_cache_gen
+
     cloud, auto_notice, viewed_aid = _collect_colab_cloud(
         force_pricing_refresh=force_pricing_refresh,
         account=account,
     )
+    with _snapshot_cache_lock:
+        stale_in_flight = _snapshot_cache_gen != start_gen
+
     settings = load_settings()
     update_info = check_for_updates(
         manual=force_update_check, non_blocking=not force_update_check
@@ -1502,10 +1734,10 @@ def _collect_snapshot_live(
         if j.get("status") == "running"
     }
 
-    # Only update alerts/ledger/watchdog when authenticated and list_assignments succeeded
-    # (prevents transient network errors from closing active VMs in ledger or wiping cost baselines)
+    # Only update alerts/ledger/watchdog/cache when authenticated, list_assignments succeeded,
+    # AND no mutation invalidated the snapshot generation while this refresh was in flight!
     wd_notice = None
-    if cloud.get("authenticated") and not cloud.get("assignments_failed"):
+    if cloud.get("authenticated") and not cloud.get("assignments_failed") and not stale_in_flight:
         alerts = evaluate_alerts(
             cloud.get("assignments") or [],
             cloud.get("usage"),
@@ -1535,8 +1767,11 @@ def _collect_snapshot_live(
                 drive_mount_manager.clear_endpoint(ep)
                 web_sniper_manager.clear_endpoint(ep)
                 gpu_lease_manager.clear_endpoint(ep)
+                keepalive_manager.clear_telemetry(ep)
+                invalidate_telemetry_cache()
                 ledger_manager.close_runtime(
                     ep,
+                    account_id=viewed_aid or "",
                     stop_reason=map_watchdog_stop_reason(str(trig.get("reason") or "")),
                     balance_val=cur_bal,
                 )
@@ -1557,9 +1792,13 @@ def _collect_snapshot_live(
             a["lease"] = live_leases.get(ep)
     else:
         live_leases = gpu_lease_manager.list_leases(
+            active_endpoints=None,
             account_id=viewed_aid or "",
             filter_by_account=bool(viewed_aid),
         )
+        for a in cloud.get("assignments") or []:
+            ep = str(a.get("endpoint") or "")
+            a["lease"] = live_leases.get(ep)
         alerts = {
             "low_balance": {
                 "active": False,
@@ -1577,7 +1816,8 @@ def _collect_snapshot_live(
         viewed_cloud=cloud,
         force_all=force_all_accounts,
     )
-    _save_snapshot_cache(viewed_aid, cloud, accounts_overview)
+    if not stale_in_flight:
+        _save_snapshot_cache(viewed_aid, cloud, accounts_overview, expected_gen=start_gen)
 
     # Never expose raw proxy passwords or raw bridge tokens to model-visible snapshots
     proxy_state = inspect_proxy_state(collect_proxy_config(settings), include_secrets=False)
@@ -1614,6 +1854,7 @@ def _collect_snapshot_live(
 def _start_single_flight_refresh(account: str = "") -> Future[dict[str, Any]]:
     settings = load_settings()
     resolved_aid = resolve_account_id(settings, account, strict=False)
+    target_account = resolved_aid or account
     sf_key = _snapshot_cache_key(resolved_aid)
     with _inflight_lock:
         existing = _inflight_refreshes.get(sf_key)
@@ -1628,7 +1869,7 @@ def _start_single_flight_refresh(account: str = "") -> Future[dict[str, Any]]:
                 notice=None,
                 force_pricing_refresh=False,
                 force_update_check=False,
-                account=account,
+                account=target_account,
                 force_all_accounts=False,
             )
             fut.set_result(snap)
@@ -1639,7 +1880,8 @@ def _start_single_flight_refresh(account: str = "") -> Future[dict[str, Any]]:
                 if _inflight_refreshes.get(sf_key) is fut:
                     _inflight_refreshes.pop(sf_key, None)
 
-    _cloud_io_pool.submit(_runner)
+    # Dedicated snapshot pool prevents parent runners from ever deadlocking on child _cloud_io_pool tasks
+    _snapshot_refresh_pool.submit(_runner)
     return fut
 
 
@@ -1701,7 +1943,7 @@ def _collect_snapshot(
                         cache_age_seconds=age_sec,
                     )
                 # Return instant cached snapshot (<10ms) and kick off single-flight background refresh
-                _start_single_flight_refresh(account=account)
+                _start_single_flight_refresh(account=resolved_aid or account)
                 return _compose_snapshot_from_cached_cloud(
                     c_dict,
                     a_dict,
@@ -1722,6 +1964,7 @@ def _collect_snapshot(
     if can_coalesce:
         settings = load_settings()
         resolved_aid = resolve_account_id(settings, account, strict=False)
+        target_account = resolved_aid or account
         sf_key = _snapshot_cache_key(resolved_aid)
         existing_fut: Optional[Future[dict[str, Any]]] = None
         owned_fut: Optional[Future[dict[str, Any]]] = None
@@ -1733,14 +1976,20 @@ def _collect_snapshot(
                 owned_fut = Future()
                 _inflight_refreshes[sf_key] = owned_fut
         if existing_fut is not None:
-            return copy.deepcopy(existing_fut.result())
+            try:
+                return copy.deepcopy(existing_fut.result(timeout=_SINGLE_FLIGHT_WAIT_TIMEOUT_SEC))
+            except TimeoutError as exc:
+                with _inflight_lock:
+                    if _inflight_refreshes.get(sf_key) is existing_fut:
+                        _inflight_refreshes.pop(sf_key, None)
+                raise TimeoutError("刷新云端快照超时，请检查网络或代理后重试") from exc
         assert owned_fut is not None
         try:
             snap = _collect_snapshot_live(
                 notice=None,
                 force_pricing_refresh=False,
                 force_update_check=False,
-                account=account,
+                account=target_account,
                 force_all_accounts=False,
             )
             owned_fut.set_result(snap)
@@ -1913,6 +2162,7 @@ async def app_auth(
         try:
             info = await asyncio.to_thread(complete_oauth_flow, code, label)
             _invalidate_accounts_cache()
+            _invalidate_snapshot_cache(None, clear_disk=True)
             disp = f"{info['label']} ({info['email']})" if info.get("label") else info["email"]
             snap = await asyncio.to_thread(
                 _collect_snapshot, f"已连接账号 {disp}（凭据已存入系统 Keychain）", False, False, "", True
@@ -1945,7 +2195,7 @@ async def app_auth(
             if removed_id:
                 drive_mount_manager.cancel_for_account(removed_id)
             _invalidate_accounts_cache()
-            _invalidate_snapshot_cache(removed_id or None, clear_disk=True)
+            _invalidate_snapshot_cache(None, clear_disk=True)
             notice = (
                 f"已移除账号 {removed_id}，当前已切换至 {next_active}"
                 if (removed_id and next_active)
@@ -2189,6 +2439,20 @@ async def app_settings(
             await asyncio.to_thread(update_settings, _mut)
         except ValueError as exc:
             return _error_result(str(exc))
+        if (
+            quiet_hours_enabled is not None
+            or quiet_hours_start is not None
+            or quiet_hours_end is not None
+        ):
+            def _bg_sync_quiet_hours() -> None:
+                try:
+                    watchdog_manager.sync_quiet_hours_to_active_vms()
+                except Exception as q_exc:
+                    logger.debug("Background quiet-hours VM sync warning: %s", q_exc)
+
+            threading.Thread(
+                target=_bg_sync_quiet_hours, daemon=True, name="colabhub-quiet-sync"
+            ).start()
         snap = await asyncio.to_thread(_collect_snapshot, "设置已保存", prefer_cached_cloud=True)
         return _tool_result(snap)
     return _error_result(f"不支持的设置操作：{action}")

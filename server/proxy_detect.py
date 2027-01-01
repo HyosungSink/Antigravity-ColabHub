@@ -154,10 +154,25 @@ def _dedupe_candidates(items: list[Optional[dict[str, Any]]]) -> list[dict[str, 
 
 def parse_mac_scutil_proxy(output: str = "") -> list[dict[str, Any]]:
     mapping: dict[str, str] = {}
+    depth = 0
     for line in str(output or "").splitlines():
-        m = re.match(r"^[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*:[ \t]*(.+?)[ \t]*$", line)
-        if m and not m.group(2).startswith("<"):
-            mapping[m.group(1)] = m.group(2)
+        stripped = line.strip()
+        if not stripped:
+            continue
+        leading_close = 0
+        for ch in stripped:
+            if ch == "}":
+                leading_close += 1
+            else:
+                break
+        if leading_close:
+            depth = max(0, depth - leading_close)
+        if depth <= 1:
+            m = re.match(r"^[ \t]*([A-Za-z][A-Za-z0-9_]*)[ \t]*:[ \t]*(.+?)[ \t]*$", line)
+            if m and not m.group(2).startswith("<"):
+                mapping[m.group(1)] = m.group(2)
+        rest = stripped[leading_close:]
+        depth = max(0, depth + rest.count("{") - rest.count("}"))
     return _dedupe_candidates(
         [
             _build_host_port_candidate(mapping.get("HTTPSProxy"), mapping.get("HTTPSPort"), "http:", "system")

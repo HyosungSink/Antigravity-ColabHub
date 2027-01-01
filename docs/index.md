@@ -6,7 +6,7 @@ outline: [2, 3]
 # Antigravity-ColabHub
 
 <div class="doc-meta-row">
-  <span class="doc-version-tag">v1.7.7</span>
+  <span class="doc-version-tag">v1.7.8</span>
   <span>Google Colab MCP 插件与控制面板</span>
   <span>·</span>
   <a href="/Antigravity-ColabHub/guide/getting-started">安装与登录</a>
@@ -42,7 +42,7 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
   <a class="doc-card" href="/Antigravity-ColabHub/guide/dashboard">
     <span class="doc-card-kicker">UI</span>
     <span class="doc-card-title">界面说明</span>
-    <p class="doc-card-desc">面板各标签页的用途：概览、抢卡、控制台与文件管理、设置抽屉。</p>
+    <p class="doc-card-desc">面板四个主标签页（监控与实例、排队抢卡、控制台与终端、使用记录与账单）及账号与设置抽屉说明。</p>
   </a>
   <a class="doc-card" href="/Antigravity-ColabHub/features/watchdog-and-cost">
     <span class="doc-card-kicker">Cost</span>
@@ -91,12 +91,12 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 | 功能 | 主要代码文件 | 对应 MCP 工具 |
 | :--- | :--- | :--- |
 | 账号、实例与代码执行 | `auth_adapter.py`, `colab_engine.py`, `runtime_manager.py`, `kernel_executor.py`, `pricing.py` | `open_colabhub`, `colab_status`, `colab_runtime`, `colab_kernel`, `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages` |
-| 官方 Public API 与配额项目 | `public_api.py`, `quota_project.py` | `colab_runtime` (`api_status` / `api_init` / `api_specs` / `api_backend`) |
+| 官方 Public API 与配额项目 | `public_api.py`, `quota_project.py` | `colab_runtime` (`api_status` / `api_init` / `check_specs` / `set_backend` / `reset_quota_project`) |
 | 多 Agent GPU 租约与分片 | `gpu_leases.py` | `colab_gpu_lease`, `colab_runtime`, `colab_kernel` |
-| 自动关机、静默时段与账单 | `watchdog.py`, `cu_ledger.py`, `renewal.py` | `colab_watchdog`, `colab_status` (`ledger` / `billing_day`) |
+| 自动关机、静默时段与全量账单 | `watchdog.py`, `cu_ledger.py`, `renewal.py` | `colab_watchdog`, `colab_status` (`ledger` / `ledger_history` / `ledger_export` / `set_billing`) |
 | 后台任务 | `detached_jobs.py` | `colab_job` (`start` / `logs` / `stop`) |
 | 抢卡、网页接管、日志归档与热力图 | `web_sniper_bridge.py`, `sniper.py`, `sniper_heatmap.py`, `sniper_logs.py` | `colab_sniper` (`mode="web"\|"poll"\|"all"`, `start` / `status` / `stop` / `adopt_now` / `logs` / `export_logs`) |
 | SSH、内嵌终端、转发与文件传输 | `ssh_bridge.py`, `ssh_tunnel.py`, `terminal_pty.py`, `file_transfer.py` | `colab_ssh`, `colab_files`, `app_terminal`, `app_file_editor`, `app_upload_file` |
 | 代理 | `proxy_tunnel.py`, `proxy_detect.py` | `app_proxy` |
-| 保活、守护与热重载 | `keepalive.py`, `daemon.py`, `supervisor.py` | `colab_runtime` (`keepalive_on` / `keepalive_off` / `keepalive_now`), `colab_watchdog` (`daemon_*` / `reload`) |
+| 保活、守护与热重载 | `keepalive.py`, `daemon.py`, `supervisor.py` | `colab_kernel` (`keepalive`), `colab_watchdog` (`daemon_*` / `reload`) |
 | 零浏览器 DriveFS 与密钥管理 | `drive_mount.py`, `drive_creds.py`, `secrets_vault.py` | `colab_drive`, `app_auth`, `app_secrets` |

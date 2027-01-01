@@ -384,6 +384,8 @@ env["PYTHONUNBUFFERED"] = "1"
 env["TQDM_MININTERVAL"] = env.get("TQDM_MININTERVAL", "1.0")
 cmd = [sys.executable, "-u", str(payload)] if kind == "python" else ["/bin/bash", str(payload)]
 
+cancelled = False
+cancel_path = job_dir / "cancelled"
 rc = 1
 with open(log_path, "ab", buffering=0) as log_fh:
     proc = subprocess.Popen(
@@ -395,6 +397,8 @@ with open(log_path, "ab", buffering=0) as log_fh:
         env=env,
     )
     def _fwd(signum, _frame):
+        global cancelled
+        cancelled = True
         try:
             proc.terminate()
         except Exception:
@@ -405,19 +409,23 @@ with open(log_path, "ab", buffering=0) as log_fh:
 exit_path.write_text(str(rc), encoding="utf-8")
 done_path.write_text(datetime.now(timezone.utc).isoformat(), encoding="utf-8")
 
-if auto_stop:
+if auto_stop and not cancelled and not cancel_path.exists():
     try:
         _sync_watchdog_keep_paths()
     except Exception:
         pass
-    try:
-        subprocess.run(
-            [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
-            timeout=15,
-            check=False,
-        )
-    except Exception:
-        pass
+    if rc != 0:
+        # Brief grace window so host polling can capture non-zero failure logs & exit code before unassign
+        time.sleep(5)
+    if not cancelled and not cancel_path.exists():
+        try:
+            subprocess.run(
+                [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
+                timeout=15,
+                check=False,
+            )
+        except Exception:
+            pass
 '''
 
 
@@ -609,6 +617,10 @@ def _pid_is_live(_p):
         return False
 
 if _jdir.is_dir():
+    try:
+        (_jdir / "cancelled").write_text("1", encoding="utf-8")
+    except Exception:
+        pass
     _pf = _jdir / "pid"
     if _pf.is_file():
         try:
@@ -795,18 +807,24 @@ class DetachedJobManager:
             auto_create=auto_create,
             account=account,
         )
-        if auto_stop_on_complete:
-            lease_mgr = getattr(self._engine, "_gpu_lease_manager", None)
-            if lease_mgr is None:
-                from gpu_leases import GpuLeaseManager
+        if auto_created:
+            on_create_cb = getattr(self._engine, "_on_auto_create", None)
+            if callable(on_create_cb):
+                try:
+                    on_create_cb(s, account=account, source="colabhub")
+                except Exception:
+                    pass
+        lease_mgr = getattr(self._engine, "_gpu_lease_manager", None)
+        if lease_mgr is None:
+            from gpu_leases import GpuLeaseManager
 
-                lease_mgr = GpuLeaseManager()
-            lease_mgr.check_mutation_allowed(
-                s.endpoint,
-                caller_owner=owner,
-                force=force,
-                action_label="启用完成后自动停机的后台任务",
-            )
+            lease_mgr = GpuLeaseManager()
+        lease_mgr.check_mutation_allowed(
+            s.endpoint,
+            caller_owner=owner,
+            force=force,
+            action_label="启用完成后自动停机的后台任务" if auto_stop_on_complete else "启动后台任务",
+        )
         job_id = f"job-{uuid.uuid4().hex[:8]}"
         start_code = _build_start_job_code(
             job_id,
@@ -909,9 +927,10 @@ class DetachedJobManager:
         acct = normalize_account_id(
             resolve_account_id(load_settings(), raw_acct, strict=False) or raw_acct
         )
+        target_ident = str(rec.get("endpoint") or rec.get("session") or "").strip()
         try:
             s, _ = self._engine.resolve_or_create_session(
-                session=rec.get("session") or rec.get("endpoint") or "",
+                session=target_ident,
                 auto_create=False,
                 account=acct,
             )
@@ -920,19 +939,18 @@ class DetachedJobManager:
             confirmed_gone = False
             exc_msg = str(exc or "")
             if not self._is_transient_or_auth_error(exc):
-                if "未找到活跃的 Colab 服务器" in exc_msg or "当前没有运行中的" in exc_msg:
-                    confirmed_gone = True
-                elif hasattr(self._engine, "sync_sessions") and rec.get("endpoint"):
+                if hasattr(self._engine, "sync_sessions") and rec.get("endpoint"):
                     try:
                         _synced, assignments = self._engine.sync_sessions(account=acct)
                         live_eps = {
                             str(getattr(a, "endpoint", "") or "")
                             for a in (assignments or [])
                         }
-                        if str(rec.get("endpoint")) not in live_eps:
-                            confirmed_gone = True
+                        confirmed_gone = str(rec.get("endpoint")) not in live_eps
                     except Exception:
                         confirmed_gone = False
+                elif "未找到活跃的 Colab 服务器" in exc_msg or "当前没有运行中的" in exc_msg:
+                    confirmed_gone = True
 
             if confirmed_gone and rec.get("status") not in ("succeeded", "failed", "stopped"):
                 rec["status"] = "vm_gone"
@@ -1051,7 +1069,7 @@ class DetachedJobManager:
             resolve_account_id(load_settings(), raw_acct, strict=False) or raw_acct
         )
         s, _ = self._engine.resolve_or_create_session(
-            session=rec.get("session") or rec.get("endpoint") or "",
+            session=rec.get("endpoint") or rec.get("session") or "",
             auto_create=False,
             account=acct,
         )
@@ -1130,10 +1148,17 @@ class DetachedJobManager:
                     if not rec.get("notified_terminal"):
                         rec["notified_terminal"] = True
                         self._upsert_job(rec)
+                        rc_val = rec.get("exit_code")
                         if not rec.get("auto_stop_on_complete"):
                             notify_fn(
                                 "ColabHub 后台任务实例已离线",
                                 f"任务 {rec.get('label') or jid} 所在的 {rec.get('hardware') or 'VM'} ({rec.get('session')}) 已停止或释放",
+                            )
+                        elif rc_val != 0:
+                            rc_hint = f"exit={rc_val}" if rc_val is not None else "未捕获退出码"
+                            notify_fn(
+                                "ColabHub 后台任务实例已离线（未确认成功）",
+                                f"任务 {rec.get('label') or jid} 所在的 {rec.get('hardware') or 'VM'} ({rec.get('session')}) 已释放（{rc_hint}），请检查日志与输出产物",
                             )
                         transitioned.append({"job_id": jid, "status": "vm_gone"})
                     else:

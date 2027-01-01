@@ -14,19 +14,25 @@
 打开 ColabHub 控制面板并返回当前状态紧凑摘要。
 
 ### `colab_status` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">colab_status(action="overview", account="", all_accounts=False, refresh_pricing=False, check_update=False, days=14, day_of_month=0, monthly_grant_units=0, verbose=False)</div>
+<div class="api-sig">colab_status(action="overview", account="", all_accounts=False, refresh_pricing=False, check_update=False, days=14, day_of_month=0, monthly_grant_units=0, hardware="", stop_reason="", date_from="", date_to="", search="", limit=50, offset=0, export_format="csv", verbose=False)</div>
 
-合并原 `get_colab_status`、`colab_accounts_switch`、`colab_cu_ledger`、`set_billing_day`。
+合并原 `get_colab_status`、`colab_accounts_switch`、`colab_cu_ledger`、`set_billing_day`，并支持全量机器使用记录分页检索与导出。
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `action` | `"overview" \| "switch_account" \| "ledger" \| "set_billing"` | `"overview"` | 查询概览、列出/切换账号、查看持久 CU 账单、设置每月发放日 |
-| `account` | `str` | `""` | 指定查询或切换的账号邮箱/备注名 |
+| `action` | `"overview" \| "switch_account" \| "ledger" \| "ledger_history" \| "ledger_export" \| "set_billing"` | `"overview"` | 查询概览、列出/切换账号、查看 CU 汇总账单、分页检索全量归档、导出 CSV/JSON、设置每月发放日 |
+| `account` | `str` | `""` | 指定查询、切换或按账号筛选归档的邮箱/备注名 |
 | `all_accounts` | `bool` | `False` | 同时刷新其余已登录账号的余额与活跃实例数 |
 | `refresh_pricing` | `bool` | `False` | 强制同步远端机型费率表 |
 | `check_update` | `bool` | `False` | 检查 GitHub Releases 新版本 |
-| `days` | `int` | `14` | `action="ledger"` 统计天数 |
+| `days` | `int` | `14` | `action="ledger"` 趋势统计天数 |
 | `day_of_month` / `monthly_grant_units` | `int` | `0` / `0` | `action="set_billing"` 设置每月发放日（`1–31`，`0` 恢复自动检测）与月度额度 |
+| `hardware` | `str` | `""` | `ledger_history` / `ledger_export` 按机型筛选（如 `H100`、`A100`、`L4`、`CPU`） |
+| `stop_reason` | `str` | `""` | `ledger_history` / `ledger_export` 按停机原因筛选（如 `manual`、`web_disconnect`、`watchdog_deadline`、`cost_breaker`、`quiet_hours`、`reclaimed_or_external` 等） |
+| `date_from` / `date_to` | `str` | `""` / `""` | `ledger_history` / `ledger_export` 起止日期过滤（`YYYY-MM-DD`，按本地日期匹配） |
+| `search` | `str` | `""` | `ledger_history` / `ledger_export` 关键字搜索（匹配会话名、GPU 型号、机房地区与账号） |
+| `limit` / `offset` | `int` | `50` / `0` | `ledger_history` 分页大小与偏移量 |
+| `export_format` | `"csv" \| "json"` | `"csv"` | `ledger_export` 导出格式，输出至 `<data_dir>/exports/` |
 | `verbose` | `bool` | `False` | 展开完整文本详情（90 天过期批次、可用规格列表、多账号逐项明细） |
 
 ## 2. 实例生命周期、Public API 与内核保活

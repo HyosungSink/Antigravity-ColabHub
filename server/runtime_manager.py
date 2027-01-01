@@ -63,9 +63,11 @@ from settings import (
 logger = logging.getLogger("colabhub.engine.runtime")
 
 TELEMETRY_CACHE_TTL_SEC = 20.0
+TELEMETRY_KERNEL_STALE_SEC = 45.0
 _telemetry_exec_pool = ThreadPoolExecutor(max_workers=6, thread_name_prefix="colabhub-telem")
+_telemetry_bg_pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix="colabhub-telem-bg")
 _telemetry_session_lock = threading.Lock()
-_telemetry_sessions: OrderedDict[tuple[int, str, str], Any] = OrderedDict()
+_telemetry_sessions: OrderedDict[tuple[int, str, str, int], Any] = OrderedDict()
 _telemetry_cache_lock = threading.Lock()
 _telemetry_cache: dict[str, tuple[float, dict[str, Any]]] = {}
 _telemetry_bg_lock = threading.Lock()
@@ -73,17 +75,9 @@ _telemetry_bg_inflight: set[str] = set()
 
 
 def invalidate_telemetry_sessions(_account_id: Optional[str] = None) -> None:
-    """Drop pooled telemetry sessions (e.g. after proxy config changes)."""
-    to_close: list[Any] = []
+    """Drop pooled telemetry sessions without forcibly closing sockets mid-request (let GC close safely)."""
     with _telemetry_session_lock:
-        while _telemetry_sessions:
-            _, sess = _telemetry_sessions.popitem(last=False)
-            to_close.append(sess)
-    for sess in to_close:
-        try:
-            sess.close()
-        except Exception:
-            pass
+        _telemetry_sessions.clear()
 
 
 def invalidate_telemetry_cache(proxy_url: Optional[str] = None) -> None:
@@ -101,25 +95,32 @@ register_pool_invalidation_hook(invalidate_telemetry_sessions)
 def get_cached_jupyter_telemetry_with_age(
     proxy_url: str,
 ) -> tuple[Optional[dict[str, Any]], float]:
-    """Return (cached_telemetry_copy, age_seconds) or (None, inf)."""
+    """Return (cached_telemetry_copy, age_seconds) or (None, inf), dropping stale kernel_status >45s."""
     base = (proxy_url or "").rstrip("/")
     if not base:
         return None, float("inf")
+    now = time.monotonic()
     with _telemetry_cache_lock:
         entry = _telemetry_cache.get(base)
         if entry is None:
             return None, float("inf")
         ts, data = entry
-        return dict(data), max(0.0, time.monotonic() - ts)
+        out = dict(data)
+    k_ts = float(out.pop("_kernels_ts", 0.0) or 0.0)
+    if ("kernel_status" in out or "kernels" in out) and (k_ts <= 0.0 or (now - k_ts) > TELEMETRY_KERNEL_STALE_SEC):
+        out.pop("kernel_status", None)
+        out.pop("kernels", None)
+    return out, max(0.0, now - ts)
 
 
 def _get_telemetry_session(base_url: str) -> Any:
-    """Reuse a keep-alive requests.Session per proxy host so TLS isn't rebuilt on every poll."""
+    """Reuse a keep-alive requests.Session per (proxy host, thread) so concurrent workers never share a Session."""
     parsed = urlparse(base_url)
     origin = f"{parsed.scheme}://{parsed.netloc}" if parsed.netloc else base_url
     proxies = get_requests_proxies()
     proxy_sig = f"{proxies.get('https', '')}|{proxies.get('http', '')}"
-    key = (id(create_proxied_session), origin, proxy_sig)
+    tid = threading.get_ident()
+    key = (id(create_proxied_session), origin, proxy_sig, tid)
     with _telemetry_session_lock:
         sess = _telemetry_sessions.get(key)
         if sess is not None:
@@ -127,12 +128,9 @@ def _get_telemetry_session(base_url: str) -> Any:
             return sess
         sess = create_proxied_session()
         _telemetry_sessions[key] = sess
-        while len(_telemetry_sessions) > 16:
-            _, evicted = _telemetry_sessions.popitem(last=False)
-            try:
-                evicted.close()
-            except Exception:
-                pass
+        while len(_telemetry_sessions) > 32:
+            # Drop oldest entry without forcibly closing an active thread's session mid-request
+            _telemetry_sessions.popitem(last=False)
         return sess
 
 
@@ -145,7 +143,7 @@ def fetch_jupyter_telemetry(
     use_cache: bool = False,
     cache_ttl: float = TELEMETRY_CACHE_TTL_SEC,
 ) -> dict[str, Any]:
-    """Fetch live Jupyter /api/status, /api/colab/resources (and optionally /api/kernels) concurrently over pooled TLS."""
+    """Fetch live Jupyter /api/status, /api/colab/resources (and optionally /api/kernels) concurrently over thread-local pooled TLS."""
     if not proxy_url or not proxy_token:
         return {}
     base = proxy_url.rstrip("/")
@@ -159,12 +157,12 @@ def fetch_jupyter_telemetry(
         "X-Colab-Runtime-Proxy-Token": proxy_token,
         "X-Colab-Client-Agent": "colab-cli",
     }
-    sess = _get_telemetry_session(base)
     connect_to = min(3.0, float(timeout))
     req_to = (connect_to, float(timeout))
 
     def _get_status() -> Optional[dict[str, Any]]:
         try:
+            sess = _get_telemetry_session(base)
             st = sess.get(f"{base}/api/status", headers=headers, timeout=req_to)
             if st.ok:
                 st_json = st.json()
@@ -176,6 +174,7 @@ def fetch_jupyter_telemetry(
 
     def _get_kernels() -> Optional[tuple[list[Any], Optional[str]]]:
         try:
+            sess = _get_telemetry_session(base)
             ks = sess.get(f"{base}/api/kernels", headers=headers, timeout=req_to)
             if ks.ok:
                 k_json = ks.json()
@@ -199,6 +198,7 @@ def fetch_jupyter_telemetry(
 
     def _get_resources() -> Optional[dict[str, Any]]:
         try:
+            sess = _get_telemetry_session(base)
             rs = sess.get(f"{base}/api/colab/resources", headers=headers, timeout=req_to)
             if rs.ok:
                 raw_text = rs.text.lstrip()
@@ -217,6 +217,7 @@ def fetch_jupyter_telemetry(
 
     deadline = time.monotonic() + float(timeout) + 0.5
     out: dict[str, Any] = {}
+    fetched_kernels = False
     try:
         st_json = fut_status.result(timeout=max(0.1, deadline - time.monotonic()))
         if st_json is not None:
@@ -233,9 +234,13 @@ def fetch_jupyter_telemetry(
         try:
             k_res = fut_kernels.result(timeout=max(0.1, deadline - time.monotonic()))
             if k_res is not None:
+                fetched_kernels = True
                 out["kernels"] = k_res[0]
                 if k_res[1]:
                     out["kernel_status"] = k_res[1]
+                else:
+                    out["kernel_status"] = None
+                out["_kernels_ts"] = time.monotonic()
         except Exception:
             pass
 
@@ -244,12 +249,22 @@ def fetch_jupyter_telemetry(
         with _telemetry_cache_lock:
             prev_entry = _telemetry_cache.get(base)
             merged = dict(prev_entry[1]) if prev_entry else {}
+            if not fetched_kernels:
+                prev_k_ts = float(merged.get("_kernels_ts") or 0.0)
+                if prev_k_ts <= 0.0 or (now - prev_k_ts) > TELEMETRY_KERNEL_STALE_SEC:
+                    merged.pop("kernel_status", None)
+                    merged.pop("kernels", None)
+                    merged.pop("_kernels_ts", None)
             merged.update(out)
+            if merged.get("kernel_status") is None:
+                merged.pop("kernel_status", None)
             if len(_telemetry_cache) >= 64:
                 oldest = min(_telemetry_cache.items(), key=lambda kv: kv[1][0])[0]
                 _telemetry_cache.pop(oldest, None)
             _telemetry_cache[base] = (now, merged)
-            return dict(merged)
+            ret = dict(merged)
+            ret.pop("_kernels_ts", None)
+            return ret
     return out
 
 
@@ -260,7 +275,7 @@ def refresh_jupyter_telemetry_async(
     *,
     include_kernels: bool = False,
 ) -> None:
-    """Single-flight background telemetry refresh so dashboard snapshots never block on stale VMs."""
+    """Single-flight background telemetry refresh on dedicated pool so child fetches never starve."""
     base = (proxy_url or "").rstrip("/")
     if not base or not proxy_token:
         return
@@ -284,7 +299,7 @@ def refresh_jupyter_telemetry_async(
             with _telemetry_bg_lock:
                 _telemetry_bg_inflight.discard(base)
 
-    _telemetry_exec_pool.submit(_job)
+    _telemetry_bg_pool.submit(_job)
 
 
 def parse_colab_resources_to_specs(resources: dict[str, Any]) -> dict[str, Any]:
@@ -1115,6 +1130,11 @@ class RuntimeManagerMixin:
 
         client.unassign(endpoint)
 
+        if matched_session is not None and matched_session.url:
+            invalidate_telemetry_cache(matched_session.url)
+        else:
+            invalidate_telemetry_cache()
+
         if matched_session is not None and store is not None:
             try:
                 store.remove(matched_session.name)
@@ -1184,6 +1204,7 @@ class RuntimeManagerMixin:
                     )
             finally:
                 rt.stop(shutdown_kernel=False)
+                invalidate_telemetry_cache(s.url)
         return s
 
     def interrupt_kernel(

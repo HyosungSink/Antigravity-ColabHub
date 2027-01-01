@@ -51,12 +51,17 @@
 
 `keep_paths` 仅允许正常的远端绝对路径，包含 `..` 的路径会被拒绝。
 
-## 历史用量账单
+## 历史用量账单与全量使用归档
 
-[server/cu_ledger.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/cu_ledger.py) 会将每次实例会话的消耗记录到 `<data_dir>/cu_ledger.json`（保留最近 500 条）：
+[server/cu_ledger.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/cu_ledger.py) 采用**热缓存 + 无限追加归档**双层存储记录每一次云端机器会话：
 
-- 同时记录按费率计算的理论消耗与单实例期间余额实降，取较严格值入账；
-- 每次巡检根据内核 `busy` 状态、GPU 利用率（>= 5%）和后台任务情况，将消耗拆分为 `active_cu`（活跃计算）和 `idle_cu`（闲置待机）；
-- 记录实例结束原因：`manual`（手动停止）、`cost_breaker`（触发费用限制）或 `reclaimed_or_external`（外部停止或被回收）。
+- **全量永久归档（零截断）**：每次会话结束都会追加写入 `<data_dir>/logs/usage/sessions.jsonl`，并维护汇总统计索引 `<data_dir>/logs/usage/index.json`；导出的 CSV / JSON 报表保存在 `<data_dir>/exports/`。
+- **热缓存与精准计费**：`<data_dir>/cu_ledger.json` 保留最近 500 条热缓存与当前活跃实例状态；同时记录按费率计算的理论消耗与单实例期间余额实降，取较严格值入账。
+- **活跃/闲置拆分与网页短会话捕获**：每次巡检根据内核 `busy` 状态、GPU 利用率（>= 5%）和后台任务情况，将消耗拆分为 `active_cu`（活跃计算）与 `idle_cu`（闲置待机），并记录峰值显存/利用率/温度；配合 Chrome 伴生扩展的只读被动监听（`POST /api/usage-event`），即使是在网页端手动开关的短会话（`<45s`）也会补全精确起止时间。
+- **完整停机原因分类**：支持区分 `running`（运行中）、`manual`（手动停止）、`web_disconnect`（网页断开）、`cost_breaker`（成本熔断）、`spending_cap`（消费上限）、`balance_floor`（余额底线）、`watchdog_deadline`（定时关机）、`watchdog_idle`（闲置自停）、`quiet_hours`（静默时段）、`auto_stop`（任务自停）与 `reclaimed_or_external`（外部停止或被回收）。
 
-可以通过 `colab_status(action="ledger", days=14)` 查询，或在概览页底部查看近 14 天的柱状图与流水。
+可以通过以下工具查询和导出，或在面板独立的 **「使用记录与账单」** 标签页按机型、账号、停机原因、日期范围与关键字检索并导出：
+
+- `colab_status(action="ledger", days=14)`：查询今日 / 7 天 / 30 天汇总与 14 天趋势；
+- `colab_status(action="ledger_history", hardware="", account="", stop_reason="", date_from="", date_to="", search="", limit=50, offset=0)`：分页检索全量机器使用归档；
+- `colab_status(action="ledger_export", export_format="csv"|"json", ...)`：按筛选条件导出至 `<data_dir>/exports/`。

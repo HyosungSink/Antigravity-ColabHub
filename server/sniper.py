@@ -76,6 +76,32 @@ MAX_SNIPER_LOGS = 60
 MAX_SNIPER_RESUME_AGE_SEC = 12 * 3600  # Auto-resume active queues across reloads/restarts within 12h
 MAX_OFFPEAK_RESUME_AGE_SEC = 48 * 3600  # Extended window for scheduled / off-peak overnight waiting
 MAX_PRECONDITION_COOLDOWN_SEC = 1800  # Up to 30m cooldown so repeated probes don't renew Google soft-throttling
+SNIPER_LOCK_ACQUIRE_TIMEOUT_SEC = 150.0  # Survive slow ~135s Public API LROs during same-process handoff
+
+_RATE_LIMIT_PHRASE_RE = re.compile(
+    r"rate[_ ]limit(?:ed|_exceeded)?|too[_ ]many[_ ]requests",
+    flags=re.I,
+)
+_RATE_LIMIT_HTTP_RE = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*429\b|"
+    r"\b429\s+too\s+many\b|"
+    r"^\s*429\s*$",
+    flags=re.I,
+)
+_HTTP_412_TEXT_RE = re.compile(
+    r"\b(?:http(?:\s+status)?|status(?:\s+code)?)\s*[:=]?\s*412\b|"
+    r"\b412\s+precondition\b",
+    flags=re.I,
+)
+_EXPLICIT_CONCURRENCY_RE = re.compile(
+    r"too\s+many\s+(?:active\s+|concurrent\s+)?(?:sessions?|runtimes?|assignments?|backends?)|"
+    r"too_many_(?:active_)?(?:runtimes?|assignments?|sessions?)|"
+    r"max(?:imum)?\s+(?:concurrent\s+)?(?:active\s+)?(?:sessions?|runtimes?|assignments?)|"
+    r"concurrent\s+(?:sessions?|runtimes?|assignments?)\s+limit|"
+    r"(?:sessions?|runtimes?|assignments?)\s+limit\s+(?:reached|exceeded)|"
+    r"terminate\s+(?:other|an\s+existing)\s+sessions?",
+    flags=re.I,
+)
 
 
 def _format_cooldown_human(seconds: int) -> str:
@@ -171,7 +197,7 @@ def _is_public_api_stockout(exc: BaseException) -> bool:
                 str(getattr(resp, "reason", "") or "") if resp is not None else "",
             ]
         ).lower()
-        if "rate limit" in combined_low or "too many requests" in combined_low:
+        if _RATE_LIMIT_PHRASE_RE.search(combined_low):
             return False
     for cur in chain:
         resp = getattr(cur, "response", None)
@@ -222,8 +248,15 @@ def _is_rate_limit_error(exc: Exception) -> bool:
         resp = getattr(cur, "response", None)
         if resp is not None and getattr(resp, "status_code", None) == 429:
             return True
-        msg = str(cur or "").lower()
-        if "429" in msg or "rate limit" in msg or "too many requests" in msg:
+        combined = " ".join(
+            [
+                str(cur or ""),
+                str(getattr(cur, "raw_error_detail", "") or ""),
+                str(getattr(cur, "response_body", "") or ""),
+                str(getattr(resp, "reason", "") or "") if resp is not None else "",
+            ]
+        )
+        if _RATE_LIMIT_PHRASE_RE.search(combined) or _RATE_LIMIT_HTTP_RE.search(str(cur or "")):
             return True
     return False
 
@@ -257,8 +290,22 @@ def _extract_raw_error_detail(exc: Exception) -> str:
     return text[:180]
 
 
+def _get_header_grpc_code(resp: Any) -> Optional[str]:
+    if resp is None:
+        return None
+    hdrs = getattr(resp, "headers", None) or {}
+    for hk, hv in hdrs.items():
+        if str(hk).lower() == "x-colabhub-grpc-code":
+            val = str(hv).strip()
+            if val:
+                return val
+    return None
+
+
 def _is_precondition_error(exc: Exception) -> bool:
-    for cur in _iter_exception_chain(exc):
+    chain = _iter_exception_chain(exc)
+    # Stage 1: Explicit positive FAILED_PRECONDITION / 412 signals
+    for cur in chain:
         if isinstance(cur, TooManyAssignmentsError):
             return True
         if getattr(cur, "grpc_code", None) == 9:
@@ -267,10 +314,24 @@ def _is_precondition_error(exc: Exception) -> bool:
         if resp is not None:
             if getattr(resp, "status_code", None) == 412:
                 return True
-            hdrs = getattr(resp, "headers", None) or {}
-            for hk, hv in hdrs.items():
-                if str(hk).lower() == "x-colabhub-grpc-code" and str(hv).strip() == "9":
-                    return True
+            if _get_header_grpc_code(resp) == "9":
+                return True
+
+    # Stage 2: Explicit non-9 gRPC code (e.g. code 8 RESOURCE_EXHAUSTED) is NOT FAILED_PRECONDITION
+    for cur in chain:
+        g_code = getattr(cur, "grpc_code", None)
+        if isinstance(g_code, int) and g_code != 9:
+            return False
+        hdr_code = _get_header_grpc_code(getattr(cur, "response", None))
+        if hdr_code is not None and hdr_code != "9":
+            return False
+
+    # Stage 3: Structured body/text heuristics (never match network/OS errors like OSError("Too many open files"))
+    for cur in chain:
+        if isinstance(cur, (TimeoutError, ConnectionError, OSError)):
+            continue
+        resp = getattr(cur, "response", None)
+        if resp is not None:
             reason_low = str(getattr(resp, "reason", "") or "").lower()
             if "failed_precondition" in reason_low:
                 return True
@@ -280,11 +341,16 @@ def _is_precondition_error(exc: Exception) -> bool:
                 return True
             if re.search(r'"code"\s*:\s*9\b', body_low) and ('"error"' in body_low or '"done"' in body_low):
                 return True
-        raw_low = str(getattr(cur, "raw_error_detail", "") or "").lower()
-        if "failed_precondition" in raw_low:
-            return True
-        low = str(cur or "").lower()
-        if "failed_precondition" in low or bool(re.search(r"\b412\b", low)) or "too many" in low:
+        raw_detail = str(getattr(cur, "raw_error_detail", "") or "")
+        if raw_detail:
+            if "failed_precondition" in raw_detail.lower() or _EXPLICIT_CONCURRENCY_RE.search(raw_detail):
+                return True
+        cur_text = str(cur or "")
+        if (
+            "failed_precondition" in cur_text.lower()
+            or _HTTP_412_TEXT_RE.search(cur_text)
+            or _EXPLICIT_CONCURRENCY_RE.search(cur_text)
+        ):
             return True
     return False
 
@@ -293,15 +359,7 @@ def _is_explicit_too_many_error(exc: Exception, raw_detail: str) -> bool:
     for cur in _iter_exception_chain(exc):
         if isinstance(cur, TooManyAssignmentsError):
             return True
-    low = (raw_detail or "").lower()
-    return bool(
-        re.search(
-            r"too\s+many|too_many_runtimes|too_many_assignments|"
-            r"max(?:imum)?\s+(?:concurrent\s+)?(?:active\s+)?(?:sessions?|runtimes?|assignments?)|"
-            r"terminate\s+(?:other|an\s+existing)\s+sessions?",
-            low,
-        )
-    )
+    return bool(_EXPLICIT_CONCURRENCY_RE.search(raw_detail or ""))
 
 
 def compute_precondition_cooldown_seconds(base_interval: int, consecutive_zero_active: int) -> int:
@@ -773,6 +831,12 @@ class SniperQueueManager:
                                 return False
                             if not disk_uuid and disk.get("running") is False:
                                 return False
+                        if (
+                            disk_running
+                            and disk_uuid == my_uuid
+                            and int(disk.get("attempts") or 0) > int(payload.get("attempts") or 0)
+                        ):
+                            return False
                 atomic_write_json(sp, payload, mode=0o600)
                 return True
         except Exception as exc:
@@ -1025,11 +1089,67 @@ class SniperQueueManager:
             f"{owner_note}排队抢卡：目标 {chain_label} · 账号 {acct_summary} · 间隔 {clamped_interval}s（接续第 {prev_attempts + 1} 轮{cd_suffix}）",
             "info",
         )
-        if not self._save_state(expected_run_id=my_run_id):
-            with self._lock:
-                if my_run_id == self._run_id:
-                    self._running = False
-            return {"restored": True, "resumed": False, "reason": "superseded_or_stopped"}
+        if self._use_process_lock:
+            # Never clobber sniper_state.json before holding sniper_worker.lock; only verify run is still active.
+            aborted = False
+            try:
+                with file_lock(get_data_dir() / ".sniper_state.lock"):
+                    sp = _sniper_state_path()
+                    if sp.is_file():
+                        disk = json.loads(sp.read_text(encoding="utf-8"))
+                        if isinstance(disk, dict):
+                            disk_uuid = str(disk.get("run_uuid") or "").strip()
+                            disk_running = bool(disk.get("running", False))
+                            if (disk_uuid and restored_uuid and disk_uuid != restored_uuid) or not disk_running:
+                                aborted = True
+            except Exception:
+                pass
+            if aborted:
+                with self._lock:
+                    if my_run_id == self._run_id:
+                        self._running = False
+                return {"restored": True, "resumed": False, "reason": "superseded_or_stopped"}
+        elif not self._save_state(expected_run_id=my_run_id):
+            still_active_newer = False
+            try:
+                with file_lock(get_data_dir() / ".sniper_state.lock"):
+                    sp = _sniper_state_path()
+                    if sp.is_file():
+                        disk = json.loads(sp.read_text(encoding="utf-8"))
+                        if isinstance(disk, dict):
+                            disk_uuid = str(disk.get("run_uuid") or "").strip()
+                            disk_running = bool(disk.get("running", False))
+                            if disk_running and (not disk_uuid or disk_uuid == restored_uuid):
+                                still_active_newer = True
+                                disk_att = max(0, int(disk.get("attempts") or 0))
+                                with self._lock:
+                                    if my_run_id == self._run_id and disk_att > self._attempts:
+                                        self._attempts = disk_att
+                                        prev_attempts = disk_att
+                                        self._consecutive_429 = max(0, int(disk.get("consecutive_429") or 0))
+                                        self._consecutive_zero_precondition = max(
+                                            0, int(disk.get("consecutive_zero_precondition") or 0)
+                                        )
+                                        self._backoff_seconds = max(0, int(disk.get("backoff_seconds") or 0))
+                                        if disk.get("last_attempt_started_at"):
+                                            self._last_attempt_started_at = str(disk["last_attempt_started_at"])
+                                        if isinstance(disk.get("logs"), list):
+                                            self._logs = [
+                                                r for r in disk["logs"]
+                                                if isinstance(r, dict) and isinstance(r.get("message"), str)
+                                            ][:MAX_SNIPER_LOGS]
+                                        fresh_wait = _parse_resume_wait_dt(disk, clamped_interval)
+                                        resume_wait_dt = fresh_wait
+                                        self._next_attempt_at = (
+                                            resume_wait_dt.isoformat() if resume_wait_dt else ""
+                                        )
+            except Exception:
+                pass
+            if not still_active_newer:
+                with self._lock:
+                    if my_run_id == self._run_id:
+                        self._running = False
+                return {"restored": True, "resumed": False, "reason": "superseded_or_stopped"}
         threading.Thread(
             target=self._worker,
             args=(
@@ -1419,24 +1539,36 @@ class SniperQueueManager:
         return {"ok": True, **self.get_status()}
 
     def _inspect_vram_gb(self, sess: Any, account_id: str) -> Optional[float]:
+        def _extract_vram(sp: Any) -> Optional[float]:
+            if isinstance(sp, dict):
+                val = sp.get("gpu_vram_total_gb")
+                if isinstance(val, (int, float)) and val > 0:
+                    return float(val)
+            return None
+
         specs = None
         if hasattr(self._engine, "get_cached_specs"):
             try:
                 specs = self._engine.get_cached_specs(sess.endpoint, account_id=account_id)
             except Exception:
                 specs = None
-        if not specs and hasattr(sess, "specs"):
+        vram = _extract_vram(specs)
+        if vram is not None:
+            return vram
+        if hasattr(sess, "specs"):
             specs = getattr(sess, "specs", None)
-        if not specs and hasattr(self._engine, "probe_runtime_specs"):
+            vram = _extract_vram(specs)
+            if vram is not None:
+                return vram
+        if hasattr(self._engine, "probe_runtime_specs"):
             try:
                 insp = self._engine.probe_runtime_specs(session=sess.endpoint, account=account_id)
                 specs = insp.get("specs") if isinstance(insp, dict) else None
+                vram = _extract_vram(specs)
+                if vram is not None:
+                    return vram
             except Exception:
-                specs = None
-        if isinstance(specs, dict):
-            val = specs.get("gpu_vram_total_gb")
-            if isinstance(val, (int, float)) and val > 0:
-                return float(val)
+                pass
         return None
 
     def _run_post_acquire_pipeline(
@@ -1880,7 +2012,7 @@ class SniperQueueManager:
         if self._use_process_lock:
             from daemon import release_sniper_lock, try_acquire_sniper_lock
 
-            lock_deadline = time.monotonic() + 60.0
+            lock_deadline = time.monotonic() + SNIPER_LOCK_ACQUIRE_TIMEOUT_SEC
             while not stop_ev.is_set():
                 if self._should_yield():
                     with self._lock:
@@ -1934,24 +2066,35 @@ class SniperQueueManager:
                                         self._card_miss_streak = {
                                             str(k): int(v) for k, v in fresh["card_miss_streak"].items()
                                         }
-                                self._consecutive_429 = max(
-                                    self._consecutive_429, int(fresh.get("consecutive_429") or 0)
-                                )
-                                self._consecutive_zero_precondition = max(
-                                    self._consecutive_zero_precondition,
-                                    int(fresh.get("consecutive_zero_precondition") or 0),
-                                )
-                                self._backoff_seconds = max(
-                                    self._backoff_seconds, int(fresh.get("backoff_seconds") or 0)
-                                )
+                                    self._consecutive_429 = max(0, int(fresh.get("consecutive_429") or 0))
+                                    self._consecutive_zero_precondition = max(
+                                        0, int(fresh.get("consecutive_zero_precondition") or 0)
+                                    )
+                                    self._backoff_seconds = max(0, int(fresh.get("backoff_seconds") or 0))
+                                    fresh_wait = _parse_resume_wait_dt(fresh, base_interval)
+                                    resume_wait_dt = fresh_wait
+                                    self._next_attempt_at = (
+                                        resume_wait_dt.isoformat() if resume_wait_dt else ""
+                                    )
+                                else:
+                                    self._consecutive_429 = max(
+                                        self._consecutive_429, int(fresh.get("consecutive_429") or 0)
+                                    )
+                                    self._consecutive_zero_precondition = max(
+                                        self._consecutive_zero_precondition,
+                                        int(fresh.get("consecutive_zero_precondition") or 0),
+                                    )
+                                    self._backoff_seconds = max(
+                                        self._backoff_seconds, int(fresh.get("backoff_seconds") or 0)
+                                    )
+                                    fresh_wait = _parse_resume_wait_dt(fresh, base_interval)
+                                    if fresh_wait is not None and (
+                                        resume_wait_dt is None or fresh_wait > resume_wait_dt
+                                    ):
+                                        resume_wait_dt = fresh_wait
+                                        self._next_attempt_at = resume_wait_dt.isoformat()
                                 if fresh.get("last_attempt_started_at"):
                                     self._last_attempt_started_at = str(fresh["last_attempt_started_at"])
-                                fresh_wait = _parse_resume_wait_dt(fresh, base_interval)
-                                if fresh_wait is not None and (
-                                    resume_wait_dt is None or fresh_wait > resume_wait_dt
-                                ):
-                                    resume_wait_dt = fresh_wait
-                                    self._next_attempt_at = resume_wait_dt.isoformat()
                             if not fresh.get("running"):
                                 self._running = False
                                 self._status_text = str(fresh.get("status_text") or self._status_text)
@@ -2182,17 +2325,19 @@ class SniperQueueManager:
                             min_vram_gb=min_vram_gb,
                         )
                         attempt_elapsed = round(max(0.0, time.monotonic() - attempt_t0), 1)
-                        # Guard stale/stopped worker immediately before mutating any shared state or running post-acquire actions
+                        # Guard stale/stopped worker ONLY when no live billing runtime was allocated.
+                        # If a live GPU `sess` was just acquired while stop()/yield_to_primary()/shutdown() ran,
+                        # we MUST still arm Watchdog/Drive/init, notify the user, and persist running=False +
+                        # acquired_runtime BEFORE releasing sniper_worker.lock so it is never leaked or double-allocated.
                         with self._lock:
-                            if run_id != self._run_id or stop_ev.is_set():
+                            if sess is None and (run_id != self._run_id or stop_ev.is_set()):
                                 return
-                            self._attempt_started_mono = 0.0
-                            self._attempt_started_at = ""
+                            if run_id == self._run_id:
+                                self._attempt_started_mono = 0.0
+                                self._attempt_started_at = ""
                         record_sniper_outcome(hw_name, hit=(sess is not None), source="api")
                         if sess is not None:
                             with self._lock:
-                                if run_id != self._run_id or stop_ev.is_set():
-                                    return
                                 self._card_miss_streak[hw_key] = 0
                             post_meta = self._run_post_acquire_pipeline(
                                 sess,
@@ -2228,17 +2373,18 @@ class SniperQueueManager:
                                 f"已成功分配 {acquired['hardware']}{vram_note} ({sess.name})，可直接连接使用！",
                             )
                             with self._lock:
-                                if run_id != self._run_id or stop_ev.is_set():
-                                    return
+                                self._stop_event.set()
                                 self._consecutive_429 = 0
                                 self._consecutive_zero_precondition = 0
                                 self._backoff_seconds = 0
                                 self._next_attempt_at = ""
+                                self._attempt_started_mono = 0.0
+                                self._attempt_started_at = ""
                                 self._last_error = ""
                                 self._acquired_runtime = acquired
                                 self._status_text = f"已抢到 {acquired['hardware']}{vram_note} ({sess.name})！"
                                 self._running = False
-                            self._save_state(expected_run_id=run_id)
+                            self._save_state(force=True)
                             if self._on_acquired is not None:
                                 try:
                                     self._on_acquired(acquired)

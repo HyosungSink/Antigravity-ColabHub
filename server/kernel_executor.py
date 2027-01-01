@@ -293,6 +293,22 @@ class KernelExecutorMixin:
             auto_create=auto_create,
             account=account,
         )
+        if was_created:
+            on_create_cb = getattr(self, "_on_auto_create", None)
+            if callable(on_create_cb):
+                try:
+                    on_create_cb(s, account=account, source="colabhub")
+                except Exception:
+                    pass
+        if not was_created:
+            lease_mgr = _get_gpu_lease_manager(self)
+            if lease_mgr is not None:
+                lease_mgr.check_mutation_allowed(
+                    s.endpoint,
+                    caller_owner=owner,
+                    force=force,
+                    action_label="执行云端代码",
+                )
         if on_session_ready is not None:
             try:
                 on_session_ready(s, was_created)
@@ -462,6 +478,22 @@ class KernelExecutorMixin:
             auto_create=auto_create,
             account=account,
         )
+        if was_created:
+            on_create_cb = getattr(self, "_on_auto_create", None)
+            if callable(on_create_cb):
+                try:
+                    on_create_cb(s, account=account, source="colabhub")
+                except Exception:
+                    pass
+        if not was_created:
+            lease_mgr = _get_gpu_lease_manager(self)
+            if lease_mgr is not None:
+                lease_mgr.check_mutation_allowed(
+                    s.endpoint,
+                    caller_owner=owner,
+                    force=force,
+                    action_label="运行云端 Notebook",
+                )
 
         env_prelude = build_env_prelude(merge_vault_env())
         cell_reports: list[dict[str, Any]] = []
@@ -702,6 +734,8 @@ class KernelExecutorMixin:
         auto_create: bool = True,
         timeout: float = 300.0,
         account: str = "",
+        owner: str = "",
+        force: bool = False,
     ) -> dict[str, Any]:
         """Install Python packages on a Colab VM (preferring uv, falling back to pip)."""
         pkgs = [str(p).strip() for p in (packages or []) if str(p).strip()]
@@ -715,6 +749,22 @@ class KernelExecutorMixin:
             auto_create=auto_create,
             account=account,
         )
+        if was_created:
+            on_create_cb = getattr(self, "_on_auto_create", None)
+            if callable(on_create_cb):
+                try:
+                    on_create_cb(s, account=account, source="colabhub")
+                except Exception:
+                    pass
+        if not was_created:
+            lease_mgr = _get_gpu_lease_manager(self)
+            if lease_mgr is not None:
+                lease_mgr.check_mutation_allowed(
+                    s.endpoint,
+                    caller_owner=owner,
+                    force=force,
+                    action_label="安装依赖包",
+                )
         s = self._refresh_session_token_if_needed(s, account=account)  # type: ignore[attr-defined]
 
         install_args: list[str] = []
@@ -750,6 +800,8 @@ class KernelExecutorMixin:
             auto_create=False,
             timeout=timeout,
             account=account,
+            owner=owner,
+            force=force,
         )
         res["auto_created"] = was_created
         res["packages"] = install_args

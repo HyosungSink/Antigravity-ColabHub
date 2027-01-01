@@ -517,7 +517,7 @@ class LocalWebBridgeServer:
                     if route == "/health":
                         self._send_json(
                             200,
-                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.7"},
+                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.8"},
                         )
                         return
                     if route == "/pair":
@@ -1719,9 +1719,11 @@ class WebSniperManager:
 
         with self._lock:
             self._adopted_runtime = adopted
+            self._acquired_in_watch = True
             self._watching = False
             self._run_id += 1
             self._stop_event.set()
+            self._wake_event.set()
             self._status_text = f"已立即接管网页实例：{adopted['hardware']} ({adopted['session']})"
         self._save_state()
         if self._on_acquired is not None:
@@ -1908,6 +1910,8 @@ class WebSniperManager:
             if a_ep or a_rn:
                 live_expanded.update(_expand_endpoint_ids(a_ep, a_rn, account_id=aid))
         with self._lock:
+            if run_id != self._run_id or not self._watching:
+                return False
             kept_baseline: set[str] = set()
             for b_id in self._baseline_endpoints:
                 if _expand_endpoint_ids(b_id, account_id=aid) & live_expanded:
@@ -1924,6 +1928,7 @@ class WebSniperManager:
                 record_miss=True,
             )
 
+        protected_expanded = self._get_protected_endpoints(aid)
         baseline_expanded: set[str] = set()
         for b_id in baseline:
             baseline_expanded.update(_expand_endpoint_ids(b_id, account_id=aid))
@@ -1936,7 +1941,12 @@ class WebSniperManager:
             ep = str(getattr(a, "endpoint", "") or "").strip()
             rn = str(getattr(a, "runtime_name", "") or "").strip()
             a_ids = _expand_endpoint_ids(ep, rn, account_id=aid)
-            if not a_ids or (a_ids & baseline_expanded) or (a_ids & rejected_expanded):
+            if (
+                not a_ids
+                or (a_ids & baseline_expanded)
+                or (a_ids & protected_expanded)
+                or (a_ids & rejected_expanded)
+            ):
                 continue
             acc_obj = getattr(a, "accelerator", None)
             acc_val = acc_obj.value if hasattr(acc_obj, "value") else str(acc_obj or "NONE")
@@ -1960,6 +1970,9 @@ class WebSniperManager:
         new_assignments.sort(key=_rank_assignment)
 
         for candidate in new_assignments:
+            with self._lock:
+                if run_id != self._run_id or not self._watching:
+                    return False
             try:
                 adopted, was_rejected = self._run_post_adopt_pipeline(
                     candidate,
@@ -2042,6 +2055,43 @@ class WebSniperManager:
                 if run_id != self._run_id or not self._watching:
                     return
                 interval = self._poll_interval
+                paused_human = self._paused_human
+                off_peak_mode = self._off_peak_mode
+                primary_hw = (
+                    str(self._targets_queue[0]["accelerator"])
+                    if self._targets_queue
+                    else ""
+                )
+
+            if paused_human:
+                # Never scan or auto-release user VMs while paused for human CAPTCHA/login verification.
+                woken = wake_ev.wait(timeout=float(interval))
+                if stop_ev.is_set():
+                    return
+                if woken:
+                    wake_ev.clear()
+                trigger_source = "poll"
+                continue
+
+            if off_peak_mode == "offpeak_only":
+                op_now = evaluate_off_peak_window(
+                    primary_hw,
+                    base_interval=interval,
+                    off_peak_mode=off_peak_mode,
+                )
+                if op_now.get("is_peak"):
+                    # Sleep during EU/US workday peak without scanning or cleaning up user-launched VMs.
+                    sleep_sec = min(
+                        60.0,
+                        max(1.0, float(op_now.get("seconds_to_offpeak") or interval)),
+                    )
+                    woken = wake_ev.wait(timeout=sleep_sec)
+                    if stop_ev.is_set():
+                        return
+                    if woken:
+                        wake_ev.clear()
+                    trigger_source = "poll"
+                    continue
 
             if self._scan_and_adopt_once(run_id, source=trigger_source):
                 return

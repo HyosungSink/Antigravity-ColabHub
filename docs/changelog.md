@@ -1,5 +1,23 @@
 # 更新日志
 
+## v1.7.8
+
+- **全仓库深度审查 66 项缺陷全量修复（8 项 P0、34 项 P1、24 项 P2，新增 60+ 回归测试）**：
+  - **守护进程、抢卡引擎、Public API 与 Supervisor**：
+    - 修复 `daemon.py:710` 未定义变量 `engine`（应为 `eng`）导致守护进程运行时静默瘫痪全局看门狗熔断、账单心跳与后台任务监控的 P0 缺陷，并将异常日志提升至 `WARNING`。
+    - 修复抢卡在途交接或停止时直接丢弃已开 GPU 造成无看门狗泄漏与双开的缺陷；将守护进程 `12s` 热重载宽限期扩展至 DriveFS 与 SSH 交接、移除陈旧 `observed_live_eps_by_acct` 误删存活 SSH 转发并在让权时清空守护进程内存转发记录。
+    - 收紧 `429`/`412`/`too many` 匹配防误伤防重复开卡对账，补齐 `RATE_LIMIT_EXCEEDED` 与 HTTP 403 账号拒绝禁回退旧通道，修复 `web_sniper_bridge` 越权接管托管/租约实例、缺少 `run_id` 清空基线及休眠/暂停期间误杀手动实例的问题，修复 Supervisor 热重载重复响应与双重 `initialize` 回放。
+  - **全量使用归档、秒开 SWR 缓存、遥测、看门狗、后台任务与鉴权**：
+    - 拆分 `_snapshot_refresh_pool` 并加有限超时根治 `_cloud_io_pool` 嵌套自死锁；引入缓存代际号防旧刷新污染缓存或误归档新建实例；单飞刷新锁定目标账号防切号串扰；禁止陈旧 SWR 缓存清理存活 GPU 租约。
+    - 修复 `export_history()` `hardware` 路径穿越与 Excel CSV 公式注入，升级为单遍 $O(N)$ 导出与唯一临时文件，补齐 `index.json` 损坏重建、按账号统计与超 500 条 30 天汇总、本地时区归日、账号别名解析、`hardware_update` 机型升级与 `auto_create` 短会话入账。
+    - 为看门狗 `_tripped_endpoints` 增加 180s TTL 防重启永久锁死；设置页修改 `quiet_hours` 实时同步到活跃云端看门狗；关闭保活时保持 DriveFS 续期/SSH 自愈与后台任务巡检；手动 `colab_job(stop)` 不再销毁带 `auto_stop_on_complete=True` 的 VM；修复 `kernel_status="busy"` 永久粘滞与跨线程 Session 共享，补齐 GPU 租约一致性校验与 Keychain 缓存失效重试。
+  - **DriveFS、SSH/PTY、文件传输、代理、密钥、热更新与打包**：
+    - 修复 `_execute_silent()` 吞没异常降级为 `store_history=True` 泄露 `dfs_push` 令牌的问题；校验 `dfs_push` 续期远端执行错误；多进程同步 `drive_mounts.json` 变更与删除；卸载/修复自动使用已追踪自定义挂载路径。
+    - 修复 ControlMaster 重建杀死 `-L` 转发并锁死恢复及 `prune_endpoints()` 泄漏端口的问题；补齐 `BatchMode=yes`、无密码密钥回退、`%` 转义、`stdout_buf` 刷新与 PTY EOF 防空转；为 `secrets_vault` 增加跨进程 `settings.json` 变更失效与轮换旧值脱敏；修复 `/content` 打包自包含、明文 HTTP 代理保活复用与 macOS `__SCOPED__` 系统代理检测；将 `uv sync` 纳入热更新失败回滚保护并加固 `package_release.py`。
+  - **前端面板、Chrome 伴生扩展、CI 与在线文档**：
+    - 放行 `background.js` `COLABHUB_USAGE_EVENT` 修复 v1.7.0 网页短会话捕获；修复网页抢卡多标签页误删用户工作本；将 `passiveUsageTabs` 持久化至 `storage.session` 并去重 `tab_closed`；桥接 Token `401` 失效时立即暂停抢卡；补齐 Shadow DOM `<slot>` 与 `md-outlined-button` 按钮识别并修正 `?authuser=` 误判。
+    - 修复冷启动骨架屏与 `Syncing...` 未定义 CSS 变量及 3 种卡转场景；切号清空历史表与建机敏感草稿；修复窄屏溢出与死代码；CI 新增 `build-docs` 与 `release.yml` `dashboard.html` 差异守卫，并同步更新 6 篇在线文档至 `v1.7.8`。
+
 ## v1.7.7
 
 - **修复 `FAILED_PRECONDITION` 软限流误判、提升冷却上限至 30 分钟并持久化退避状态（`server/sniper.py`、`server/daemon.py`、`ui/src/views/sniper.ts`）**：

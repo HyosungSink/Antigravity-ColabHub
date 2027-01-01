@@ -7,7 +7,8 @@
 | 文件 | 用途 | 备注 |
 | :--- | :--- | :--- |
 | `settings.json` | 偏好设置、费率缓存、代理配置、关机默认值、密钥掩码元信息 | 原子写盘（`os.replace`） |
-| `cu_ledger.json` | 历史 CU 消耗记录 | 最多保留 500 条会话 |
+| `dashboard_cache.json` | 面板秒开 SWR 温快照缓存 | 打开面板即刻呈现上次快照，同时后台异步刷新云端最新状态 |
+| `cu_ledger.json` | 历史 CU 消耗热缓存与活跃实例跟踪 | 保留最近 500 条热缓存；全量归档见 `logs/usage/sessions.jsonl` |
 | `detached_jobs.json` | 后台任务元信息与最近解析结果 | 不含密钥明文 |
 | `gpu_leases.json` | 多 Agent GPU 租约锁与 1–4 卡分片状态 | 支持 TTL 自动过期与防误杀校验 |
 | `sniper_heatmap.json` | 近 7 天卡型 × 24h 放货命中热力统计 | 自动按滑动窗口清理旧样本 |
@@ -23,6 +24,8 @@
 | `reload.trigger` | `supervisor.py` 热重载触发文件 | 写入后自动消费 |
 | `logs/colabhub.log` / `logs/daemon.log` | 运行日志 | 已过滤密钥明文 |
 | `logs/sniper/<CHIP>.jsonl` / `logs/sniper/all.jsonl` | 全型号芯片 API + 网页排队日志全量归档 | 支持按芯片检索、分页查阅与导出 `.log` |
+| `logs/usage/sessions.jsonl` / `logs/usage/index.json` | 全量机器使用记录永久归档（零截断）与汇总索引 | 完整记录起止时间、活跃/闲置 CU、硬件峰值与停机原因 |
+| `exports/` | 账单与日志导出目录 | 存放 `ledger_export` 生成的 CSV / JSON 及抢卡导出的 `.log` 文件 |
 
 ### macOS Keychain 条目
 

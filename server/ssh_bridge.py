@@ -18,6 +18,7 @@ import selectors
 import ssl
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Optional
 from urllib.parse import urlparse
@@ -50,7 +51,8 @@ _DATA_OPCODES = (websocket.ABNF.OPCODE_BINARY, websocket.ABNF.OPCODE_TEXT)
 
 def _derive_pubkey_from_private(priv_path: Path) -> str:
     proc = subprocess.run(
-        ["ssh-keygen", "-y", "-f", str(priv_path)],
+        ["ssh-keygen", "-y", "-P", "", "-f", str(priv_path)],
+        stdin=subprocess.DEVNULL,
         capture_output=True,
         text=True,
         check=True,
@@ -60,6 +62,50 @@ def _derive_pubkey_from_private(priv_path: Path) -> str:
     if not pub:
         raise RuntimeError(f"无法从私钥推导公钥：{priv_path}")
     return pub
+
+
+def _pubkey_fingerprint_pair(pubkey: str) -> Optional[tuple[str, str]]:
+    parts = (pubkey or "").strip().split()
+    if len(parts) >= 2:
+        return (parts[0], parts[1])
+    return None
+
+
+def _is_key_usable_noninteractive(priv_path: Path, pub_text: str) -> bool:
+    """Return True if priv_path is unencrypted OR loaded into the active ssh-agent."""
+    try:
+        proc = subprocess.run(
+            ["ssh-keygen", "-y", "-P", "", "-f", str(priv_path)],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if proc.returncode == 0:
+            return True
+    except Exception:
+        pass
+
+    target_pair = _pubkey_fingerprint_pair(pub_text)
+    if target_pair is None or not os.environ.get("SSH_AUTH_SOCK"):
+        return False
+    try:
+        agent_proc = subprocess.run(
+            ["ssh-add", "-L"],
+            stdin=subprocess.DEVNULL,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=5,
+        )
+        if agent_proc.returncode == 0:
+            for line in (agent_proc.stdout or "").splitlines():
+                if _pubkey_fingerprint_pair(line) == target_pair:
+                    return True
+    except Exception:
+        pass
+    return False
 
 
 def _validate_supported_pubkey(pubkey: str, source: str) -> str:
@@ -101,7 +147,10 @@ def ensure_ssh_keypair(identity: str = "") -> tuple[Path, str]:
                     if pub.is_file()
                     else _derive_pubkey_from_private(priv)
                 )
-                return priv, _validate_supported_pubkey(pub_text, str(priv))
+                validated = _validate_supported_pubkey(pub_text, str(priv))
+                if not _is_key_usable_noninteractive(priv, validated):
+                    continue
+                return priv, validated
             except Exception:
                 continue
 
@@ -117,6 +166,7 @@ def ensure_ssh_keypair(identity: str = "") -> tuple[Path, str]:
     if not priv.is_file():
         subprocess.run(
             ["ssh-keygen", "-t", "ed25519", "-N", "", "-C", "colabhub@local", "-f", str(priv)],
+            stdin=subprocess.DEVNULL,
             check=True,
             capture_output=True,
             text=True,
@@ -318,6 +368,26 @@ def _bridge_stdio_websocket(ws: websocket.WebSocket) -> int:
 
                 if data == b"":
                     stdin_eof = True
+                    # Flush any remaining buffered remote output to stdout before closing/exiting.
+                    if stdout_buf:
+                        flush_deadline = time.monotonic() + 2.0
+                        while stdout_buf and time.monotonic() < flush_deadline:
+                            if not _flush_stdout_buf(stdout_fd, stdout_buf):
+                                break
+                            if stdout_buf:
+                                rem = flush_deadline - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                try:
+                                    sel_out = selectors.DefaultSelector()
+                                    try:
+                                        sel_out.register(stdout_fd, selectors.EVENT_WRITE)
+                                        if not sel_out.select(timeout=min(0.2, rem)):
+                                            break
+                                    finally:
+                                        sel_out.close()
+                                except (OSError, ValueError):
+                                    break
                     try:
                         ws_sock.settimeout(5.0)
                         ws.close()
@@ -326,7 +396,7 @@ def _bridge_stdio_websocket(ws: websocket.WebSocket) -> int:
                     break
                 if data:
                     try:
-                        ws_sock.settimeout(None)
+                        ws_sock.settimeout(15.0)
                         ws.send_binary(data)
                     except Exception:
                         ws_closed = True

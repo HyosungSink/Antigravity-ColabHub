@@ -82,6 +82,7 @@ class TerminalPtySession:
         self._fd_refs: int = 0
         self._close_requested: bool = False
         self._closed: bool = False
+        self._pty_eof: bool = False
         self._exit_code: Optional[int] = None
         self._decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
         self._history_buf: str = ""
@@ -305,7 +306,7 @@ class TerminalPtySession:
 
             chunks: list[bytes] = []
             total = 0
-            eof = False
+            just_hit_eof = False
             should_close = False
 
             try:
@@ -317,39 +318,56 @@ class TerminalPtySession:
                     )
                     effective_wait = min(effective_wait, carry_rem)
 
-                if _wait_fd(fd, selectors.EVENT_READ, effective_wait):
-                    # Coalesce rapid frame writes (e.g. nvtop/htop redraws) for up to 10ms.
-                    coalesce_end = time.monotonic() + 0.010
-                    while total < max_bytes:
-                        try:
-                            data = os.read(fd, min(16384, max_bytes - total))
-                            if not data:
-                                eof = True
+                if not self._pty_eof:
+                    if _wait_fd(fd, selectors.EVENT_READ, effective_wait):
+                        # Coalesce rapid frame writes (e.g. nvtop/htop redraws) for up to 10ms.
+                        coalesce_end = time.monotonic() + 0.010
+                        while total < max_bytes:
+                            try:
+                                data = os.read(fd, min(16384, max_bytes - total))
+                                if not data:
+                                    just_hit_eof = True
+                                    break
+                                chunks.append(data)
+                                total += len(data)
+                            except BlockingIOError:
+                                rem = coalesce_end - time.monotonic()
+                                if rem <= 0:
+                                    break
+                                if not _wait_fd(fd, selectors.EVENT_READ, rem):
+                                    break
+                            except OSError as exc:
+                                if exc.errno in (errno.EIO, errno.EBADF):
+                                    just_hit_eof = True
                                 break
-                            chunks.append(data)
-                            total += len(data)
-                        except BlockingIOError:
-                            rem = coalesce_end - time.monotonic()
-                            if rem <= 0:
-                                break
-                            if not _wait_fd(fd, selectors.EVENT_READ, rem):
-                                break
-                        except OSError as exc:
-                            if exc.errno in (errno.EIO, errno.EBADF):
-                                eof = True
-                            break
 
-                raw_out = b"".join(chunks)
-                text = self._decoder.decode(raw_out, final=eof) if (raw_out or eof) else ""
+                    raw_out = b"".join(chunks)
+                    if just_hit_eof:
+                        self._pty_eof = True
+                        text = self._decoder.decode(raw_out, final=True)
+                    elif raw_out:
+                        text = self._decoder.decode(raw_out, final=False)
+                    else:
+                        text = ""
+                else:
+                    # Master FD already hit EOF/EIO in a previous poll: never busy-spin on
+                    # kqueue's immediately-readable EOF FD and never re-finalize self._decoder.
+                    text = ""
 
+                eof = self._pty_eof
                 with self._lock:
                     rc = self._check_exit()
                     closed_now = self._closed or self._close_requested or (eof and rc is not None)
 
                 if eof and rc is None:
-                    # Child may have just exited; give it a brief moment to settle outside _lock.
+                    # Child is still tearing down after closing PTY; wait cleanly with a bounded timeout.
+                    child_wait = (
+                        max(0.05, min(effective_wait, 0.25))
+                        if (not just_hit_eof and wait_s > 0.0)
+                        else 0.05
+                    )
                     try:
-                        rc = self._proc.wait(timeout=0.05)
+                        rc = self._proc.wait(timeout=child_wait)
                         with self._lock:
                             self._exit_code = rc
                         closed_now = True

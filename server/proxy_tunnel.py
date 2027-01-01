@@ -1813,6 +1813,100 @@ def _pipe_sockets_ssl_safe(a: socket.socket, b: socket.socket) -> None:
                 pass
 
 
+def _relay_fixed_body(
+    src: socket.socket, dst: socket.socket, initial: bytes, length: int
+) -> None:
+    """Relay an exact Content-Length byte count from src to dst."""
+    remaining = max(0, int(length))
+    if remaining <= 0:
+        return
+    if initial:
+        take = initial[:remaining]
+        dst.sendall(take)
+        remaining -= len(take)
+    while remaining > 0:
+        chunk = src.recv(min(65536, remaining))
+        if not chunk:
+            break
+        dst.sendall(chunk)
+        remaining -= len(chunk)
+
+
+def _relay_chunked_body(
+    src: socket.socket, dst: socket.socket, initial: bytes
+) -> None:
+    """Relay a single HTTP/1.1 Transfer-Encoding: chunked message from src to dst and stop at the 0-chunk."""
+    buf = bytearray(initial)
+
+    def _read_line() -> Optional[bytes]:
+        while True:
+            idx = buf.find(b"\r\n")
+            if idx != -1:
+                line = bytes(buf[: idx + 2])
+                del buf[: idx + 2]
+                return line
+            if len(buf) > 65536:
+                raise ValueError("HTTP chunk line exceeded limit")
+            data = src.recv(65536)
+            if not data:
+                return None
+            buf.extend(data)
+
+    while True:
+        size_line = _read_line()
+        if size_line is None:
+            if buf:
+                dst.sendall(bytes(buf))
+            return
+        dst.sendall(size_line)
+        size_token = size_line.split(b";", 1)[0].strip()
+        try:
+            chunk_size = int(size_token, 16)
+        except ValueError as exc:
+            raise ValueError(f"Invalid HTTP chunk size: {size_token!r}") from exc
+        if chunk_size < 0:
+            raise ValueError(f"Negative HTTP chunk size: {chunk_size}")
+        if chunk_size == 0:
+            while True:
+                tline = _read_line()
+                if tline is None:
+                    return
+                dst.sendall(tline)
+                if tline == b"\r\n":
+                    return
+        need = chunk_size + 2
+        while need > 0:
+            if buf:
+                take = min(len(buf), need)
+                dst.sendall(memoryview(buf)[:take])
+                del buf[:take]
+                need -= take
+            else:
+                data = src.recv(min(65536, need))
+                if not data:
+                    return
+                dst.sendall(data)
+                need -= len(data)
+
+
+def _read_http_header_block_from_buf(
+    sock: socket.socket, buf: bytearray, max_bytes: int = 65536
+) -> bytes:
+    """Read the next HTTP header block using a persistent read buffer (modifies buf in place)."""
+    while True:
+        idx = buf.find(b"\r\n\r\n")
+        if idx != -1:
+            hdr = bytes(buf[:idx])
+            del buf[: idx + 4]
+            return hdr
+        if len(buf) >= max_bytes:
+            raise ValueError("HTTP header block exceeded limit")
+        chunk = sock.recv(4096)
+        if not chunk:
+            raise ConnectionError("Unexpected EOF before end of HTTP headers")
+        buf.extend(chunk)
+
+
 def _pipe_sockets(a: socket.socket, b: socket.socket) -> None:
     """Bidirectional byte pipe: single-threaded SSL-safe multiplexer when TLS is involved,
     two-thread blocking half-duplex pump for plain TCP sockets."""
@@ -2072,12 +2166,77 @@ class LoopbackProxyRelay:
                         f"{unquote(p.username or '')}:{unquote(p.password or '')}".encode("utf-8")
                     ).decode("ascii")
                     out_lines.append(f"Proxy-Authorization: Basic {tok}")
-            response_started = True
+
+            upstream.settimeout(60.0)
+            client.settimeout(30.0)
             upstream.sendall(("\r\n".join(out_lines) + "\r\n\r\n").encode("latin-1"))
-            if rest:
-                upstream.sendall(rest)
-            _pipe_sockets(client, upstream)
-            upstream = None
+
+            # Relay ONLY the single request's body (never forward a pipelined/pooled 2nd request).
+            req_te = hdrs.get("transfer-encoding", "").lower()
+            req_cl_raw = hdrs.get("content-length", "").strip()
+            if "chunked" in req_te:
+                _relay_chunked_body(client, upstream, rest)
+            elif req_cl_raw.isdigit() and int(req_cl_raw) > 0:
+                _relay_fixed_body(client, upstream, rest, int(req_cl_raw))
+
+            # Read upstream HTTP response headers, inject Connection: close, relay one response body,
+            # and close client so keep-alive pools can NEVER reuse this socket and leak relay auth.
+            resp_buf = bytearray()
+            while True:
+                resp_hdr_bytes = _read_http_header_block_from_buf(upstream, resp_buf)
+                resp_lines = resp_hdr_bytes.decode("latin-1", errors="replace").split("\r\n")
+                if not resp_lines or not resp_lines[0]:
+                    raise ConnectionError("Empty HTTP status line from upstream")
+                status_line = resp_lines[0]
+                m_st = re.match(r"^HTTP/\d\.\d\s+(\d{3})(?:\s|$)", status_line)
+                status_code = int(m_st.group(1)) if m_st else 0
+
+                # Forward 1xx interim responses (except 101) and continue waiting for final response
+                if 100 <= status_code < 200 and status_code != 101:
+                    response_started = True
+                    client.sendall(resp_hdr_bytes + b"\r\n\r\n")
+                    continue
+
+                out_resp_lines = [status_line]
+                resp_chunked = False
+                resp_cl: Optional[int] = None
+                for rline in resp_lines[1:]:
+                    if not rline:
+                        continue
+                    low_k = rline.split(":", 1)[0].strip().lower()
+                    if low_k in ("connection", "proxy-connection", "keep-alive"):
+                        continue
+                    if low_k == "transfer-encoding":
+                        if "chunked" in rline.split(":", 1)[1].lower():
+                            resp_chunked = True
+                    elif low_k == "content-length":
+                        v_cl = rline.split(":", 1)[1].strip()
+                        if v_cl.isdigit():
+                            parsed_cl = int(v_cl)
+                            if resp_cl is not None and resp_cl != parsed_cl:
+                                raise ValueError("Conflicting upstream Content-Length headers")
+                            resp_cl = parsed_cl
+                    out_resp_lines.append(rline)
+                out_resp_lines.append("Connection: close")
+
+                response_started = True
+                client.sendall(("\r\n".join(out_resp_lines) + "\r\n\r\n").encode("latin-1"))
+
+                if method == "HEAD" or status_code in (204, 304) or (100 <= status_code < 200):
+                    break
+                if resp_chunked:
+                    _relay_chunked_body(upstream, client, bytes(resp_buf))
+                elif resp_cl is not None:
+                    _relay_fixed_body(upstream, client, bytes(resp_buf), resp_cl)
+                else:
+                    if resp_buf:
+                        client.sendall(bytes(resp_buf))
+                    while True:
+                        chunk = upstream.recv(65536)
+                        if not chunk:
+                            break
+                        client.sendall(chunk)
+                break
         except Exception as exc:
             logger.debug("Loopback proxy relay connection error: %s", exc)
             if not response_started:

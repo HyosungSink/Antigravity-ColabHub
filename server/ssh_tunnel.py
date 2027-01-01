@@ -152,7 +152,8 @@ def build_proxy_command(
     if identity is not None:
         id_str = _validate_ssh_config_token(str(identity), "identity")
         argv.extend(["--identity", id_str])
-    return shlex.join(argv)
+    # OpenSSH expands % tokens (%h, %p, %r, etc.) in ProxyCommand before running /bin/sh
+    return shlex.join(argv).replace("%", "%%")
 
 
 def _is_local_port_in_use(port: int) -> bool:
@@ -310,10 +311,22 @@ class SshTunnelManager:
                     self._masters[session_state.endpoint] = control_path
                 return control_path, priv_key
 
-            # Remove stale dead socket file if present
+            # Gracefully exit any existing live ControlMaster when force=True before unlinking
+            # the control socket so no orphaned ssh process keeps local -L ports bound.
             if control_path.exists():
+                if force:
+                    try:
+                        self._run_cmd(
+                            [ssh_bin, "-S", str(control_path), "-O", "exit", SSH_TARGET_HOST],
+                            capture_output=True,
+                            text=True,
+                            timeout=5,
+                            check=False,
+                        )
+                    except Exception:
+                        pass
                 try:
-                    control_path.unlink()
+                    control_path.unlink(missing_ok=True)
                 except OSError:
                     pass
 
@@ -333,6 +346,8 @@ class SshTunnelManager:
                 "-M",
                 "-S",
                 str(control_path),
+                "-o",
+                "BatchMode=yes",
                 "-o",
                 "ControlPersist=10m",
                 "-o",
@@ -669,6 +684,69 @@ class SshTunnelManager:
             "written_ssh_config_path": written_path,
         }
 
+    def _reapply_tracked_local_forwards(
+        self,
+        endpoint: str,
+        control_path: Path,
+        *,
+        skip_local_ports: Optional[set[int]] = None,
+    ) -> list[int]:
+        """Re-apply tracked -L forwards onto a newly created/recycled ControlMaster; prune any that fail."""
+        ep = (endpoint or "").strip()
+        if not ep:
+            return []
+        skip = skip_local_ports or set()
+        with self._lock:
+            tracked = [
+                (lp, dict(item))
+                for lp, item in sorted((self._forwards.get(ep) or {}).items())
+                if lp not in skip
+            ]
+        if not tracked:
+            return []
+        ssh_bin = shutil.which("ssh")
+        failed_ports: list[int] = []
+        for lp, item in tracked:
+            rport = int(item.get("remote_port") or 0)
+            if not ssh_bin or rport <= 0:
+                failed_ports.append(lp)
+                continue
+            fwd_spec = f"127.0.0.1:{lp}:127.0.0.1:{rport}"
+            try:
+                proc = self._run_cmd(
+                    [ssh_bin, "-S", str(control_path), "-O", "forward", "-L", fwd_spec, SSH_TARGET_HOST],
+                    capture_output=True,
+                    text=True,
+                    timeout=15,
+                    check=False,
+                )
+                ok = proc.returncode == 0
+            except Exception:
+                ok = False
+            if ok:
+                with self._lock:
+                    cur = (self._forwards.get(ep) or {}).get(lp)
+                    if cur is not None:
+                        cur["control_path"] = str(control_path)
+            else:
+                failed_ports.append(lp)
+                logger.warning(
+                    "Failed re-applying -L forward 127.0.0.1:%d -> %s:%d after ControlMaster recycle; pruning stale record",
+                    lp,
+                    ep,
+                    rport,
+                )
+        if failed_ports:
+            with self._lock:
+                port_map = self._forwards.get(ep)
+                if port_map is not None:
+                    for lp in failed_ports:
+                        port_map.pop(lp, None)
+                    if not port_map:
+                        self._forwards.pop(ep, None)
+            self._save_forwards_state(upsert_endpoints={ep})
+        return failed_ports
+
     def start_forward(
         self,
         *,
@@ -693,15 +771,29 @@ class SshTunnelManager:
 
         with self._lock:
             existing = (self._forwards.get(s.endpoint) or {}).get(lport)
-            if existing and existing.get("remote_port") == rport:
-                cp = self._masters.get(s.endpoint) or build_control_socket_path(s.endpoint)
-                if self._is_master_alive(cp):
-                    return {"ok": True, "already_active": True, "forward": dict(existing), "forwards": self.list_forwards()}
+            prev_cp = self._masters.get(s.endpoint) or build_control_socket_path(s.endpoint)
+        master_was_alive = self._is_master_alive(prev_cp)
+        if not force and existing and existing.get("remote_port") == rport and master_was_alive:
+            return {"ok": True, "already_active": True, "forward": dict(existing), "forwards": self.list_forwards()}
 
-        if _is_local_port_in_use(lport):
+        if not (force and existing) and _is_local_port_in_use(lport):
             raise RuntimeError(f"本机端口 127.0.0.1:{lport} 已被占用，请指定其它 local_port")
 
         control_path, _priv = self._ensure_master(s, account=account, identity=identity, force=force)
+        if force or not master_was_alive:
+            self._reapply_tracked_local_forwards(
+                s.endpoint, control_path, skip_local_ports={lport}
+            )
+            if force and existing and _is_local_port_in_use(lport):
+                with self._lock:
+                    pm = self._forwards.get(s.endpoint)
+                    if pm is not None:
+                        pm.pop(lport, None)
+                        if not pm:
+                            self._forwards.pop(s.endpoint, None)
+                self._save_forwards_state(upsert_endpoints={s.endpoint})
+                raise RuntimeError(f"本机端口 127.0.0.1:{lport} 已被占用，请指定其它 local_port")
+
         fwd_spec = f"127.0.0.1:{lport}:127.0.0.1:{rport}"
         proc = self._run_cmd(
             [ssh_bin, "-S", str(control_path), "-O", "forward", "-L", fwd_spec, SSH_TARGET_HOST],
@@ -711,6 +803,14 @@ class SshTunnelManager:
             check=False,
         )
         if proc.returncode != 0:
+            if (force or not master_was_alive) and existing:
+                with self._lock:
+                    pm = self._forwards.get(s.endpoint)
+                    if pm is not None:
+                        pm.pop(lport, None)
+                        if not pm:
+                            self._forwards.pop(s.endpoint, None)
+                self._save_forwards_state(upsert_endpoints={s.endpoint})
             err = (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()
             raise RuntimeError(f"开启本地端口转发 {lport} -> {rport} 失败：{err[:240]}")
 
@@ -792,19 +892,20 @@ class SshTunnelManager:
         except Exception as exc:
             logger.debug("Skipping ssh_forwards.json write: %s", exc)
 
-    def _load_disk_forwards(
+    def _load_disk_forwards_checked(
         self, *, max_age_sec: float = MAX_SSH_FORWARDS_STATE_AGE_SEC
-    ) -> dict[str, list[dict[str, Any]]]:
+    ) -> tuple[dict[str, list[dict[str, Any]]], bool]:
+        """Return `(forwards_by_endpoint, authoritative)` where `authoritative` is True when file exists and parsed."""
         path = _ssh_forwards_state_path()
         if not path.is_file():
-            return {}
+            return {}, False
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
         except Exception:
-            return {}
+            return {}, False
         fwds = raw.get("forwards") if isinstance(raw, dict) else None
         if not isinstance(fwds, dict):
-            return {}
+            return {}, False
         now = time.time()
         out: dict[str, list[dict[str, Any]]] = {}
         for ep, items in fwds.items():
@@ -821,6 +922,12 @@ class SshTunnelManager:
                     kept.append(dict(item))
             if kept:
                 out[ep.strip()] = kept
+        return out, True
+
+    def _load_disk_forwards(
+        self, *, max_age_sec: float = MAX_SSH_FORWARDS_STATE_AGE_SEC
+    ) -> dict[str, list[dict[str, Any]]]:
+        out, _auth = self._load_disk_forwards_checked(max_age_sec=max_age_sec)
         return out
 
     def is_reverse_forward_alive(self, endpoint: str, remote_port: int) -> bool:
@@ -842,10 +949,30 @@ class SshTunnelManager:
         sync: bool = False,
         live_endpoints: Optional[set[str]] = None,
     ) -> dict[str, Any]:
-        """Restore persisted SSH local port forwards after reload/restart (zero-downtime if ControlMaster survived)."""
-        disk = self._load_disk_forwards()
+        """Restore persisted SSH local port forwards after reload/restart and prune forwards deleted by sibling."""
+        disk, authoritative = self._load_disk_forwards_checked()
+        pruned = 0
+        if authoritative:
+            disk_ports_by_ep = {
+                ep: {int(it["local_port"]): int(it["remote_port"]) for it in items}
+                for ep, items in disk.items()
+            }
+            with self._lock:
+                for ep in list(self._forwards.keys()):
+                    pm = self._forwards.get(ep) or {}
+                    disk_pm = disk_ports_by_ep.get(ep) or {}
+                    for lp in list(pm.keys()):
+                        cur_rport = int((pm.get(lp) or {}).get("remote_port") or 0)
+                        if lp not in disk_pm or disk_pm[lp] != cur_rport:
+                            pm.pop(lp, None)
+                            pruned += 1
+                    if not pm:
+                        self._forwards.pop(ep, None)
+                        if ep not in self._reverse_forwards:
+                            self._masters.pop(ep, None)
+
         if not disk:
-            return {"adopted": 0, "reestablished": 0, "pending": 0}
+            return {"adopted": 0, "reestablished": 0, "pending": 0, "pruned": pruned}
 
         adopted = 0
         to_reestablish: list[dict[str, Any]] = []
@@ -859,8 +986,14 @@ class SshTunnelManager:
                 lport = int(item["local_port"])
                 rport = int(item["remote_port"])
                 with self._lock:
-                    if (self._forwards.get(ep) or {}).get(lport):
-                        continue
+                    existing = (self._forwards.get(ep) or {}).get(lport)
+                    if existing and int(existing.get("remote_port") or 0) == rport:
+                        if master_alive:
+                            continue
+                        # ControlMaster died; clear stale in-memory record so reestablish can recover it.
+                        self._forwards.get(ep, {}).pop(lport, None)
+                        if not self._forwards.get(ep):
+                            self._forwards.pop(ep, None)
                 if master_alive and _is_local_port_in_use(lport):
                     # Existing ControlMaster survived reload — adopt seamlessly with zero downtime!
                     entry = dict(item)
@@ -907,6 +1040,7 @@ class SshTunnelManager:
             "adopted": adopted,
             "reestablished": len(reestablished),
             "pending": len(to_reestablish) if not sync else 0,
+            "pruned": pruned,
         }
 
     def heal_forwards(
@@ -923,29 +1057,44 @@ class SshTunnelManager:
     def prune_endpoints(
         self, active_endpoints: set[str], account_id: Optional[str] = None
     ) -> int:
-        """Remove persisted/in-memory forwards for endpoints confirmed no longer running."""
+        """Remove persisted/in-memory forwards and tear down ControlMasters for endpoints confirmed no longer running."""
         scope = (
             resolve_account_id(load_settings(), account_id, strict=False)
             or normalize_account_id(account_id)
         ) if account_id else ""
         removed_eps: list[str] = []
+        removed_cps: list[Path] = []
         state_path = _ssh_forwards_state_path()
         with file_lock(_ssh_forwards_lock_path()):
             disk = self._load_disk_forwards()
             with self._lock:
-                all_eps = set(self._forwards.keys()) | set(disk.keys())
+                all_eps = (
+                    set(self._forwards.keys())
+                    | set(self._reverse_forwards.keys())
+                    | set(self._masters.keys())
+                    | set(disk.keys())
+                )
                 for ep in all_eps:
                     if ep in active_endpoints:
                         continue
                     entries = list((self._forwards.get(ep) or {}).values()) or disk.get(ep) or []
                     if scope:
+                        if not entries:
+                            continue
                         accts = {normalize_account_id(it.get("account_id")) for it in entries}
                         if scope not in accts:
                             continue
                     self._forwards.pop(ep, None)
                     self._reverse_forwards.pop(ep, None)
-                    self._masters.pop(ep, None)
+                    cp = self._masters.pop(ep, None)
+                    if cp is None:
+                        entry_cp = next(
+                            (it.get("control_path") for it in entries if it.get("control_path")),
+                            None,
+                        )
+                        cp = Path(entry_cp) if entry_cp else build_control_socket_path(ep)
                     removed_eps.append(ep)
+                    removed_cps.append(cp)
             if removed_eps:
                 disk_changed = False
                 for ep in removed_eps:
@@ -961,7 +1110,32 @@ class SshTunnelManager:
                         )
                     except Exception as exc:
                         logger.debug("Skipping ssh_forwards.json prune write: %s", exc)
+        # Release ControlMaster processes and local -L ports immediately outside locks.
+        ssh_bin = shutil.which("ssh")
+        for cp in removed_cps:
+            if ssh_bin and cp.exists():
+                try:
+                    self._run_cmd(
+                        [ssh_bin, "-S", str(cp), "-O", "exit", SSH_TARGET_HOST],
+                        capture_output=True,
+                        text=True,
+                        timeout=5,
+                        check=False,
+                    )
+                except Exception:
+                    pass
+            try:
+                cp.unlink(missing_ok=True)
+            except OSError:
+                pass
         return len(removed_eps)
+
+    def yield_to_primary(self) -> None:
+        """Yield ownership back to primary MCP Server: clear in-memory state without killing ControlMasters or writing disk."""
+        with self._lock:
+            self._forwards.clear()
+            self._reverse_forwards.clear()
+            self._masters.clear()
 
     def shutdown(self, *, preserve_masters: bool = True) -> None:
         """Graceful MCP exit / hot-reload: preserve OpenSSH ControlMasters & ssh_forwards.json by default."""
@@ -1043,9 +1217,14 @@ class SshTunnelManager:
             raise ValueError("端口号必须在 1~65535 之间")
 
         ssh_bin = self._require_ssh_binary()
+        with self._lock:
+            prev_cp = self._masters.get(session_state.endpoint) or build_control_socket_path(session_state.endpoint)
+        master_was_alive = self._is_master_alive(prev_cp)
         control_path, _priv = self._ensure_master(
             session_state, account=account, identity=identity, force=force
         )
+        if force or not master_was_alive:
+            self._reapply_tracked_local_forwards(session_state.endpoint, control_path)
         with self._lock:
             existing = (self._reverse_forwards.get(session_state.endpoint) or {}).get(rport)
         if existing:
@@ -1089,6 +1268,7 @@ class SshTunnelManager:
             control_path, _priv = self._ensure_master(
                 session_state, account=account, identity=identity, force=True
             )
+            self._reapply_tracked_local_forwards(session_state.endpoint, control_path)
             proc = self._run_cmd(
                 [ssh_bin, "-S", str(control_path), "-O", "forward", "-R", rev_spec, SSH_TARGET_HOST],
                 capture_output=True,

@@ -74,30 +74,56 @@
     }
   }
 
-  // Extract visible human text recursively across Shadow DOM while ignoring <style>/<script>/<template>
+  // Extract visible human text recursively across Shadow DOM & <slot> projections
+  // while ignoring <style>/<script>/<template> and avoiding duplicate slotted nodes.
   function getDeepText(node) {
-    if (!node) return "";
-    if (node.nodeType === Node.TEXT_NODE) {
-      return node.nodeValue || "";
-    }
-    if (node.nodeType === Node.ELEMENT_NODE) {
-      const tag = node.tagName.toUpperCase();
-      if (tag === "STYLE" || tag === "SCRIPT" || tag === "TEMPLATE" || tag === "NOSCRIPT") {
-        return "";
+    const seen = new Set();
+    const walk = (n) => {
+      if (!n || seen.has(n)) return "";
+      seen.add(n);
+      if (n.nodeType === Node.TEXT_NODE) {
+        return n.nodeValue || "";
       }
-      try {
-        const st = window.getComputedStyle(node);
-        if (st.display === "none" || st.visibility === "hidden") return "";
-      } catch {}
-    }
-    const parts = [];
-    if (node.shadowRoot) {
-      parts.push(getDeepText(node.shadowRoot));
-    }
-    for (const child of node.childNodes || []) {
-      parts.push(getDeepText(child));
-    }
-    return parts.join(" ").replace(/\s+/g, " ").trim();
+      if (n.nodeType === Node.ELEMENT_NODE) {
+        const tag = String(n.tagName || "").toUpperCase();
+        if (tag === "STYLE" || tag === "SCRIPT" || tag === "TEMPLATE" || tag === "NOSCRIPT") {
+          return "";
+        }
+        try {
+          const st = window.getComputedStyle(n);
+          if (st.display === "none" || st.visibility === "hidden") return "";
+        } catch {}
+      }
+      const parts = [];
+      if (n.shadowRoot) {
+        parts.push(walk(n.shadowRoot));
+      }
+      if (
+        n.nodeType === Node.ELEMENT_NODE &&
+        (String(n.tagName || "").toUpperCase() === "SLOT" || typeof n.assignedNodes === "function") &&
+        typeof n.assignedNodes === "function"
+      ) {
+        let assigned = [];
+        try {
+          assigned = n.assignedNodes({ flatten: true }) || [];
+        } catch {
+          try {
+            assigned = n.assignedNodes() || [];
+          } catch {}
+        }
+        if (assigned.length > 0) {
+          for (const a of assigned) {
+            parts.push(walk(a));
+          }
+          return parts.join(" ");
+        }
+      }
+      for (const child of n.childNodes || []) {
+        parts.push(walk(child));
+      }
+      return parts.join(" ");
+    };
+    return walk(node).replace(/\s+/g, " ").trim();
   }
 
   function getOpenDialogs() {
@@ -252,7 +278,10 @@
 
   function dismissInformationalDialog(dlg) {
     if (!dlg) return false;
-    const buttons = queryAllDeep("button, md-text-button, md-filled-button, mwc-button", dlg);
+    const buttons = queryAllDeep(
+      "button, md-text-button, md-filled-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+      dlg
+    );
     for (const btn of buttons) {
       if (!isVisible(btn)) continue;
       const t = getDeepText(btn).trim().toLowerCase();
@@ -672,7 +701,10 @@
       }
     }
 
-    const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+    const buttons = queryAllDeep(
+      "button, md-filled-button, md-text-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+      dlg
+    );
     for (const btn of buttons) {
       if (!isVisible(btn)) continue;
       const txt = getDeepText(btn).trim().toLowerCase();
@@ -740,7 +772,10 @@
         txt.includes("終止您目前的工作階段") ||
         txt.includes("change runtime type");
       if (!isChangeConfirm) continue;
-      const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+      const buttons = queryAllDeep(
+        "button, md-filled-button, md-text-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+        dlg
+      );
       for (const btn of buttons) {
         if (!isVisible(btn)) continue;
         const bt = getDeepText(btn).trim().toLowerCase();
@@ -864,7 +899,10 @@
         txt.includes("确定要") ||
         txt.includes("確定要");
       if (!isDisconnectConfirm) continue;
-      const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+      const buttons = queryAllDeep(
+        "button, md-filled-button, md-text-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+        dlg
+      );
       for (const btn of buttons) {
         if (!isVisible(btn)) continue;
         const bt = getDeepText(btn).trim().toLowerCase();
@@ -1034,7 +1072,7 @@
   function findTerminateButtonsInDialog(dlg) {
     if (!dlg) return [];
     const raw = queryAllDeep(
-      'button, md-text-button, md-filled-button, md-outlined-button, mwc-button, colab-toolbar-button, [role="button"]',
+      'button, md-text-button, md-filled-button, md-outlined-button, md-filled-tonal-button, mwc-button, colab-toolbar-button, [role="button"]',
       dlg
     ).filter((el) => isVisible(el));
     const leaf = raw.filter(
@@ -1187,7 +1225,10 @@
         txt.includes("确定") ||
         txt.includes("確定")
       ) {
-        const buttons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", dlg);
+        const buttons = queryAllDeep(
+          "button, md-filled-button, md-text-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+          dlg
+        );
         for (const btn of buttons) {
           if (!isVisible(btn)) continue;
           const bt = getDeepText(btn).trim().toLowerCase();
@@ -1204,7 +1245,10 @@
 
   async function closeManageSessionsDialog(dlg) {
     if (!dlg) return;
-    const buttons = queryAllDeep("button, md-text-button, md-filled-button, md-icon-button, mwc-button", dlg);
+    const buttons = queryAllDeep(
+      "button, md-text-button, md-filled-button, md-outlined-button, md-filled-tonal-button, md-icon-button, mwc-button",
+      dlg
+    );
     for (const btn of buttons) {
       if (!isVisible(btn)) continue;
       const meta = getControlMeta(btn);
@@ -1295,7 +1339,10 @@
     let skippedProtected = [];
     let openedManage = false;
 
-    const dlgButtons = queryAllDeep("button, md-filled-button, md-text-button, mwc-button", tooManyDlg.dialog);
+    const dlgButtons = queryAllDeep(
+      "button, md-filled-button, md-text-button, md-outlined-button, md-filled-tonal-button, mwc-button",
+      tooManyDlg.dialog
+    );
     for (const btn of dlgButtons) {
       if (!isVisible(btn)) continue;
       const bt = getDeepText(btn).trim().toLowerCase();
@@ -1414,7 +1461,9 @@
     };
   }
 
-  async function runAttempt(targetHw, highMem, allowedTargets, backendHints) {
+  let _sniperAllocatedInTab = false;
+
+  async function runAttempt(targetHw, highMem, allowedTargets, backendHints, options = {}) {
     // 1. Strict Human Safety Gate first (NEVER touch login/CAPTCHA)
     const gate = detectHumanGate();
     if (gate) return { status: "paused_human", ...gate };
@@ -1504,6 +1553,10 @@
     const bh = resolveBackendHwHint(backendHints, targetHw, allowedTargets);
 
     // Detect silent downgrade from toast, toolbar tooltip/text, OR backend active hardware telemetry
+    const opts = options && typeof options === "object" ? options : {};
+    const allowPreexistingDelete = Boolean(
+      opts.allowPreexistingDelete || opts.sniperOwnedTab || _sniperAllocatedInTab
+    );
     const connHintNorm = normalizeHwName(conn.gpuHint || "");
     const observedDowngradeHw =
       (downgradeToast && downgradeToast.hardware) ||
@@ -1513,14 +1566,29 @@
         ? connHintNorm
         : "") ||
       (conn.connected ? bh.downgradedHw : "");
+    const hasDowngradeToast = Boolean(
+      downgradeToast && (!observedDowngradeHw || !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))
+    );
+    const hasNonTargetConnected = Boolean(
+      conn.connected &&
+        observedDowngradeHw &&
+        !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets)
+    );
     const isUnwantedDowngrade = Boolean(
-      (downgradeToast && (!observedDowngradeHw || !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))) ||
-        (conn.connected &&
-          observedDowngradeHw &&
-          !isHardwareAllowed(observedDowngradeHw, targetHw, allowedTargets))
+      hasDowngradeToast || (hasNonTargetConnected && allowPreexistingDelete)
     );
     if (isUnwantedDowngrade) {
       return await handleUnwantedDowngrade(targetHw, observedDowngradeHw, downgradeToast, withPrev);
+    }
+
+    // P0-3 SAFETY GUARD: Never disconnect/delete a pre-existing user working tab (CPU/T4/L4) on first arrival
+    // when neither an explicit downgrade toast nor sniper-owned/initiated allocation is present.
+    if (hasNonTargetConnected && !allowPreexistingDelete) {
+      return withPrev({
+        status: "foreign_busy_tab",
+        hardware: observedDowngradeHw,
+        message: `检测到当前标签页正在运行 ${observedDowngradeHw}（非抢卡专用页，已保护未断开），请改用专用抢卡标签页`,
+      });
     }
 
     // CRITICAL ANTI-MISCLICK GUARD:
@@ -1534,7 +1602,7 @@
           message: `后端已核验网页端连上目标规格 ${bh.matchedAllowed}`,
         });
       }
-      if (bh.emptyOnBackend) {
+      if (bh.emptyOnBackend && allowPreexistingDelete) {
         // Backend already released the downgraded GPU via API, leaving stale connected meters on this tab -> disconnect cleanly
         return await handleUnwantedDowngrade(targetHw, "已释放降级卡", downgradeToast, withPrev);
       }
@@ -1568,6 +1636,7 @@
       }
       return withPrev({ status: "retry", message: sel.reason });
     }
+    _sniperAllocatedInTab = true;
 
     // 6. Re-check Human Gate and Too Many Sessions before clicking Connect
     const gate2 = detectHumanGate();
@@ -1702,22 +1771,21 @@
     }
   }
 
-  function _emitPassiveUsageEvent(event, hardware, isCpu) {
+  function _emitPassiveUsageEvent(event, hardware, isCpu, extra = null) {
     try {
-      chrome.runtime.sendMessage(
-        {
-          type: "COLABHUB_USAGE_EVENT",
-          event,
-          hardware: hardware || (isCpu ? "CPU" : "GPU"),
-          is_cpu: Boolean(isCpu),
-          title: _readNotebookTitle(),
-          tab_url: String(location.href || ""),
-          ts: Date.now(),
-        },
-        () => {
-          void chrome.runtime.lastError;
-        }
-      );
+      const payload = {
+        type: "COLABHUB_USAGE_EVENT",
+        event,
+        hardware: hardware || (isCpu ? "CPU" : "GPU"),
+        is_cpu: Boolean(isCpu),
+        title: _readNotebookTitle(),
+        tab_url: String(location.href || ""),
+        ts: Date.now(),
+        ...(extra && typeof extra === "object" ? extra : {}),
+      };
+      chrome.runtime.sendMessage(payload, () => {
+        void chrome.runtime.lastError;
+      });
     } catch {}
   }
 
@@ -1740,9 +1808,12 @@
         _lastPassiveHw = "";
         _emitPassiveUsageEvent("disconnected", prevHw, prevHw === "CPU");
       } else if (connected && _lastPassiveConnected && hw && _lastPassiveHw && hw !== _lastPassiveHw) {
-        // Hardware changed in-place (e.g. generic GPU label resolved to L4/G4, or runtime switched)
+        // Hardware changed in-place (e.g. generic GPU/TPU label resolved to H100/L4/A100, or runtime switched)
         if (_lastPassiveHw === "GPU" || _lastPassiveHw === "TPU") {
           _lastPassiveHw = hw;
+          if (hw !== "GPU" && hw !== "TPU") {
+            _emitPassiveUsageEvent("hardware_update", hw, conn.isCpu);
+          }
         } else {
           const prevHw = _lastPassiveHw;
           _lastPassiveHw = hw;
@@ -1767,7 +1838,9 @@
           const prevHw = _lastPassiveHw;
           _lastPassiveConnected = false;
           _lastPassiveHw = "";
-          _emitPassiveUsageEvent("tab_closed", prevHw, prevHw === "CPU");
+          _emitPassiveUsageEvent("tab_closed", prevHw, prevHw === "CPU", {
+            reason: "pagehide_reload",
+          });
         }
       });
     }
@@ -1783,7 +1856,10 @@
       return false;
     }
     if (msg && msg.type === "COLABHUB_RUN_ATTEMPT") {
-      runAttempt(msg.target, Boolean(msg.highMem), msg.allowedTargets, msg.backendHints)
+      runAttempt(msg.target, Boolean(msg.highMem), msg.allowedTargets, msg.backendHints, {
+        sniperOwnedTab: Boolean(msg.sniperOwnedTab),
+        allowPreexistingDelete: Boolean(msg.allowPreexistingDelete),
+      })
         .then((res) => sendResponse(res))
         .catch((err) => sendResponse({ status: "error", message: err?.message || String(err) }));
       return true;

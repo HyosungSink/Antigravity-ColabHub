@@ -187,7 +187,10 @@ def _inspect_offline_work_state() -> dict[str, Any]:
         "ssh_forwards_count": ssh_forwards_count,
         "running_jobs_count": running_jobs_count,
         "has_offline_work": bool(
-            sniper_running or drive_mounts_count > 0 or running_jobs_count > 0
+            sniper_running
+            or drive_mounts_count > 0
+            or ssh_forwards_count > 0
+            or running_jobs_count > 0
         ),
     }
 
@@ -707,7 +710,7 @@ def _run_daemon_loop(
                                 fetched = fetch_jupyter_telemetry(rpi.url, rpi.token, timeout=3.0)
                                 telem.update(fetched)
                         live_specs = parse_colab_resources_to_specs(telem.get("resources") or {})
-                        cached_sp = engine.get_cached_specs(a.endpoint, account_id=account_id)
+                        cached_sp = eng.get_cached_specs(a.endpoint, account_id=account_id)
                         if cached_sp or live_specs:
                             specs = dict(cached_sp or {})
                             for sk, sv in live_specs.items():
@@ -779,7 +782,7 @@ def _run_daemon_loop(
                                 balance_val=bal_val,
                             )
                 except Exception as exc:
-                    logger.debug("Daemon cost-breaker hook skipped for %s: %s", account_id, exc)
+                    logger.warning("Daemon cost-breaker hook failed for %s: %s", account_id, exc)
 
             keepalive_mgr.set_cost_breaker_hook(_hook)
 
@@ -799,34 +802,33 @@ def _run_daemon_loop(
             if not dry_run:
                 try:
                     if not mcp_alive:
-                        # Antigravity is closed: daemon seamlessly takes over active offline workflows
-                        # Wait a brief grace window before taking over Sniper so ~1s MCP hot-reloads never cause double-firing
+                        # Antigravity is closed: daemon seamlessly takes over active offline workflows.
+                        # Wait a brief grace window before taking over Sniper, DriveFS, or SSH so ~1s MCP
+                        # hot-reloads never cause double-firing or ControlMaster -R/-L tunnel collisions.
                         offline_elapsed = (
                             (time.monotonic() - mcp_offline_since_mono)
                             if mcp_offline_since_mono is not None
                             else 0.0
                         )
-                        if sniper_mgr is not None:
-                            sniper_st = sniper_mgr.get_status()
-                            if (
-                                offline_state["sniper_running"]
-                                and not sniper_st.get("running")
-                                and offline_elapsed >= DAEMON_SNIPER_TAKEOVER_GRACE_SEC
-                            ):
-                                sniper_mgr.restore_from_disk()
-                        if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
-                            drive_mgr.refresh_expiring_shims(include_dfs_ssh=True, reload_from_disk=True)
-                        if ssh_mgr is not None and offline_state["ssh_forwards_count"] > 0:
-                            if observed_live_eps_by_acct:
-                                for obs_aid, obs_eps in list(observed_live_eps_by_acct.items()):
-                                    ssh_mgr.prune_endpoints(obs_eps, account_id=obs_aid)
-                            ssh_mgr.restore_from_disk(reestablish=True, sync=True)
+                        if offline_elapsed >= DAEMON_SNIPER_TAKEOVER_GRACE_SEC:
+                            if sniper_mgr is not None:
+                                sniper_st = sniper_mgr.get_status()
+                                if offline_state["sniper_running"] and not sniper_st.get("running"):
+                                    sniper_mgr.restore_from_disk()
+                            if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
+                                drive_mgr.refresh_expiring_shims(
+                                    include_dfs_ssh=True, reload_from_disk=True
+                                )
+                            if ssh_mgr is not None and offline_state["ssh_forwards_count"] > 0:
+                                ssh_mgr.restore_from_disk(reestablish=True, sync=True)
                     else:
-                        # Antigravity MCP Server is online: yield sniper & dfs_ssh ownership back cleanly
+                        # Antigravity MCP Server is online: yield sniper, dfs_ssh & SSH ownership back cleanly
                         if sniper_mgr is not None and sniper_mgr.get_status().get("running"):
                             sniper_mgr.yield_to_primary()
                         if drive_mgr is not None:
                             drive_mgr.teardown_local_tunnels_only()
+                        if ssh_mgr is not None and hasattr(ssh_mgr, "yield_to_primary"):
+                            ssh_mgr.yield_to_primary()
                 except Exception as handoff_exc:
                     logger.debug("Daemon offline handoff step warning: %s", handoff_exc)
 
@@ -898,11 +900,15 @@ def _run_daemon_loop(
                 if dry_run
                 else _compute_daemon_sleep_seconds(wd_mgr, interval_sec)
             )
+            pending_takeover_work = bool(
+                (offline_state["sniper_running"] and not sniper_taking_over)
+                or offline_state["drive_mounts_count"] > 0
+                or offline_state["ssh_forwards_count"] > 0
+            )
             if (
                 not dry_run
                 and not mcp_alive
-                and offline_state["sniper_running"]
-                and not sniper_taking_over
+                and pending_takeover_work
                 and mcp_offline_since_mono is not None
             ):
                 grace_rem = DAEMON_SNIPER_TAKEOVER_GRACE_SEC - (
@@ -911,12 +917,25 @@ def _run_daemon_loop(
                 if grace_rem > 0:
                     next_sleep = min(next_sleep, grace_rem + 0.15)
             sleep_until = time.monotonic() + next_sleep
+            last_disk_poll_mono = time.monotonic()
             while not stop_requested["flag"] and time.monotonic() < sleep_until:
-                # Wake promptly if MCP Server state flips while offline work is queued
-                if not dry_run and offline_state["has_offline_work"]:
-                    cur_mcp = is_mcp_server_alive()
-                    if cur_mcp != mcp_alive:
-                        break
+                # Wake promptly if MCP Server state flips or newly queued offline work appears on disk
+                if not dry_run:
+                    now_loop = time.monotonic()
+                    due_periodic = (now_loop - last_disk_poll_mono) >= 2.0
+                    if offline_state["has_offline_work"] or due_periodic:
+                        cur_mcp = is_mcp_server_alive()
+                        if cur_mcp != mcp_alive:
+                            break
+                    if due_periodic:
+                        last_disk_poll_mono = now_loop
+                        if not offline_state["sniper_running"] or not offline_state["has_offline_work"]:
+                            cur_offline = _inspect_offline_work_state()
+                            if (
+                                (not offline_state["has_offline_work"] and cur_offline["has_offline_work"])
+                                or (not offline_state["sniper_running"] and cur_offline["sniper_running"])
+                            ):
+                                break
                 time.sleep(min(0.5, max(0.05, sleep_until - time.monotonic())))
     except Exception as exc:
         last_error = str(exc)[:200]

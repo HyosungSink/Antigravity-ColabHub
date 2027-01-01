@@ -901,7 +901,6 @@ export interface AppState {
   secretNoteDraft: string;
   secretsBusy: boolean;
   daemonBusy: boolean;
-  showLedgerHistory: boolean;
   ledgerHistoryHw: string;
   ledgerHistoryAccount: string;
   ledgerHistoryReason: string;

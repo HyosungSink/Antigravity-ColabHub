@@ -397,16 +397,24 @@ def get_account_settings(
 def get_mutable_account_bucket(
     settings: dict[str, Any], account_id: Optional[str] = None
 ) -> dict[str, Any]:
-    """Return the mutable dict for writing account-scoped fields (creates bucket if accounts exist)."""
+    """Return the mutable dict for writing account-scoped fields without creating phantom accounts."""
     raw = (account_id or "").strip()
     accounts = settings.get("accounts")
-    if isinstance(accounts, dict) and accounts:
-        aid = resolve_account_id(settings, raw, strict=False) if raw else get_active_account_id(settings)
-        if aid and isinstance(accounts.get(aid), dict):
-            return accounts[aid]
-    aid = normalize_account_id(account_id) or get_active_account_id(settings)
-    if aid:
-        return ensure_account_entry(settings, aid)
+    if isinstance(accounts, dict):
+        if accounts:
+            aid = resolve_account_id(settings, raw, strict=False) if raw else get_active_account_id(settings)
+            if aid and isinstance(accounts.get(aid), dict):
+                return accounts[aid]
+            if raw:
+                # Explicit account_id does not exist (e.g. recently signed out): return a detached
+                # scratch dict so background probes never resurrect a phantom account entry.
+                return {}
+        elif raw:
+            # Accounts registry exists but is empty (all accounts signed out): never resurrect.
+            return {}
+        return settings
+    if raw and settings.get("legacy_account_migrated"):
+        return {}
     return settings
 
 
@@ -600,12 +608,16 @@ def record_runtime_name(
     try:
         def _mut(s: dict[str, Any]) -> None:
             accounts = s.get("accounts")
-            if isinstance(accounts, dict) and accounts:
+            if isinstance(accounts, dict):
+                if not accounts:
+                    return
                 resolved = resolve_account_id(s, (account_id or "").strip(), strict=False)
                 if not resolved or not isinstance(accounts.get(resolved), dict):
                     return
                 bucket = accounts[resolved]
             else:
+                if s.get("legacy_account_migrated") and (account_id or "").strip():
+                    return
                 bucket = get_mutable_account_bucket(s, account_id)
             rmap = dict(bucket.get("runtime_names_map") or {})
             if rmap.get(ep) == rn:

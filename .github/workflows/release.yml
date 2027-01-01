@@ -29,6 +29,8 @@ jobs:
           npm ci
           npm run build
           cd ..
+          git diff --exit-code ui/dist/dashboard.html
+          node --check ui/build.mjs
           node --check extension/background.js
           node --check extension/content.js
           node --check extension/popup.js

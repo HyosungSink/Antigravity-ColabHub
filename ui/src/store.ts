@@ -58,7 +58,6 @@ export const state: AppState = {
   secretNoteDraft: "",
   secretsBusy: false,
   daemonBusy: false,
-  showLedgerHistory: false,
   ledgerHistoryHw: "",
   ledgerHistoryAccount: "",
   ledgerHistoryReason: "",

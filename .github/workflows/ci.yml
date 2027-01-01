@@ -32,11 +32,27 @@ jobs:
           npm run build
           cd ..
           git diff --exit-code ui/dist/dashboard.html
-      - name: Verify extension JS syntax
+      - name: Verify build & extension JS syntax
         run: |
+          node --check ui/build.mjs
           node --check extension/background.js
           node --check extension/content.js
           node --check extension/popup.js
           node --check extension/pair.js
       - name: Dry-run release packaging
         run: python3 scripts/package_release.py --dry-run
+
+  build-docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: docs/package-lock.json
+      - name: Build VitePress docs
+        working-directory: docs
+        run: |
+          npm ci
+          npm run docs:build

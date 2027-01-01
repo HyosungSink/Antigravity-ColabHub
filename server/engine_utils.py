@@ -344,7 +344,19 @@ def execute_no_history(
         elif mtype == "error":
             outputs.append({"output_type": "error", "ename": content.get("ename", "Error"), "evalue": content.get("evalue", ""), "traceback": content.get("traceback", [])})
         elif mtype == "status" and content.get("execution_state") == "idle":
-            _next_msg(ws_client.get_shell_msg, "reply")
+            reply = _next_msg(ws_client.get_shell_msg, "reply")
+            reply_content = reply.get("content") or {}
+            if reply_content.get("status") == "error" and not any(
+                o.get("output_type") == "error" for o in outputs
+            ):
+                outputs.append(
+                    {
+                        "output_type": "error",
+                        "ename": reply_content.get("ename", "Error"),
+                        "evalue": reply_content.get("evalue", ""),
+                        "traceback": reply_content.get("traceback", []),
+                    }
+                )
             return outputs
 
 

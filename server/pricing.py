@@ -303,10 +303,24 @@ def build_merged_catalog(
             if supports_hm:
                 rate_hm = float(obs_hm["rate"])
                 rate_hm_src = "live"
+                obs_at = obs_hm.get("observed_at") or obs_at
             else:
-                rate_std = float(obs_hm["rate"])
-                rate_std_src = "live"
-            obs_at = obs_hm.get("observed_at") or obs_at
+                use_hm_for_std = False
+                if not (isinstance(obs_std, dict) and obs_std.get("rate") is not None):
+                    use_hm_for_std = True
+                else:
+                    hm_ts_raw = str(obs_hm.get("observed_at") or "")
+                    std_ts_raw = str(obs_std.get("observed_at") or "")
+                    hm_dt = parse_iso_timestamp(hm_ts_raw) if hm_ts_raw else None
+                    std_dt = parse_iso_timestamp(std_ts_raw) if std_ts_raw else None
+                    if hm_dt is not None and std_dt is not None:
+                        use_hm_for_std = hm_dt > std_dt
+                    elif hm_ts_raw > std_ts_raw:
+                        use_hm_for_std = True
+                if use_hm_for_std:
+                    rate_std = float(obs_hm["rate"])
+                    rate_std_src = "live"
+                    obs_at = obs_hm.get("observed_at") or obs_at
 
         # Prevent uncalibrated High-RAM reference rates from inverting below a higher live Standard rate
         if (

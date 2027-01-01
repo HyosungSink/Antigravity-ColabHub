@@ -6,6 +6,7 @@ import hashlib
 import json
 import logging
 import os
+import posixpath
 import re
 import shutil
 import stat
@@ -18,7 +19,7 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
-from urllib.parse import quote, urljoin, urlparse
+from urllib.parse import quote, unquote, urljoin, urlparse
 
 from auth_adapter import create_proxied_session
 from settings import (
@@ -125,8 +126,14 @@ def is_trusted_url(raw_url: str, repo_slug: Optional[tuple[str, str]] = None) ->
         if host not in TRUSTED_HOSTS:
             return False
         if repo_slug and host == "github.com":
+            raw_path = unquote(u.path or "")
+            if "\\" in raw_path:
+                return False
+            norm_path = posixpath.normpath(raw_path or "/")
+            if raw_path.endswith("/") and not norm_path.endswith("/"):
+                norm_path += "/"
             prefix = f"/{repo_slug[0]}/{repo_slug[1]}/".lower()
-            return (u.path or "").lower().startswith(prefix)
+            return norm_path.lower().startswith(prefix)
         return True
     except ValueError:
         return False
@@ -776,27 +783,55 @@ def install_update(
                     src_dir: Path, dst_dir: Path, *, rel_prefix: Path = Path(".")
                 ) -> None:
                     """Copy src_dir into dst_dir and prune stale files absent from src_dir while preserving user data."""
+                    if dst_dir.is_symlink() or (dst_dir.exists() and not dst_dir.is_dir()):
+                        dst_dir.unlink()
                     dst_dir.mkdir(parents=True, exist_ok=True)
                     expected_files: set[Path] = set()
                     expected_dirs: set[Path] = set()
 
                     for dirpath, dirnames, filenames in os.walk(src_dir, followlinks=False):
                         rel_root = Path(dirpath).relative_to(src_dir)
-                        dirnames[:] = [d for d in dirnames if not _is_preserved_name(d)]
+                        kept_dirs: list[str] = []
                         for d in dirnames:
+                            if _is_preserved_name(d):
+                                continue
+                            src_d = Path(dirpath) / d
                             rel_d = rel_root / d
+                            target_d = dst_dir / rel_d
+                            if src_d.is_symlink():
+                                # Symlinked directory (e.g. during rollback of backed-up symlinks)
+                                expected_files.add(rel_d)
+                                target_d.parent.mkdir(parents=True, exist_ok=True)
+                                if target_d.is_symlink():
+                                    target_d.unlink()
+                                elif target_d.is_dir():
+                                    shutil.rmtree(target_d)
+                                elif target_d.exists():
+                                    target_d.unlink()
+                                os.symlink(os.readlink(src_d), target_d)
+                                continue
+                            kept_dirs.append(d)
                             expected_dirs.add(rel_d)
-                            (dst_dir / rel_d).mkdir(parents=True, exist_ok=True)
+                            if target_d.is_symlink() or (target_d.exists() and not target_d.is_dir()):
+                                target_d.unlink()
+                            target_d.mkdir(parents=True, exist_ok=True)
+                        dirnames[:] = kept_dirs
                         for fn in filenames:
                             if _is_preserved_name(fn):
                                 continue
+                            src_f = Path(dirpath) / fn
                             rel_f = rel_root / fn
                             expected_files.add(rel_f)
                             target_f = dst_dir / rel_f
                             target_f.parent.mkdir(parents=True, exist_ok=True)
-                            if target_f.is_dir() and not target_f.is_symlink():
+                            if target_f.is_symlink():
+                                target_f.unlink()
+                            elif target_f.is_dir():
                                 shutil.rmtree(target_f)
-                            shutil.copy2(Path(dirpath) / fn, target_f)
+                            if src_f.is_symlink():
+                                os.symlink(os.readlink(src_f), target_f)
+                            else:
+                                shutil.copy2(src_f, target_f)
 
                     for dirpath, dirnames, filenames in os.walk(dst_dir, topdown=False, followlinks=False):
                         rel_root = Path(dirpath).relative_to(dst_dir)
@@ -848,10 +883,13 @@ def install_update(
                         src = extracted_root / rel_target
                         dst = plugin_root / rel_target
                         bak = backup_dir / rel_target
-                        if dst.exists():
+                        if dst.exists() or dst.is_symlink():
                             bak.parent.mkdir(parents=True, exist_ok=True)
-                            if dst.is_dir():
-                                shutil.copytree(dst, bak, ignore=ignore_fn)
+                            if dst.is_symlink():
+                                os.symlink(os.readlink(dst), bak)
+                                backed_up.append((rel_target, True, False))
+                            elif dst.is_dir():
+                                shutil.copytree(dst, bak, ignore=ignore_fn, symlinks=True)
                                 backed_up.append((rel_target, True, True))
                             else:
                                 shutil.copy2(dst, bak)
@@ -860,46 +898,37 @@ def install_update(
                             backed_up.append((rel_target, False, src.is_dir()))
 
                         if src.is_dir():
+                            if dst.is_symlink() or (dst.exists() and not dst.is_dir()):
+                                dst.unlink()
                             _sync_dir_contents(src, dst, rel_prefix=rel_target)
                         else:
                             dst.parent.mkdir(parents=True, exist_ok=True)
+                            if dst.is_symlink():
+                                dst.unlink()
+                            elif dst.is_dir():
+                                shutil.rmtree(dst)
                             shutil.copy2(src, dst)
-                except Exception:
-                    # Roll back partial update cleanly, pruning any newly added files too.
-                    for rel_target, existed, was_dir in reversed(backed_up):
-                        dst = plugin_root / rel_target
-                        bak = backup_dir / rel_target
-                        try:
-                            if not existed:
-                                if dst.is_dir():
-                                    shutil.rmtree(dst, ignore_errors=True)
-                                elif dst.exists():
-                                    dst.unlink(missing_ok=True)
-                            elif was_dir and bak.is_dir():
-                                _sync_dir_contents(bak, dst, rel_prefix=rel_target)
-                            elif bak.is_file():
-                                dst.parent.mkdir(parents=True, exist_ok=True)
-                                shutil.copy2(bak, dst)
-                        except Exception:
-                            pass
-                    raise
 
-                next_pyproject = (
-                    (plugin_root / "server" / "pyproject.toml").read_bytes()
-                    if (plugin_root / "server" / "pyproject.toml").is_file()
-                    else b""
-                )
-                next_uvlock = (
-                    (plugin_root / "server" / "uv.lock").read_bytes()
-                    if (plugin_root / "server" / "uv.lock").is_file()
-                    else b""
-                )
-                if run_uv_sync and (next_pyproject != prev_pyproject or next_uvlock != prev_uvlock) and shutil.which("uv"):
-                    try:
+                    next_pyproject = (
+                        (plugin_root / "server" / "pyproject.toml").read_bytes()
+                        if (plugin_root / "server" / "pyproject.toml").is_file()
+                        else b""
+                    )
+                    next_uvlock = (
+                        (plugin_root / "server" / "uv.lock").read_bytes()
+                        if (plugin_root / "server" / "uv.lock").is_file()
+                        else b""
+                    )
+                    if run_uv_sync and (next_pyproject != prev_pyproject or next_uvlock != prev_uvlock):
+                        uv_bin = shutil.which("uv")
+                        if not uv_bin:
+                            raise RuntimeError(
+                                "依赖文件（pyproject.toml / uv.lock）已更新，但未找到 uv 命令，已自动回滚以防止热重载崩溃"
+                            )
                         uv_cmd = (
-                            ["uv", "--directory", str(plugin_root / "server"), "sync", "--frozen"]
+                            [uv_bin, "--directory", str(plugin_root / "server"), "sync", "--frozen"]
                             if next_uvlock
-                            else ["uv", "--directory", str(plugin_root / "server"), "sync"]
+                            else [uv_bin, "--directory", str(plugin_root / "server"), "sync"]
                         )
                         uv_proc = subprocess.run(
                             uv_cmd,
@@ -909,11 +938,48 @@ def install_update(
                             check=False,
                         )
                         if uv_proc.returncode != 0:
-                            uv_warning = (uv_proc.stderr or uv_proc.stdout or f"uv sync exit {uv_proc.returncode}").strip()[:200]
-                            logger.warning("uv sync failed during hot update: %s", uv_warning)
-                    except Exception as uv_exc:
-                        uv_warning = str(uv_exc)[:200]
-                        logger.warning("uv sync exception during hot update: %s", uv_warning)
+                            err_detail = (
+                                uv_proc.stderr
+                                or uv_proc.stdout
+                                or f"uv sync exit {uv_proc.returncode}"
+                            ).strip()[:260]
+                            raise RuntimeError(
+                                f"uv sync 依赖同步失败（已自动回滚更新）：{err_detail}"
+                            )
+                except Exception:
+                    # Roll back partial update cleanly, pruning any newly added files too.
+                    for rel_target, existed, was_dir in reversed(backed_up):
+                        dst = plugin_root / rel_target
+                        bak = backup_dir / rel_target
+                        try:
+                            if not existed:
+                                if dst.is_symlink():
+                                    dst.unlink(missing_ok=True)
+                                elif dst.is_dir():
+                                    shutil.rmtree(dst, ignore_errors=True)
+                                elif dst.exists():
+                                    dst.unlink(missing_ok=True)
+                            elif was_dir and bak.is_dir():
+                                _sync_dir_contents(bak, dst, rel_prefix=rel_target)
+                            elif bak.is_symlink():
+                                if dst.is_symlink():
+                                    dst.unlink(missing_ok=True)
+                                elif dst.is_dir():
+                                    shutil.rmtree(dst, ignore_errors=True)
+                                elif dst.exists():
+                                    dst.unlink(missing_ok=True)
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                os.symlink(os.readlink(bak), dst)
+                            elif bak.is_file():
+                                if dst.is_symlink():
+                                    dst.unlink(missing_ok=True)
+                                elif dst.is_dir():
+                                    shutil.rmtree(dst, ignore_errors=True)
+                                dst.parent.mkdir(parents=True, exist_ok=True)
+                                shutil.copy2(bak, dst)
+                        except Exception:
+                            pass
+                    raise
 
             latest_ver = str(info.get("latest_version") or next_manifest["version"])
             try:
@@ -959,7 +1025,7 @@ def install_update(
                 "message": msg,
             }
         except Exception as exc:
-            return {"ok": False, "error": f"热更新失败：{exc}"}
+            return {"ok": False, "updated": False, "error": f"热更新失败：{exc}"}
         finally:
             close_fn = getattr(sess, "close", None)
             if callable(close_fn):
