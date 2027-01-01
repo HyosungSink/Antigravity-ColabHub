@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.4.1" }, {});
+const app = new App({ name: "ColabHub", version: "1.5.0" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -1500,21 +1500,45 @@ async function handleStartSniper() {
   render();
   try {
     const isAllAccounts = state.sniperAccountDraft === "all";
+    const args: Record<string, unknown> = {
+      mode: "poll",
+      action: "start",
+      accelerator: state.sniperHwDraft,
+      high_mem: state.sniperHighMemDraft,
+      interval: iv,
+      account: isAllAccounts ? "" : state.sniperAccountDraft,
+      accounts: isAllAccounts ? "all" : "",
+      fallback_accelerators: state.sniperFallbackDraft.trim(),
+      min_vram_gb: Number(state.sniperMinVramDraft || 0),
+      start_at: state.sniperStartAtDraft.trim(),
+      init_script: state.sniperInitScriptDraft.trim(),
+      init_auto_stop: Boolean(state.sniperInitAutoStopDraft),
+      auto_mount_drive: Boolean(state.sniperAutoMountDriveDraft),
+    };
+    if (state.webSniperWdMaxMinDraft > 0) {
+      args.max_runtime_minutes = Math.round(Number(state.webSniperWdMaxMinDraft));
+    }
+    if (state.webSniperWdIdleMinDraft > 0) {
+      args.idle_stop_minutes = Math.round(Number(state.webSniperWdIdleMinDraft));
+    }
+    if (state.webSniperWdSpendCapDraft > 0) {
+      args.spending_cap_cu = Number(state.webSniperWdSpendCapDraft);
+    }
+    if (state.webSniperKeepPathsDraft.trim()) {
+      args.keep_paths = state.webSniperKeepPathsDraft.trim();
+    }
+    if (state.webSniperKeepLocalDraft.trim()) {
+      args.keep_local_dir = state.webSniperKeepLocalDraft.trim();
+    }
+    if (state.sniperAutoMountDriveDraft) {
+      args.drive_read_only = Boolean(state.sniperDriveReadOnlyDraft);
+      if (state.sniperDriveAccountDraft.trim()) {
+        args.drive_account = state.sniperDriveAccountDraft.trim();
+      }
+    }
     const res = await app.callServerTool({
       name: "colab_sniper",
-      arguments: {
-        mode: "poll",
-        action: "start",
-        accelerator: state.sniperHwDraft,
-        high_mem: state.sniperHighMemDraft,
-        interval: iv,
-        account: isAllAccounts ? "" : state.sniperAccountDraft,
-        accounts: isAllAccounts ? "all" : "",
-        fallback_accelerators: state.sniperFallbackDraft.trim(),
-        min_vram_gb: Number(state.sniperMinVramDraft || 0),
-        start_at: state.sniperStartAtDraft.trim(),
-        init_script: state.sniperInitScriptDraft.trim(),
-      },
+      arguments: args,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1808,6 +1832,14 @@ async function handleWebSniperAction(
       args.min_vram_gb = Number(state.sniperMinVramDraft || 0);
       args.auto_reject_low_vram = Boolean(state.webSniperAutoRejectDraft);
       args.init_script = state.sniperInitScriptDraft.trim();
+      args.init_auto_stop = Boolean(state.sniperInitAutoStopDraft);
+      args.auto_mount_drive = Boolean(state.sniperAutoMountDriveDraft);
+      if (state.sniperAutoMountDriveDraft) {
+        args.drive_read_only = Boolean(state.sniperDriveReadOnlyDraft);
+        if (state.sniperDriveAccountDraft.trim()) {
+          args.drive_account = state.sniperDriveAccountDraft.trim();
+        }
+      }
       if (state.webSniperWdMaxMinDraft > 0) {
         args.max_runtime_minutes = Math.round(Number(state.webSniperWdMaxMinDraft));
       }
@@ -3666,6 +3698,20 @@ function bindEvents() {
   });
   document.getElementById("sniper-init-script-input")?.addEventListener("input", (e) => {
     state.sniperInitScriptDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("sniper-init-auto-stop")?.addEventListener("change", (e) => {
+    state.sniperInitAutoStopDraft = (e.target as HTMLInputElement).checked;
+  });
+  document.getElementById("sniper-auto-mount-drive")?.addEventListener("change", (e) => {
+    state.sniperAutoMountDriveDraft = (e.target as HTMLInputElement).checked;
+    render();
+  });
+  document.getElementById("sniper-drive-readonly")?.addEventListener("change", (e) => {
+    state.sniperDriveReadOnlyDraft = (e.target as HTMLInputElement).checked;
+    render();
+  });
+  document.getElementById("sniper-drive-account-select")?.addEventListener("change", (e) => {
+    state.sniperDriveAccountDraft = (e.target as HTMLSelectElement).value;
   });
   document.getElementById("btn-sniper-start")?.addEventListener("click", () => {
     void handleStartSniper();

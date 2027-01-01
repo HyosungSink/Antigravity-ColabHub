@@ -50,7 +50,9 @@ from colab_engine import (  # noqa: E402
 from console_jobs import ConsoleJob, ConsoleJobManager  # noqa: E402
 from cu_ledger import CuLedgerManager  # noqa: E402
 from daemon import (  # noqa: E402
+    acquire_mcp_server_lock,
     get_daemon_status,
+    release_mcp_server_lock,
     start_detached_daemon,
     stop_detached_daemon,
     trigger_supervisor_hot_reload,
@@ -271,6 +273,19 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
                     "specs": specs,
                 }
             )
+        acct_live_eps = {
+            str(getattr(a, "endpoint", "") or "")
+            for a in (assignments or [])
+            if getattr(a, "endpoint", None)
+        }
+        try:
+            detached_job_manager.check_running_jobs(
+                active_endpoints=acct_live_eps,
+                account=account_id,
+            )
+        except Exception as job_exc:
+            logger.debug("Background detached job check skipped for %s: %s", account_id, job_exc)
+
         active_job_eps = {
             str(j.get("endpoint") or "")
             for j in detached_job_manager.list_jobs(account=account_id, limit=20)
@@ -300,19 +315,47 @@ def _background_cost_breaker_hook(account_id: str, creds: Any, assignments: list
         return {"urgent_pending": False}
 
 
+def _post_keepalive_maintenance() -> None:
+    try:
+        drive_mount_manager.refresh_expiring_shims(include_dfs_ssh=True, reload_from_disk=True)
+    except Exception as exc:
+        logger.debug("Post-keepalive DriveFS maintenance warning: %s", exc)
+    try:
+        ssh_tunnel_manager.restore_from_disk(reestablish=True, sync=False)
+    except Exception as exc:
+        logger.debug("Post-keepalive SSH forward maintenance warning: %s", exc)
+
+
+def _ensure_background_daemon_for_sniper() -> None:
+    """Start standalone detached daemon when a headless sniper starts so closing Antigravity never interrupts sniping."""
+    if os.environ.get("COLABHUB_DISABLE_AUTO_DAEMON") == "1":
+        return
+    try:
+        st = get_daemon_status()
+        if not st.get("running"):
+            start_detached_daemon()
+    except Exception as exc:
+        logger.debug("Auto-starting standalone daemon for sniper skipped: %s", exc)
+
+
 keepalive_manager.set_cost_breaker_hook(_background_cost_breaker_hook)
-keepalive_manager.set_post_sweep_hook(drive_mount_manager.refresh_expiring_shims)
+keepalive_manager.set_post_sweep_hook(_post_keepalive_maintenance)
 
 sniper_manager = SniperQueueManager(
     engine=engine,
     on_acquired=lambda _acq: _invalidate_accounts_cache(),
     detached_jobs=detached_job_manager,
+    watchdog_manager=watchdog_manager,
+    drive_mount_manager=drive_mount_manager,
+    use_process_lock=True,
+    ensure_daemon_fn=_ensure_background_daemon_for_sniper,
 )
 
 web_sniper_manager = WebSniperManager(
     engine=engine,
     watchdog_manager=watchdog_manager,
     detached_jobs=detached_job_manager,
+    drive_mount_manager=drive_mount_manager,
     on_acquired=lambda _acq: _invalidate_accounts_cache(),
     open_url_fn=None,
     auto_start_bridge=False,
@@ -749,6 +792,7 @@ def _collect_colab_cloud(
         active_eps = {a.endpoint for a in assignments}
         engine.prune_specs_cache(active_eps, account_id=resolved_aid)
         drive_mount_manager.prune_endpoints(active_eps, account_id=resolved_aid)
+        ssh_tunnel_manager.prune_endpoints(active_eps, account_id=resolved_aid)
 
         # Fetch lightweight live Jupyter status & resources in parallel for active runtimes
         telemetry_map: dict[str, dict[str, Any]] = {}
@@ -1803,10 +1847,11 @@ def main() -> None:
     except Exception:
         pass
 
+    mcp_lock_fh = acquire_mcp_server_lock()
     _shutdown_done = False
 
     def _graceful_shutdown(*_args: Any) -> None:
-        nonlocal _shutdown_done
+        nonlocal _shutdown_done, mcp_lock_fh
         if _shutdown_done:
             return
         _shutdown_done = True
@@ -1815,11 +1860,15 @@ def main() -> None:
         except Exception:
             pass
         try:
-            drive_mount_manager.prune_endpoints(set())
+            sniper_manager.shutdown()
         except Exception:
             pass
         try:
-            ssh_tunnel_manager.stop_all()
+            drive_mount_manager.shutdown()
+        except Exception:
+            pass
+        try:
+            ssh_tunnel_manager.shutdown(preserve_masters=True)
         except Exception:
             pass
         try:
@@ -1828,6 +1877,11 @@ def main() -> None:
             pass
         try:
             web_sniper_manager.shutdown()
+        except Exception:
+            pass
+        try:
+            release_mcp_server_lock(mcp_lock_fh)
+            mcp_lock_fh = None
         except Exception:
             pass
 
@@ -1847,6 +1901,14 @@ def main() -> None:
         web_sniper_manager.ensure_bridge_running()
     except Exception as exc:
         logger.warning("Local Web Sniper bridge startup warning: %s", exc)
+    try:
+        ssh_tunnel_manager.restore_from_disk(reestablish=True, sync=False)
+    except Exception as exc:
+        logger.warning("SSH port forwards restore warning: %s", exc)
+    try:
+        drive_mount_manager.restore_from_disk(reattach_tunnels=True, sync=False)
+    except Exception as exc:
+        logger.warning("Drive mount state restore warning: %s", exc)
     try:
         sniper_manager.restore_from_disk()
     except Exception as exc:

@@ -1,5 +1,17 @@
 # 更新日志
 
+## v1.5.0
+
+### 新增与架构升级
+- **跨热重载与离机全链路持久化、自愈与独立守护进程接管**：
+  - **DriveFS 状态持久化与反向隧道自愈（`server/drive_mount.py`）**：挂载元数据落盘至 `drive_mounts.json`（`0o600`，零 OAuth 令牌），插件热重载或重启后立刻保留只读/跨账号挂载标记，并自动重建本机 `_LocalDriveMetadataServer` 与 SSH `-R` 反向隧道（`dfs_ssh`）以及继续续推 `dfs_push` 短期令牌。
+  - **SSH 端口转发持久化与无感接管（`server/ssh_tunnel.py`）**：本地端口转发落盘至 `ssh_forwards.json`（`0o600`），热重载时保留 `ControlMaster` 隧道不中断，重启后零中断认领存活转发并自动重建断连端口。
+  - **脱钩长任务完结/失败主动通知（`server/detached_jobs.py`）**：后台巡检与独立守护进程主动监测运行中的脱钩任务，训练完成（`exit=0`）或异常退出（如 OOM）时立刻触发 macOS 系统通知并附带报错行摘要。
+  - **独立守护进程单主接管与无冲突移交（`server/daemon.py`、`server/server.py`）**：新增 `mcp_server.lock` 与 `sniper_worker.lock` 系统级 `flock` 互斥锁；启动后台 API 抢卡时自动确保独立守护进程就绪，关闭 Antigravity 后无缝接管后台 API 抢卡、零浏览器 DriveFS、SSH 端口转发与脱钩长任务巡检（队列/挂盘/长任务运行期间不因 0 实例误退出），重开 Antigravity 后安全退让回交，彻底杜绝双进程重复开卡；同时修复网页抢卡 `shutdown()` 覆盖 `watching` 状态的问题。
+- **后台 API 抢卡无人值守止损护栏与全自动闭环（`server/sniper.py`、`server/web_sniper_bridge.py`、`server/agent_tools.py`、`ui/src/views/sniper.ts`）**：
+  - 为后台 API 抢卡补齐与网页抢卡对齐的看门狗预设（定时自停、闲置自停、CU 消费上限、停前备份路径与本机拉回目录），并在抢卡页双模式新增「抢到后自动零浏览器挂载 Drive（支持只读 RO 与跨账号共享盘，含只读与 Keep Plan 冲突预警）」以及「抢后脱钩脚本跑完自动停机（`init_auto_stop`）」。
+  - 抢到算力并验收显存通过后，按「自动挂 Drive → 部署云端看门狗 → 启动脱钩脚本」顺序自动执行，所有预设随 `sniper_state.json` 落盘，主进程与独立守护进程执行一致。
+
 ## v1.4.1
 
 ### 新增

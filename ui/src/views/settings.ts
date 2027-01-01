@@ -209,13 +209,22 @@ export function renderSettingsPanel(snap: Snapshot): string {
               <strong>${escapeHtml(t("脱离 IDE 独立守护进程：", "Standalone Daemon:"))}</strong>
               ${escapeHtml(
                 daemon?.running
-                  ? t(
-                      `运行中（PID ${daemon.pid} · 已巡检 ${daemon.sweeps} 次 · 0 实例自动退出）`,
-                      `Running (PID ${daemon.pid} · ${daemon.sweeps} sweeps · auto-exits at 0 runtimes)`
-                    )
+                  ? (() => {
+                      const tags: string[] = [];
+                      if (daemon.sniper_active) tags.push(t("接管抢卡中", "Sniping"));
+                      else if (daemon.sniper_queued_on_disk) tags.push(t("抢卡待接管", "Sniper standby"));
+                      if ((daemon.drive_mounts_count || 0) > 0) tags.push(`DriveFS×${daemon.drive_mounts_count}`);
+                      if ((daemon.ssh_forwards_count || 0) > 0) tags.push(`SSH×${daemon.ssh_forwards_count}`);
+                      if ((daemon.running_jobs_count || 0) > 0) tags.push(`${t("长任务", "Jobs")}×${daemon.running_jobs_count}`);
+                      const extra = tags.length > 0 ? ` · ${tags.join(" / ")}` : "";
+                      return t(
+                        `运行中（PID ${daemon.pid} · 已巡检 ${daemon.sweeps} 次${extra} · 无任务自动退出）`,
+                        `Running (PID ${daemon.pid} · ${daemon.sweeps} sweeps${extra} · auto-exits when idle)`
+                      );
+                    })()
                   : t(
-                      "未启动（开启后关闭 Antigravity 仍持续保活与成本熔断）",
-                      "Stopped (keeps keep-alive & cost breakers running after Antigravity closes)"
+                      "未启动（开启后关闭 Antigravity 仍接管保活、看门狗、后台 API 抢卡、DriveFS、SSH 端口转发与长任务监控）",
+                      "Stopped (takes over keep-alive, watchdog, API sniper, DriveFS, SSH forwards & job alerts when Antigravity closes)"
                     )
               )}
               ${daemon?.supervised_mcp ? t(" · <strong>已启用零重启 MCP 热重载</strong>", " · <strong>Zero-restart MCP reload ready</strong>") : ""}
@@ -597,7 +606,7 @@ export function renderSettingsPanel(snap: Snapshot): string {
         <div class="card-head">
           <div class="item-top">
             <span class="settings-group-title">${escapeHtml(t("版本检测与热更新", "Updates & Hot Updater"))}</span>
-            <span class="tag">v${escapeHtml(upd?.current_version || "1.4.1")}</span>
+            <span class="tag">v${escapeHtml(upd?.current_version || "1.5.0")}</span>
             ${updateStatusHtml}
           </div>
           <div class="controls">

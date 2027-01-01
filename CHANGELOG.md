@@ -1,5 +1,16 @@
 # Changelog
 
+## v1.5.0 (2027-01-01)
+- **Full Cross-Reload & Offline Continuity (DriveFS, SSH Forwards, Detached Jobs & Standalone Daemon Takeover)**:
+  - **DriveFS Persistence & Self-Healing (`server/drive_mount.py`)**: Persists active Drive mount state (`drive_mounts.json`, `0o600`, zero OAuth tokens on disk) across hot reloads and IDE restarts, automatically re-attaching Mac-side `_LocalDriveMetadataServer` + SSH `-R` reverse forwards (`dfs_ssh`) and continuing 4-minute `dfs_push` short-lived token refresh without losing mounted state.
+  - **SSH Port Forwards Persistence & Zero-Downtime Adoption (`server/ssh_tunnel.py`)**: Persists active local port forwards (`ssh_forwards.json`, `0o600`), preserves OpenSSH `ControlMaster` sockets across graceful reloads (`shutdown(preserve_masters=True)`), adopts surviving forwards with zero downtime on startup, and auto-heals dropped tunnels for live VMs while pruning stopped endpoints.
+  - **Proactive Detached Job Completion & Failure Alerts (`server/detached_jobs.py`)**: Background sweeps (both MCP Server and Standalone Daemon) proactively check running detached jobs on active VMs and send native macOS alerts immediately on completion (`exit=0`) or failure (with exit code and highlighted error line).
+  - **Standalone Daemon Single-Owner Offline Takeover (`server/daemon.py`, `server/server.py`)**: Added OS `fcntl.flock` ownership locks (`mcp_server.lock` & `sniper_worker.lock`) so closing Antigravity cleanly hands off active Headless API Sniper queues, zero-browser DriveFS (`dfs_ssh` / `dfs_push`), SSH port forwards, and detached job monitoring to the standalone daemon (which auto-starts when launching a headless sniper and never exits prematurely while offline queues/mounts/jobs are active), and cleanly yields ownership back when Antigravity reopens with zero double-allocation risk.
+  - Fixed `WebSniperManager.shutdown()` overwriting `watching: true` on graceful exit/hot-reload so Web Sniper state also survives Supervisor hot reloads reliably.
+- **Turnkey Unattended Headless API Sniper Automation (`server/sniper.py`, `server/web_sniper_bridge.py`, `server/agent_tools.py`, `ui/src/views/sniper.ts`)**:
+  - Upgraded `SniperQueueManager` and `colab_sniper(mode="poll")` with full post-acquire guardrails and automation: `watchdog_preset` (`max_runtime_minutes`, `idle_stop_minutes`, `spending_cap_cu`, `keep_paths`, `keep_dest_dir`, `keep_local_dir`), `auto_mount_drive` (zero-browser DriveFS with `drive_read_only` and cross-account `drive_account`, plus RO-vs-Keep-Plan conflict warning), and `init_auto_stop` (auto-stop VM upon detached job completion).
+  - Added symmetric `auto_mount_drive` and `init_auto_stop` support to Web Sniper (`mode="web"`), persisted all presets in `sniper_state.json` / `web_sniper_state.json` (executed identically by MCP Server or Standalone Daemon), and updated the Sniper & Daemon Settings UI.
+
 ## v1.4.1 (2027-01-01)
 - **Persistent Sniper Queue Recovery Across Hot Reloads, Updates & IDE Restarts**:
   - Added atomic `0o600` disk persistence (`sniper_state.json` and `web_sniper_state.json` under `PLUGIN_DATA`) for both `SniperQueueManager` and `WebSniperManager`, preserving active targets, attempt counts, baseline endpoint snapshots, acquired runtime records, and the last 60 rolling logs.

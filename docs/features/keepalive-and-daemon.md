@@ -12,20 +12,22 @@ Google Colab 默认在大约 90 分钟没有交互活动时会回收运行中的
   - **内核空闲（`idle`）**：发送静默执行请求 `_agy_keepalive = 1`（`silent=True`, `store_history=False`），刷新 `last_activity` 并重置 90 分钟倒计时，不写入执行历史；
   - **内核忙碌（`busy`）**：只发送 `kernel_info_request`，不往执行队列里插代码，不会干扰正在运行的任务。
 
-## 独立后台进程
+## 独立后台进程与离机接管
 
-默认情况下保活线程随 MCP Server 运行，关闭 Antigravity 后会一起退出。如果希望关掉 IDE 之后继续保活、检查费用上限和记录账单，可以启动独立的后台进程（[server/daemon.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/daemon.py)）：
+默认情况下保活、抢卡与隧道管理随 MCP Server 运行。启用独立后台进程（[server/daemon.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/daemon.py)）后（启动后台 API 抢卡时也会自动拉起），关闭 Antigravity 或插件热重载期间依然持续运作：
 
 ```text
-colab_daemon(action="start")
+colab_watchdog(action="daemon_start")
 ```
 
-说明：
+核心机制：
 
 - 通过双重 fork 以独立会话启动（`start_new_session=True`），不受 Antigravity 关闭影响且不会残留僵尸进程；
-- 通过 `<data_dir>/daemon.lock` 文件锁（`flock`）保证同一时间只跑一个实例；
-- 独立后台进程运行期间，MCP 进程内的定时器会自动跳过重复巡检，避免重复发请求（手动点击「立即保活」不受影响）；
-- 连续 3 轮（约 12 分钟）检测到 0 台活跃实例时会自动退出并清理 PID 文件，不会一直留在后台占内存。
+- 通过 `<data_dir>/daemon.lock`、`<data_dir>/mcp_server.lock` 与 `<data_dir>/sniper_worker.lock` 系统级 `flock` 锁保证主进程与守护进程**严格单主交接**，杜绝重复开卡或端口争抢：
+  - Antigravity 在线时：守护进程仅辅助巡检并在必要时退让；
+  - Antigravity 关闭后：守护进程自动接管 **4 分钟保活、看门狗/费用熔断、后台 API 抢卡队列（`sniper_state.json`）、零浏览器 DriveFS 反向隧道与令牌续推（`drive_mounts.json`）、SSH 端口转发自愈（`ssh_forwards.json`）以及脱钩长任务完结/报错主动通知**；
+  - 重开 Antigravity 后：守护进程将抢卡与 `dfs_ssh` 反向隧道安全移交回主进程，状态与日志无缝衔接；
+- 仅当连续 3 轮（约 12 分钟）确认「0 台活跃实例、无排队抢卡、无运行中长任务且无挂盘」时才自动退出并清理 PID 文件，通宵抢卡期间绝不会提前退出。
 
 ## MCP 热重载
 
@@ -35,11 +37,11 @@ colab_daemon(action="start")
 Antigravity ◄── stdio (保持连接) ──► supervisor.py ──► server.py (按需替换)
 ```
 
-在设置页安装完插件更新，或执行 `colab_daemon(action="reload")` 时：
+在设置页安装完插件更新，或执行 `colab_watchdog(action="reload")` 时：
 
 1. 写入 `<data_dir>/reload.trigger`；
 2. `supervisor.py` 暂存新请求并等待当前在途请求返回（最多等 3 秒）；
-3. 结束旧的 `server.py` 子进程（独立后台进程和已经建立的 SSH `ControlMaster` 隧道不受影响）；
-4. 启动新版 `server.py`，在内部重放缓存的 `initialize` 握手，并向宿主发送 `tools/list_changed` 与 `resources/list_changed` 通知，随后继续处理暂存请求。
+3. 结束旧的 `server.py` 子进程（独立后台进程、已建立的 SSH `ControlMaster` 隧道与全部落盘状态文件均保留不清空）；
+4. 启动新版 `server.py`，自动恢复抢卡队列、Drive 挂载状态与 SSH 端口转发，重放缓存的 `initialize` 握手并向宿主发送 `tools/list_changed` 与 `resources/list_changed` 通知，随后继续处理暂存请求。
 
 整个切换过程通常在百毫秒级别，不需要重启 Antigravity。

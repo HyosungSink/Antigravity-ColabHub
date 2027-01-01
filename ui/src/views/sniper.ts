@@ -11,6 +11,81 @@ import {
 } from "../store.js";
 import type { Snapshot } from "../types.js";
 
+function renderSniperDrivePresetRow(snap: Snapshot, disabled: boolean): string {
+  const driveAccounts = snap.drive_auth?.accounts || [];
+  const hasDriveReady = Boolean(snap.drive_auth?.ready);
+  const roConflictWarn =
+    state.sniperAutoMountDriveDraft &&
+    state.sniperDriveReadOnlyDraft &&
+    Boolean(state.webSniperKeepPathsDraft.trim()) &&
+    !state.webSniperKeepLocalDraft.trim();
+
+  return `
+    <div class="settings-grid settings-grid-3 sniper-form-grid">
+      <div class="field-col">
+        <label class="field-label">${escapeHtml(t("抢到后自动挂载 Drive", "Auto-Mount Drive on Acquire"))}</label>
+        <label class="checkbox-label">
+          <input
+            id="sniper-auto-mount-drive"
+            type="checkbox"
+            ${state.sniperAutoMountDriveDraft ? "checked" : ""}
+            ${disabled ? "disabled" : ""}
+          />
+          <span>${escapeHtml(
+            hasDriveReady
+              ? t("抢到后自动零浏览器挂载 Drive", "Auto-mount Drive (zero-browser)")
+              : t("抢到后自动挂载 Drive（需先在账号抽屉授权）", "Auto-mount Drive (authorize in Accounts first)")
+          )}</span>
+        </label>
+      </div>
+      <div class="field-col">
+        <label class="field-label">${escapeHtml(t("挂载权限模式", "Mount Mode"))}</label>
+        <label class="checkbox-label ${!state.sniperAutoMountDriveDraft ? "label-disabled" : ""}">
+          <input
+            id="sniper-drive-readonly"
+            type="checkbox"
+            ${state.sniperDriveReadOnlyDraft ? "checked" : ""}
+            ${disabled || !state.sniperAutoMountDriveDraft ? "disabled" : ""}
+          />
+          <span>${escapeHtml(t("只读挂载 (RO，防误删数据盘)", "Read-Only (RO, protect dataset)"))}</span>
+        </label>
+      </div>
+      <div class="field-col">
+        <label class="field-label" for="sniper-drive-account-select">${escapeHtml(t("目标 Drive 账号（支持跨账号共享盘）", "Drive Account (Cross-Account)"))}</label>
+        <select
+          id="sniper-drive-account-select"
+          class="select-input"
+          ${disabled || !state.sniperAutoMountDriveDraft ? "disabled" : ""}
+        >
+          <option value="" ${!state.sniperDriveAccountDraft ? "selected" : ""}>${escapeHtml(
+            snap.drive_auth?.default_drive_account
+              ? t(`默认共享盘 (${snap.drive_auth.default_drive_account})`, `Default (${snap.drive_auth.default_drive_account})`)
+              : t("沿用当前算力账号", "Same as compute account")
+          )}</option>
+          ${driveAccounts
+            .map(
+              (da) =>
+                `<option value="${escapeHtml(da.id)}" ${state.sniperDriveAccountDraft === da.id ? "selected" : ""}>${escapeHtml(
+                  da.label ? `${da.label} (${da.email})` : da.email
+                )}</option>`
+            )
+            .join("")}
+        </select>
+      </div>
+    </div>
+    ${
+      roConflictWarn
+        ? `<div class="tiny-label" style="color:var(--warn-fg, #b45309);margin-top:-4px;margin-bottom:8px">${escapeHtml(
+            t(
+              "提示：当前已勾选只读 (RO) 挂载 Drive，停前 Keep Plan 无法写入 /content/drive；请同时填写「停前拉回本机目录」以防产物丢失。",
+              "Warning: Read-Only Drive cannot receive Keep Plan writes under /content/drive. Set a Local Keep Dir to preserve artifacts."
+            )
+          )}</div>`
+        : ""
+    }
+  `;
+}
+
 function renderWebSniper(snap: Snapshot): string {
   const ws = snap.web_sniper;
   const isWatching = Boolean(ws?.watching);
@@ -85,6 +160,8 @@ function renderWebSniper(snap: Snapshot): string {
           <span class="tag">${escapeHtml(adopted.shape)}</span>
           ${adopted.vram_gb ? `<span class="tag">${adopted.vram_gb} GB VRAM</span>` : ""}
           ${adopted.watchdog_applied ? `<span class="tag tag-ok">${escapeHtml(t("已挂看门狗", "Watchdog Armed"))}</span>` : ""}
+          ${adopted.drive_mounted ? `<span class="tag tag-ok">${escapeHtml(adopted.drive_read_only ? t("已挂 Drive (RO)", "Drive (RO)") : t("已挂 Drive", "Drive Mounted"))}</span>` : ""}
+          ${adopted.init_job_id ? `<span class="tag">${escapeHtml(adopted.init_auto_stop ? t("后台任务(完结自停)", "Job (Auto-Stop)") : t("后台任务运行中", "Job Running"))}</span>` : ""}
         </div>
         <div class="tiny-label">
           Endpoint: <code>${escapeHtml(adopted.endpoint)}</code>
@@ -365,8 +442,21 @@ function renderWebSniper(snap: Snapshot): string {
         </div>
       </div>
 
+      ${renderSniperDrivePresetRow(snap, isWatching || state.webSniperBusy)}
+
       <div class="field-col sniper-init-col">
-        <label class="field-label" for="sniper-init-script-input">${escapeHtml(t("接管并验收通过后自动执行初始化脚本（可选，后台运行）", "Post-Adopt Init Script (Optional, Detached)"))}</label>
+        <div class="card-head" style="margin-bottom:4px">
+          <label class="field-label" for="sniper-init-script-input" style="margin-bottom:0">${escapeHtml(t("接管并验收通过后自动执行初始化脚本（可选，后台运行）", "Post-Adopt Init Script (Optional, Detached)"))}</label>
+          <label class="checkbox-label" style="margin:0">
+            <input
+              id="sniper-init-auto-stop"
+              type="checkbox"
+              ${state.sniperInitAutoStopDraft ? "checked" : ""}
+              ${isWatching || state.webSniperBusy ? "disabled" : ""}
+            />
+            <span>${escapeHtml(t("脚本跑完自动停机", "Auto-stop VM on finish"))}</span>
+          </label>
+        </div>
         <input
           id="sniper-init-script-input"
           class="code-input"
@@ -454,6 +544,32 @@ function renderCliSniper(snap: Snapshot): string {
   if (sniper?.accounts_count && sniper.accounts_count > 1) {
     guardBadges.push(t(`${sniper.accounts_count} 账号轮询`, `${sniper.accounts_count} accounts rotation`));
   }
+  const wdPreset = (sniper?.watchdog_preset || {}) as Record<string, unknown>;
+  if (Object.keys(wdPreset).length > 0) {
+    const bits: string[] = [];
+    if (wdPreset.max_runtime_minutes) bits.push(`${wdPreset.max_runtime_minutes}m`);
+    if (wdPreset.idle_stop_minutes) bits.push(`${t("闲置", "idle ")}${wdPreset.idle_stop_minutes}m`);
+    if (wdPreset.spending_cap_cu) bits.push(`${wdPreset.spending_cap_cu} CU`);
+    guardBadges.push(`${t("抢后看门狗", "Post-Watchdog")}${bits.length ? `(${bits.join("/")})` : ""}`);
+  }
+  const drvPreset = (sniper?.drive_preset || {}) as Record<string, unknown>;
+  if (drvPreset.enabled) {
+    guardBadges.push(
+      drvPreset.read_only
+        ? t("抢后自动挂 Drive (RO)", "Auto-Drive (RO)")
+        : t("抢后自动挂 Drive", "Auto-Drive")
+    );
+  }
+  if (sniper?.has_init_script) {
+    guardBadges.push(
+      sniper.init_auto_stop
+        ? t("抢后脱钩脚本(完结自停)", "Post-Job (Auto-Stop)")
+        : t("抢后脱钩脚本", "Post-Job")
+    );
+  }
+  if (isRunning && snap.daemon?.running) {
+    guardBadges.push(t("独立守护进程就绪（关软件不中断）", "Daemon handoff ready"));
+  }
 
   const backoffHtml =
     isRunning && sniper && sniper.backoff_seconds > 0
@@ -475,6 +591,10 @@ function renderCliSniper(snap: Snapshot): string {
           <span class="hw-badge ${hardwareBadgeClass(sniper.acquired_runtime.hardware)}">${escapeHtml(sniper.acquired_runtime.hardware)}</span>
           <strong>${escapeHtml(t(`已成功抢到云端算力：${sniper.acquired_runtime.session}`, `Acquired Cloud Runtime: ${sniper.acquired_runtime.session}`))}</strong>
           <span class="tag">${escapeHtml(sniper.acquired_runtime.shape)}</span>
+          ${sniper.acquired_runtime.vram_gb ? `<span class="tag">${sniper.acquired_runtime.vram_gb} GB VRAM</span>` : ""}
+          ${sniper.acquired_runtime.watchdog_applied ? `<span class="tag tag-ok">${escapeHtml(t("已挂看门狗", "Watchdog Armed"))}</span>` : ""}
+          ${sniper.acquired_runtime.drive_mounted ? `<span class="tag tag-ok">${escapeHtml(sniper.acquired_runtime.drive_read_only ? t("已挂 Drive (RO)", "Drive (RO)") : t("已挂 Drive", "Drive Mounted"))}</span>` : ""}
+          ${sniper.acquired_runtime.init_job_id ? `<span class="tag">${escapeHtml(sniper.acquired_runtime.init_auto_stop ? t("后台任务(完结自停)", "Job (Auto-Stop)") : t("后台任务运行中", "Job Running"))}</span>` : ""}
         </div>
         <div class="tiny-label">Endpoint: <code>${escapeHtml(sniper.acquired_runtime.endpoint)}</code> · ${escapeHtml(t("分配于", "Allocated at"))} ${escapeHtml(formatLocalTime(sniper.acquired_runtime.acquired_at))}</div>
         <div class="controls">
@@ -709,8 +829,88 @@ function renderCliSniper(snap: Snapshot): string {
         </div>
       </div>
 
+      <div class="settings-grid settings-grid-3 sniper-form-grid">
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-wd-max">${escapeHtml(t("抢到后定时自停 (分钟，0=不限)", "Auto-Stop After (min, 0=off)"))}</label>
+          <input
+            id="web-sniper-wd-max"
+            class="code-input"
+            type="number"
+            min="0"
+            max="1440"
+            step="30"
+            value="${state.webSniperWdMaxMinDraft}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-wd-idle">${escapeHtml(t("抢到后闲置自停 (分钟，0=不限)", "Idle Auto-Stop (min, 0=off)"))}</label>
+          <input
+            id="web-sniper-wd-idle"
+            class="code-input"
+            type="number"
+            min="0"
+            max="720"
+            step="10"
+            value="${state.webSniperWdIdleMinDraft}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-wd-spend">${escapeHtml(t("抢到后消费上限 (CU，0=不限)", "Spend Cap (CU, 0=unlimited)"))}</label>
+          <input
+            id="web-sniper-wd-spend"
+            class="code-input"
+            type="number"
+            min="0"
+            max="100000"
+            step="5"
+            value="${state.webSniperWdSpendCapDraft}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
+        </div>
+      </div>
+
+      <div class="settings-grid sniper-form-grid">
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-keep-paths">${escapeHtml(t("停前备份路径（逗号分隔，可选）", "Keep Paths Before Stop (Optional)"))}</label>
+          <input
+            id="web-sniper-keep-paths"
+            class="code-input"
+            type="text"
+            placeholder="${escapeHtml(t("如 /content/checkpoints", "e.g. /content/checkpoints"))}"
+            value="${escapeHtml(state.webSniperKeepPathsDraft)}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="web-sniper-keep-local">${escapeHtml(t("停前拉回本机目录（可选）", "Local Keep Dir (Optional)"))}</label>
+          <input
+            id="web-sniper-keep-local"
+            class="code-input"
+            type="text"
+            placeholder="${escapeHtml(t("如 ~/Downloads/colabhub_keep", "e.g. ~/Downloads/colabhub_keep"))}"
+            value="${escapeHtml(state.webSniperKeepLocalDraft)}"
+            ${isRunning || state.sniperBusy ? "disabled" : ""}
+          />
+        </div>
+      </div>
+
+      ${renderSniperDrivePresetRow(snap, isRunning || state.sniperBusy)}
+
       <div class="field-col sniper-init-col">
-        <label class="field-label" for="sniper-init-script-input">${escapeHtml(t("抢到并验收通过后自动执行初始化脚本（可选，后台脱钩运行）", "Post-Acquire Init Script (Optional, Detached)"))}</label>
+        <div class="card-head" style="margin-bottom:4px">
+          <label class="field-label" for="sniper-init-script-input" style="margin-bottom:0">${escapeHtml(t("抢到并验收通过后自动执行脚本（可选，后台脱钩运行）", "Post-Acquire Script (Optional, Detached)"))}</label>
+          <label class="checkbox-label" style="margin:0">
+            <input
+              id="sniper-init-auto-stop"
+              type="checkbox"
+              ${state.sniperInitAutoStopDraft ? "checked" : ""}
+              ${isRunning || state.sniperBusy ? "disabled" : ""}
+            />
+            <span>${escapeHtml(t("脚本跑完自动停机", "Auto-stop VM on finish"))}</span>
+          </label>
+        </div>
         <input
           id="sniper-init-script-input"
           class="code-input"

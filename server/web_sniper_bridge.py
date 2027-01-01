@@ -403,7 +403,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.4.1"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.5.0"},
                     )
                     return
                 if route == "/pair":
@@ -517,6 +517,7 @@ class WebSniperManager:
         *,
         watchdog_manager: Any = None,
         detached_jobs: Any = None,
+        drive_mount_manager: Any = None,
         on_acquired: Optional[Callable[[dict[str, Any]], None]] = None,
         notify_fn: Callable[[str, str], None] = _send_macos_notification,
         list_assignments_fn: Callable[[str], Optional[list[Any]]] = _default_list_assignments,
@@ -527,6 +528,7 @@ class WebSniperManager:
         self._engine = engine
         self._watchdog = watchdog_manager
         self._detached_jobs = detached_jobs
+        self._drive_mount_manager = drive_mount_manager
         self._on_acquired = on_acquired
         self._notify_fn = notify_fn
         self._list_assignments_fn = list_assignments_fn
@@ -549,8 +551,10 @@ class WebSniperManager:
         self._extension_interval: int = 30
         self._session_name: str = ""
         self._init_script: str = ""
+        self._init_auto_stop: bool = False
         self._scheduled_start_at: str = ""
         self._watchdog_preset: dict[str, Any] = {}
+        self._drive_preset: dict[str, Any] = {}
         self._baseline_endpoints: set[str] = set()
         self._rejected_endpoints: set[str] = set()
         self._adopting_endpoints: set[str] = set()
@@ -613,8 +617,10 @@ class WebSniperManager:
                 "extension_interval": self._extension_interval,
                 "session_name": self._session_name,
                 "init_script": self._init_script,
+                "init_auto_stop": bool(self._init_auto_stop),
                 "scheduled_start_at": self._scheduled_start_at,
                 "watchdog_preset": dict(self._watchdog_preset),
+                "drive_preset": dict(self._drive_preset),
                 "baseline_endpoints": sorted(self._baseline_endpoints),
                 "rejected_endpoints": sorted(self._rejected_endpoints),
                 "checks": self._checks,
@@ -731,9 +737,13 @@ class WebSniperManager:
             self._extension_interval = max(20, min(300, int(raw.get("extension_interval") or 30)))
             self._session_name = str(raw.get("session_name") or "")
             self._init_script = str(raw.get("init_script") or "")
+            self._init_auto_stop = bool(raw.get("init_auto_stop", False))
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
             self._watchdog_preset = (
                 dict(raw["watchdog_preset"]) if isinstance(raw.get("watchdog_preset"), dict) else {}
+            )
+            self._drive_preset = (
+                dict(raw["drive_preset"]) if isinstance(raw.get("drive_preset"), dict) else {}
             )
             self._baseline_endpoints = {str(x) for x in (raw.get("baseline_endpoints") or []) if x}
             self._rejected_endpoints = {str(x) for x in (raw.get("rejected_endpoints") or []) if x}
@@ -757,11 +767,19 @@ class WebSniperManager:
         ).start()
         return {"restored": True, "resumed": True}
 
-    def set_dependencies(self, *, watchdog_manager: Any = None, detached_jobs: Any = None) -> None:
+    def set_dependencies(
+        self,
+        *,
+        watchdog_manager: Any = None,
+        detached_jobs: Any = None,
+        drive_mount_manager: Any = None,
+    ) -> None:
         if watchdog_manager is not None:
             self._watchdog = watchdog_manager
         if detached_jobs is not None:
             self._detached_jobs = detached_jobs
+        if drive_mount_manager is not None:
+            self._drive_mount_manager = drive_mount_manager
 
     def ensure_bridge_running(self) -> int:
         if not self._bridge.running:
@@ -769,7 +787,12 @@ class WebSniperManager:
         return self._bridge.port
 
     def shutdown(self) -> None:
-        self.stop_watch()
+        """Graceful exit/hot-reload: stop local worker & bridge WITHOUT wiping watching=True on disk."""
+        with self._lock:
+            self._run_id += 1
+            self._stop_event.set()
+            self._wake_event.set()
+            self._watching = False
         self._bridge.stop()
 
     def _push_log(self, message: str, level: str = "info") -> None:
@@ -902,12 +925,18 @@ class WebSniperManager:
         session_name: str = "",
         start_at: str = "",
         init_script: str = "",
+        init_auto_stop: bool = False,
         max_runtime_minutes: Optional[int] = None,
         idle_stop_minutes: Optional[int] = None,
         spending_cap_cu: Optional[float] = None,
         keep_paths: str = "",
         keep_dest_dir: str = "",
         keep_local_dir: str = "",
+        auto_mount_drive: bool = False,
+        drive_mount_path: str = "/content/drive",
+        drive_read_only: Optional[bool] = None,
+        drive_account: str = "",
+        drive_mode: str = "auto",
         auto_launch_chrome: bool = False,
     ) -> dict[str, Any]:
         self.ensure_bridge_running()
@@ -943,6 +972,18 @@ class WebSniperManager:
         if (keep_local_dir or "").strip():
             wd_preset["keep_local_dir"] = keep_local_dir.strip()
 
+        drv_preset: dict[str, Any] = (
+            {
+                "enabled": True,
+                "mount_path": (drive_mount_path or "/content/drive").strip() or "/content/drive",
+                "read_only": None if drive_read_only is None else bool(drive_read_only),
+                "drive_account": (drive_account or "").strip(),
+                "mode": (drive_mode or "auto").strip().lower() or "auto",
+            }
+            if auto_mount_drive
+            else {}
+        )
+
         chain_label = " → ".join(t["accelerator"] for t in targets)
         with self._lock:
             self._stop_event.set()
@@ -963,8 +1004,10 @@ class WebSniperManager:
             self._extension_interval = clamped_ext_iv
             self._session_name = (session_name or "").strip()
             self._init_script = (init_script or "").strip()
+            self._init_auto_stop = bool(init_auto_stop) and bool(self._init_script)
             self._scheduled_start_at = sched_dt.isoformat() if sched_dt else ""
             self._watchdog_preset = wd_preset
+            self._drive_preset = drv_preset
             self._baseline_endpoints = set(baseline)
             self._rejected_endpoints = set()
             self._acquired_in_watch = False
@@ -1069,6 +1112,8 @@ class WebSniperManager:
         watchdog_preset: dict[str, Any],
         init_script: str,
         source: str,
+        drive_preset: Optional[dict[str, Any]] = None,
+        init_auto_stop: bool = False,
     ) -> tuple[Optional[dict[str, Any]], bool]:
         """Adopt a browser assignment, probe specs/VRAM, inject secrets, configure watchdog & init script.
 
@@ -1121,6 +1166,35 @@ class WebSniperManager:
                 vram_warning = f"显存 {actual_str} 低于目标 {min_vram_gb:g} GB（已按保守模式保留）"
                 self._push_log(vram_warning, "warn")
 
+            # Auto-Mount Drive (Zero-browser DriveFS / RO / cross-account) BEFORE watchdog & init script
+            drive_meta: dict[str, Any] = {}
+            drv = dict(drive_preset or {})
+            if drv.get("enabled") and self._drive_mount_manager is not None:
+                try:
+                    dres = self._drive_mount_manager.start_mount(
+                        session=sess.name or sess.endpoint,
+                        mount_path=str(drv.get("mount_path") or "/content/drive"),
+                        account=account_id,
+                        mode=str(drv.get("mode") or "auto"),
+                        read_only=drv.get("read_only"),
+                        drive_account=str(drv.get("drive_account") or ""),
+                    )
+                    if dres.get("status") == "mounted":
+                        drive_meta["drive_mounted"] = str(dres.get("mount_path") or "/content/drive")
+                        drive_meta["drive_read_only"] = bool(dres.get("read_only", False))
+                        drive_meta["drive_account"] = str(dres.get("drive_account") or "")
+                        self._push_log(
+                            f"已为接管实例 {sess.name} 自动挂载 Google Drive：{drive_meta['drive_mounted']}/MyDrive"
+                            f"（{'只读 RO' if drive_meta['drive_read_only'] else '读写 RW'}）",
+                            "info",
+                        )
+                    else:
+                        drive_meta["drive_status"] = str(dres.get("status") or "pending")
+                        self._push_log(f"接管后自动挂载 Drive 状态：{drive_meta['drive_status']}", "warn")
+                except Exception as drv_exc:
+                    drive_meta["drive_error"] = str(drv_exc)[:180]
+                    self._push_log(f"接管后自动挂载 Drive 失败（实例已保留）：{str(drv_exc)[:160]}", "warn")
+
             # Auto-attach Cloud Watchdog if configured
             watchdog_applied = False
             if watchdog_preset and self._watchdog is not None:
@@ -1145,10 +1219,18 @@ class WebSniperManager:
                             label="web-sniper-init",
                             session=sess.name,
                             auto_create=False,
+                            auto_stop_on_complete=bool(init_auto_stop),
                             account=account_id,
                         )
-                        init_meta = {"init_job_id": job["job_id"], "init_status": "running"}
-                        self._push_log(f"已自动启动接管后初始化长任务：{job['job_id']}", "info")
+                        init_meta = {
+                            "init_job_id": job["job_id"],
+                            "init_status": "running",
+                            "init_auto_stop": bool(init_auto_stop),
+                        }
+                        self._push_log(
+                            f"已自动启动接管后初始化长任务：{job['job_id']}{'（完结自动停机）' if init_auto_stop else ''}",
+                            "info",
+                        )
                     elif hasattr(self._engine, "run_shell"):
                         res = self._engine.run_shell(
                             command=init_script,
@@ -1177,6 +1259,7 @@ class WebSniperManager:
                 "watchdog_applied": watchdog_applied,
                 "vram_warning": vram_warning,
                 "acquired_at": datetime.now(timezone.utc).isoformat(),
+                **drive_meta,
                 **init_meta,
             }
             vram_note = f" · 显存 {vram_gb:.1f} GB" if vram_gb is not None else ""
@@ -1202,12 +1285,18 @@ class WebSniperManager:
         min_vram_gb: float = 0.0,
         auto_reject_low_vram: bool = False,
         init_script: str = "",
+        init_auto_stop: bool = False,
         max_runtime_minutes: Optional[int] = None,
         idle_stop_minutes: Optional[int] = None,
         spending_cap_cu: Optional[float] = None,
         keep_paths: str = "",
         keep_dest_dir: str = "",
         keep_local_dir: str = "",
+        auto_mount_drive: bool = False,
+        drive_mount_path: str = "/content/drive",
+        drive_read_only: Optional[bool] = None,
+        drive_account: str = "",
+        drive_mode: str = "auto",
         only_unmanaged: bool = False,
     ) -> dict[str, Any]:
         """Scan current cloud assignments immediately and adopt any unmanaged browser runtime."""
@@ -1255,6 +1344,18 @@ class WebSniperManager:
         if (keep_local_dir or "").strip():
             wd_preset["keep_local_dir"] = keep_local_dir.strip()
 
+        drv_preset: dict[str, Any] = (
+            {
+                "enabled": True,
+                "mount_path": (drive_mount_path or "/content/drive").strip() or "/content/drive",
+                "read_only": None if drive_read_only is None else bool(drive_read_only),
+                "drive_account": (drive_account or "").strip(),
+                "mode": (drive_mode or "auto").strip().lower() or "auto",
+            }
+            if auto_mount_drive
+            else {}
+        )
+
         adopted, rejected = self._run_post_adopt_pipeline(
             target_assignment,
             account_id=aid,
@@ -1265,6 +1366,8 @@ class WebSniperManager:
             watchdog_preset=wd_preset,
             init_script=(init_script or "").strip(),
             source="manual_adopt_now",
+            drive_preset=drv_preset,
+            init_auto_stop=bool(init_auto_stop),
         )
         if rejected or adopted is None:
             return {"ok": False, "rejected_for_vram": True, **self.get_status()}
@@ -1302,7 +1405,9 @@ class WebSniperManager:
             min_vram_gb = self._min_vram_gb
             auto_reject = self._auto_reject_low_vram
             wd_preset = dict(self._watchdog_preset)
+            drv_preset = dict(self._drive_preset)
             init_script = self._init_script
+            init_auto_stop = bool(self._init_auto_stop)
             self._checks += 1
 
         assignments = self._list_assignments_fn(aid)
@@ -1355,6 +1460,8 @@ class WebSniperManager:
                     watchdog_preset=wd_preset,
                     init_script=init_script,
                     source=source,
+                    drive_preset=drv_preset,
+                    init_auto_stop=init_auto_stop,
                 )
             except Exception as exc:
                 with self._lock:
@@ -1709,7 +1816,9 @@ class WebSniperManager:
                 "extension_interval": self._extension_interval,
                 "scheduled_start_at": self._scheduled_start_at,
                 "has_init_script": bool(self._init_script),
+                "init_auto_stop": bool(self._init_auto_stop),
                 "watchdog_preset": dict(self._watchdog_preset),
+                "drive_preset": dict(self._drive_preset),
                 "checks": self._checks,
                 "webhook_hits": self._webhook_hits,
                 "last_webhook_at": self._last_webhook_at,
