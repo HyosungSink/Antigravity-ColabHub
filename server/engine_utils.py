@@ -446,13 +446,20 @@ def truncate_text(text: str, limit: int = MAX_OUTPUT_CHARS) -> tuple[str, bool]:
 
 
 def format_assignment_error(exc: Exception, accel: Accelerator) -> str:
+    raw_detail = str(getattr(exc, "raw_error_detail", "") or str(exc) or "").strip()
     if isinstance(exc, TooManyAssignmentsError):
+        detail_suffix = f"（Google 原始返回：{raw_detail[:160]}）" if raw_detail else ""
         return (
-            "创建被拒绝（412）：当前活跃实例数达到上限，或该型号暂时无可用配额。"
-            "请先停止闲置服务器或更换型号重试。"
+            f"创建被拒绝（412）：当前活跃实例数达到上限，或该型号暂时无可用配额{detail_suffix}。"
+            "请先停止闲置服务器或检查 Colab 网页端「管理会话」后重试。"
         )
     if isinstance(exc, ColabRequestError):
-        if get_status_code(exc) == 400 and accel != Accelerator.NONE:
+        status = get_status_code(exc)
+        if status == 412 or getattr(exc, "grpc_code", None) == 9:
+            return (
+                f"创建被 Google 前置条件拒绝（FAILED_PRECONDITION / 412）：{raw_detail[:180]}"
+            )
+        if status == 400 and accel != Accelerator.NONE:
             return (
                 f"当前账号套餐不支持或暂无配额创建 {accel.value}，"
                 "请尝试其他可用型号（如 T4 / L4 / CPU）。"

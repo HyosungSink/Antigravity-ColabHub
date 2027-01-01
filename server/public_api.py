@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import threading
 import time
 import uuid
@@ -87,6 +88,107 @@ _GRPC_TO_HTTP_STATUS: dict[int, int] = {
 _SPECS_CACHE_TTL_SEC = 600.0
 _specs_mem_cache_lock = threading.Lock()
 _specs_mem_cache: dict[str, tuple[float, list[dict[str, Any]]]] = {}
+
+
+_TOO_MANY_RUNTIMES_RE = re.compile(
+    r"too\s+many|too_many_runtimes|too_many_assignments|"
+    r"max(?:imum)?\s+(?:concurrent\s+)?(?:active\s+)?(?:sessions?|runtimes?|assignments?)|"
+    r"concurrent\s+(?:sessions?|runtimes?|assignments?)\s+limit|"
+    r"(?:sessions?|runtimes?|assignments?)\s+limit\s+(?:reached|exceeded)|"
+    r"terminate\s+(?:other|an\s+existing)\s+sessions?",
+    flags=re.I,
+)
+
+
+def _is_explicit_too_many_message(text: str) -> bool:
+    return bool(text and _TOO_MANY_RUNTIMES_RE.search(text))
+
+
+def _extract_google_error_detail(fallback_msg: str, body: Any = None) -> str:
+    """Extract concise human-readable Google API error message + ErrorInfo reason from op.error or JSON HTTP body."""
+    parsed: Any = body
+    if isinstance(body, str) and body.strip():
+        cleaned = body.lstrip(")]}'\n ").strip()
+        try:
+            parsed = json.loads(cleaned)
+        except Exception:
+            parsed = None
+
+    err_obj: Optional[dict[str, Any]] = None
+    if isinstance(parsed, dict):
+        if isinstance(parsed.get("error"), dict):
+            err_obj = parsed["error"]
+        elif any(k in parsed for k in ("message", "status", "details", "code")):
+            err_obj = parsed
+
+    msg = ""
+    status_str = ""
+    reasons: list[str] = []
+    if err_obj is not None:
+        raw_m = str(err_obj.get("message") or "").strip()
+        if raw_m:
+            msg = raw_m
+        raw_s = str(err_obj.get("status") or "").strip()
+        if raw_s:
+            status_str = raw_s
+        details = err_obj.get("details")
+        if isinstance(details, list):
+            for item in details:
+                if not isinstance(item, dict):
+                    continue
+                r = str(item.get("reason") or "").strip()
+                if r and r not in reasons:
+                    reasons.append(r)
+                detail_msg = str(item.get("detail") or item.get("description") or "").strip()
+                if detail_msg and detail_msg not in msg and len(reasons) < 3:
+                    reasons.append(detail_msg[:80])
+
+    if not msg:
+        msg = str(fallback_msg or "").strip()
+    msg = re.sub(r"\s+", " ", msg).strip()
+    parts: list[str] = []
+    if status_str and status_str.upper() not in msg.upper():
+        parts.append(status_str)
+    if msg:
+        parts.append(msg)
+    if reasons:
+        reason_str = ", ".join(reasons[:3])
+        if reason_str.lower() not in msg.lower():
+            parts.append(f"[{reason_str}]")
+    out = " ".join(parts).strip()
+    return out[:220]
+
+
+def _make_precondition_exception(
+    detail: str,
+    *,
+    raw_exc: Optional[ColabRequestError] = None,
+    response_body: Optional[str] = None,
+) -> Exception:
+    """Return TooManyAssignmentsError only for explicit concurrency-limit messages; keep raw FAILED_PRECONDITION otherwise."""
+    clean_detail = (detail or "").strip() or "FAILED_PRECONDITION"
+    if _is_explicit_too_many_message(clean_detail):
+        err: Exception = TooManyAssignmentsError(clean_detail)
+        setattr(err, "grpc_code", 9)
+        setattr(err, "raw_error_detail", clean_detail)
+        return err
+    if raw_exc is not None:
+        setattr(raw_exc, "grpc_code", 9)
+        setattr(raw_exc, "raw_error_detail", clean_detail)
+        return raw_exc
+    fake_resp = requests.Response()
+    fake_resp.status_code = 412
+    fake_resp.reason = clean_detail[:120]
+    fake_resp.headers["X-ColabHub-Grpc-Code"] = "9"
+    err = ColabRequestError(
+        f"FAILED_PRECONDITION: {clean_detail}",
+        request=None,
+        response=fake_resp,
+        response_body=response_body,
+    )
+    setattr(err, "grpc_code", 9)
+    setattr(err, "raw_error_detail", clean_detail)
+    return err
 
 
 def clear_specs_mem_cache(account_id: Optional[str] = None) -> None:
@@ -368,7 +470,10 @@ class DualEngineClient(Client):
             except (ColabRequestError, requests.exceptions.ReadTimeout) as exc:
                 status = get_status_code(exc) if isinstance(exc, ColabRequestError) else None
                 if status == 412:
-                    raise TooManyAssignmentsError(str(exc)) from exc
+                    detail = _extract_google_error_detail(
+                        str(exc), getattr(exc, "response_body", None)
+                    )
+                    raise _make_precondition_exception(detail, raw_exc=exc) from exc
                 retryable = isinstance(exc, requests.exceptions.ReadTimeout) or status in (
                     502,
                     503,
@@ -626,8 +731,12 @@ class DualEngineClient(Client):
         if op.error is not None:
             code = int(op.error.code or 500)
             msg = op.error.message or "Colab Public API 创建实例失败"
+            raw_err_obj = op_dict.get("error") if isinstance(op_dict, dict) else None
+            detail = _extract_google_error_detail(msg, raw_err_obj or op.model_dump())
             if code == 9:
-                raise TooManyAssignmentsError(msg)
+                raise _make_precondition_exception(
+                    detail, response_body=op.model_dump_json()
+                )
             if code == 6:
                 rt = self.get_runtime(f"runtimes/{runtime_id}")
                 ep = rt.connection_info.endpoint or rt.name.removeprefix("runtimes/")
@@ -639,19 +748,20 @@ class DualEngineClient(Client):
                 object.__setattr__(assign_obj, "runtime_name", rt.name)
                 return assign_obj
             fake_resp = requests.Response()
-            if code == 8 and any(k in msg.lower() for k in ("rate limit", "too many requests")):
+            if code == 8 and any(k in detail.lower() for k in ("rate limit", "too many requests")):
                 fake_resp.status_code = 429
             else:
                 fake_resp.status_code = _GRPC_TO_HTTP_STATUS.get(code, 500)
-            fake_resp.reason = msg
+            fake_resp.reason = detail[:120]
             fake_resp.headers["X-ColabHub-Grpc-Code"] = str(code)
             err = ColabRequestError(
-                msg,
+                detail or msg,
                 request=None,
                 response=fake_resp,
                 response_body=op.model_dump_json(),
             )
             setattr(err, "grpc_code", code)
+            setattr(err, "raw_error_detail", detail)
             raise err
 
         if isinstance(op.response, dict) and (

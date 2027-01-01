@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 import re
 import subprocess
 import sys
@@ -27,7 +28,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Optional
 
-from colab_cli.client import shape_display_label
+from colab_cli.client import TooManyAssignmentsError, shape_display_label
 
 from auth_adapter import (
     create_colab_client,
@@ -150,8 +151,87 @@ def _is_rate_limit_error(exc: Exception) -> bool:
     return False
 
 
-def _format_sniper_attempt_error(exc: Exception, hw_name: str) -> str:
-    """Turn raw HTTP/gRPC exceptions into concise, readable Chinese sniper logs."""
+def _extract_raw_error_detail(exc: Exception) -> str:
+    """Return the most informative raw Google error message/reason from an exception chain."""
+    for cur in _iter_exception_chain(exc):
+        raw = str(getattr(cur, "raw_error_detail", "") or "").strip()
+        if raw:
+            return re.sub(r"\s+", " ", raw)[:180]
+        body = str(getattr(cur, "response_body", "") or "").strip()
+        if body:
+            try:
+                parsed = json.loads(body.lstrip(")]}'\n "))
+                if isinstance(parsed, dict):
+                    err_obj = parsed.get("error") if isinstance(parsed.get("error"), dict) else parsed
+                    m = str(err_obj.get("message") or "").strip()
+                    reasons: list[str] = []
+                    for item in (err_obj.get("details") or []):
+                        if isinstance(item, dict) and item.get("reason"):
+                            r = str(item["reason"]).strip()
+                            if r and r not in reasons:
+                                reasons.append(r)
+                    if m:
+                        if reasons:
+                            return re.sub(r"\s+", " ", f"{m} [{', '.join(reasons[:2])}]")[:180]
+                        return re.sub(r"\s+", " ", m)[:180]
+            except Exception:
+                pass
+    text = re.sub(r"\s+", " ", str(exc or "")).strip()
+    return text[:180]
+
+
+def _is_precondition_error(exc: Exception) -> bool:
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, TooManyAssignmentsError):
+            return True
+        if getattr(cur, "grpc_code", None) == 9:
+            return True
+        resp = getattr(cur, "response", None)
+        if resp is not None:
+            if getattr(resp, "status_code", None) == 412:
+                return True
+            hdrs = getattr(resp, "headers", None) or {}
+            for hk, hv in hdrs.items():
+                if str(hk).lower() == "x-colabhub-grpc-code" and str(hv).strip() == "9":
+                    return True
+        low = str(cur or "").lower()
+        if "failed_precondition" in low or "412" in low or "too many" in low:
+            return True
+    return False
+
+
+def _is_explicit_too_many_error(exc: Exception, raw_detail: str) -> bool:
+    for cur in _iter_exception_chain(exc):
+        if isinstance(cur, TooManyAssignmentsError):
+            return True
+    low = (raw_detail or "").lower()
+    return bool(
+        re.search(
+            r"too\s+many|too_many_runtimes|too_many_assignments|"
+            r"max(?:imum)?\s+(?:concurrent\s+)?(?:active\s+)?(?:sessions?|runtimes?|assignments?)|"
+            r"terminate\s+(?:other|an\s+existing)\s+sessions?",
+            low,
+        )
+    )
+
+
+def compute_precondition_cooldown_seconds(base_interval: int, consecutive_zero_active: int) -> int:
+    """Progressive cooldown when Google returns FAILED_PRECONDITION while API reports 0 active runtimes."""
+    base = max(MIN_SNIPER_INTERVAL_SEC, min(MAX_SNIPER_INTERVAL_SEC, int(base_interval or 30)))
+    streak = max(0, int(consecutive_zero_active or 0))
+    if streak <= 1:
+        return base
+    if streak == 2:
+        return min(MAX_SNIPER_INTERVAL_SEC, max(base, 60))
+    if streak == 3:
+        return min(MAX_SNIPER_INTERVAL_SEC, max(base, 120))
+    return min(MAX_SNIPER_INTERVAL_SEC, max(base, 180))
+
+
+def _format_sniper_attempt_error(
+    exc: Exception, hw_name: str, *, active_count: Optional[int] = None
+) -> str:
+    """Turn raw HTTP/gRPC exceptions into concise, readable Chinese sniper logs without hiding Google's raw reason."""
     msg = str(exc or "").strip()
     low = msg.lower()
     if _is_public_api_stockout(exc) or any(
@@ -161,8 +241,18 @@ def _format_sniper_attempt_error(exc: Exception, hw_name: str) -> str:
     if _is_rate_limit_error(exc):
         ra = _extract_retry_after_seconds(exc)
         return f"触发 Google 速率限制 HTTP 429{f'（建议冷却 {ra}s）' if ra else ''}"
-    if "412" in low or "too many" in low or "上限" in msg or getattr(exc, "grpc_code", None) == 9:
-        return "账号已达同时运行实例数量上限"
+    if _is_precondition_error(exc):
+        raw_detail = _extract_raw_error_detail(exc)
+        zero_hint = (
+            "；API 当前查得活跃实例为 0，可能是 Colab 网页端残留会话或短期分配冷却"
+            if active_count == 0
+            else ""
+        )
+        if _is_explicit_too_many_error(exc, raw_detail):
+            detail_part = f"（Google 原始返回：{raw_detail}）" if raw_detail else ""
+            return f"账号已达同时运行实例数量上限{detail_part}{zero_hint}"
+        detail_part = raw_detail or msg[:140] or "FAILED_PRECONDITION"
+        return f"Google 前置条件拦截（FAILED_PRECONDITION / 412）：{detail_part}{zero_hint}"
     if "/tun/m/assign" in low and any(k in low for k in ("503", "502", "504", "timed out", "timeout")):
         return "旧通道 /tun/m/assign 超时 503（建议初始化 Public API v1beta 或切「网页抢卡」）"
     if "timed out" in low or "timeout" in low:
@@ -414,6 +504,8 @@ class SniperQueueManager:
         self._interval = 30
         self._attempts = 0
         self._consecutive_429 = 0
+        self._consecutive_zero_precondition = 0
+        self._last_attempt_active_count: Optional[int] = None
         self._backoff_seconds = 0
         self._next_attempt_at = ""
         self._active_engine = ""
@@ -972,6 +1064,7 @@ class SniperQueueManager:
             self._interval = clamped_interval
             self._attempts = 0
             self._consecutive_429 = 0
+            self._consecutive_zero_precondition = 0
             self._backoff_seconds = 0
             self._next_attempt_at = sched_dt.isoformat() if sched_dt else ""
             self._active_engine = ""
@@ -1267,6 +1360,7 @@ class SniperQueueManager:
         hw_name = target["accelerator"]
         high_mem = bool(target["high_mem"])
         before_eps = self._list_endpoints_fn(aid)
+        self._last_attempt_active_count = len(before_eps) if before_eps is not None else None
 
         sess = None
         create_kw: dict[str, Any] = {
@@ -1525,6 +1619,7 @@ class SniperQueueManager:
                 round_errors: list[str] = []
                 round_failures: list[tuple[str, str, str]] = []
                 saw_429 = False
+                saw_zero_active_precondition = False
                 max_retry_after: Optional[int] = None
                 rate_limited_accounts: set[str] = set()
                 abort_round = False
@@ -1662,6 +1757,7 @@ class SniperQueueManager:
                                 if run_id != self._run_id:
                                     return
                                 self._consecutive_429 = 0
+                                self._consecutive_zero_precondition = 0
                                 self._backoff_seconds = 0
                                 self._next_attempt_at = ""
                                 self._last_error = ""
@@ -1677,14 +1773,19 @@ class SniperQueueManager:
                             return
 
                         if exc is not None:
+                            active_cnt = self._last_attempt_active_count
                             if _is_rate_limit_error(exc):
                                 saw_429 = True
                                 rate_limited_accounts.add(acct["id"])
                                 ra = _extract_retry_after_seconds(exc)
                                 if ra is not None:
                                     max_retry_after = max(max_retry_after or 0, ra)
+                            elif _is_precondition_error(exc) and active_cnt == 0:
+                                saw_zero_active_precondition = True
                             tag = f"{hw_name}/{acct['label']}"
-                            clean_err = _format_sniper_attempt_error(exc, hw_name)
+                            clean_err = _format_sniper_attempt_error(
+                                exc, hw_name, active_count=active_cnt
+                            )
                             err_item = f"[{tag} · {attempt_elapsed:.1f}s] {clean_err}"
                             round_errors.append(err_item)
                             round_failures.append((hw_name, acct["label"], err_item))
@@ -1745,6 +1846,7 @@ class SniperQueueManager:
                         else:
                             phase_log_msg = f"错峰变频：进入{op_after['label_zh']}，采用标准 {effective_base}s 轮询"
 
+                precondition_cooldown_note = ""
                 with self._lock:
                     if run_id != self._run_id:
                         return
@@ -1752,10 +1854,27 @@ class SniperQueueManager:
                         self._consecutive_429 += 1
                     else:
                         self._consecutive_429 = 0
+                    if saw_zero_active_precondition and not saw_429:
+                        self._consecutive_zero_precondition += 1
+                    else:
+                        self._consecutive_zero_precondition = 0
                     wait_sec = compute_backoff_seconds(
                         effective_base, self._consecutive_429, retry_after=max_retry_after
                     )
-                    self._backoff_seconds = wait_sec if (saw_429 or max_retry_after) else 0
+                    precond_wait = 0
+                    if self._consecutive_zero_precondition >= 2 and not saw_429:
+                        precond_wait = compute_precondition_cooldown_seconds(
+                            effective_base, self._consecutive_zero_precondition
+                        )
+                        if precond_wait > wait_sec:
+                            wait_sec = precond_wait
+                            precondition_cooldown_note = (
+                                f"连续 {self._consecutive_zero_precondition} 轮在 0 台活跃实例下触发 Google 前置条件拦截（FAILED_PRECONDITION），"
+                                f"自动延长冷却至 {wait_sec}s（建议检查 Colab 网页端「管理会话」或稍候再试）"
+                            )
+                    self._backoff_seconds = (
+                        wait_sec if (saw_429 or max_retry_after or precond_wait > effective_base) else 0
+                    )
                     next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
                     self._next_attempt_at = next_dt.isoformat()
                     self._last_error = err_summary[:260]
@@ -1764,19 +1883,24 @@ class SniperQueueManager:
                         if (op_after is not None and eff_off_peak_mode != "off")
                         else ""
                     )
-                    backoff_hint = (
-                        f"（触发 429 退避至 {wait_sec}s）" if saw_429 else f"（{wait_sec}s 后重试{phase_tag}）"
-                    )
+                    if saw_429:
+                        backoff_hint = f"（触发 429 退避至 {wait_sec}s）"
+                    elif precond_wait > effective_base:
+                        backoff_hint = f"（前置条件冷却 {wait_sec}s）"
+                    else:
+                        backoff_hint = f"（{wait_sec}s 后重试{phase_tag}）"
                     self._status_text = f"第 {attempt_no} 轮未获分配 {backoff_hint}"
 
                 if phase_log_msg:
                     self._push_log(phase_log_msg, "info", attempt=attempt_no)
+                if precondition_cooldown_note:
+                    self._push_log(precondition_cooldown_note, "warn", hardware=primary_hw, attempt=attempt_no)
                 if len(round_failures) > 1:
                     # Archive every chip/account failure in multi-target rounds so no chip log is truncated
                     for fail_hw, fail_acct, fail_detail in round_failures:
                         self._push_log(
                             f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{fail_detail}",
-                            "warn" if saw_429 else "info",
+                            "warn" if (saw_429 or saw_zero_active_precondition) else "info",
                             hardware=fail_hw,
                             attempt=attempt_no,
                             account=fail_acct,
@@ -1785,8 +1909,8 @@ class SniperQueueManager:
                     single_hw = round_failures[0][0] if round_failures else primary_hw
                     single_acct = round_failures[0][1] if round_failures else ""
                     self._push_log(
-                        f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:220]}",
-                        "warn" if saw_429 else "info",
+                        f"第 {attempt_no} 轮未获分配{(' [429退避 ' + str(wait_sec) + 's]') if saw_429 else ''}：{err_summary[:280]}",
+                        "warn" if (saw_429 or saw_zero_active_precondition) else "info",
                         hardware=single_hw,
                         attempt=attempt_no,
                         account=single_acct,

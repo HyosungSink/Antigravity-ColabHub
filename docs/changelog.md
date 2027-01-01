@@ -1,5 +1,12 @@
 # 更新日志
 
+## v1.6.7
+
+- **完整透出 Google `FAILED_PRECONDITION`（`code=9` / `412`）原始报错并增加 0 实例冷却退避（`server/public_api.py`、`server/sniper.py`、`server/engine_utils.py`）**：
+  - 不再将 Public API 返回的所有 gRPC `code = 9`（`FAILED_PRECONDITION`）或 HTTP `412` 一刀切翻译为「账号已达同时运行实例数量上限」，现完整提取并打印 Google 返回的原始 `op.error.message` 与 `ErrorInfo.reason`；仅当 Google 明确提示并发/会话数量上限时标注上限并同时附上原始原文。
+  - 当 API 查得当前活跃实例为 `0` 台却连续触发 `FAILED_PRECONDITION` 时，自动在日志提示排查 Colab 网页端残留会话或短期分配冷却，并按 `30s → 60s → 120s → 180s` 渐进拉长冷却间隔，避免高频硬撞风控。
+  - 单元测试默认静音 macOS `osascript` 桌面通知，避免测试弹出误导性提示。
+
 ## v1.6.6
 
 - **优化抢卡表单文案并修复高内存参考费率倒挂（`ui/src/views/sniper.ts`、`server/pricing.py`）**：

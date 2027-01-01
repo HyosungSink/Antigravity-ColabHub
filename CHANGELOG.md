@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.6.7 (2027-01-01)
+- **Preserve Raw Google `FAILED_PRECONDITION` (`code=9` / HTTP `412`) Errors & Zero-Active Cooldown (`server/public_api.py`, `server/sniper.py`, `server/engine_utils.py`)**:
+  - Stopped blindly translating every Public API gRPC `code = 9` (`FAILED_PRECONDITION`) or HTTP `412` into `"账号已达同时运行实例数量上限"`: now extracts and preserves Google's raw `op.error.message` and `google.rpc.ErrorInfo.reason`, only raising `TooManyAssignmentsError` when Google explicitly reports a concurrency/session limit while still printing Google's exact raw error string in sniper logs and UI alerts.
+  - Added zero-active precondition diagnostics & progressive cooldown (`compute_precondition_cooldown_seconds`: `30s -> 60s -> 120s -> 180s`) when Google rejects allocation with `FAILED_PRECONDITION` despite `0` active API runtimes, preventing tight 30s loops against temporary Google cooldowns or lingering web sessions.
+  - Added pytest notification suppression (`COLABHUB_DISABLE_NOTIFICATIONS=1` / `PYTEST_CURRENT_TEST`) so unit tests never pop real macOS desktop notifications.
+
 ## v1.6.6 (2027-01-01)
 - **Clearer Sniper UI Copy & High-RAM Rate Scaling (`ui/src/views/sniper.ts`, `server/pricing.py`)**:
   - Replaced jargony fallback queue labels (`伴生扩展顺位回退队列（可选）` / `优先级回退队列（可选）`) with plain, self-explanatory `备选显卡（可选）` (`Fallback GPUs (Optional)`) and explicit placeholder guidance (`留空只抢目标卡，可填如 G4,A100`).

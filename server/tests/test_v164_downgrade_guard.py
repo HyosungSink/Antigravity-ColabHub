@@ -246,8 +246,8 @@ def test_extension_content_and_background_guard_ordering():
     bg_js = (REPO_ROOT / "extension" / "background.js").read_text(encoding="utf-8")
     manifest = json.loads((REPO_ROOT / "extension" / "manifest.json").read_text(encoding="utf-8"))
 
-    assert manifest["version"] == "1.6.6"
-    assert 'EXT_VERSION = "1.6.6"' in bg_js
+    assert manifest["version"] == "1.6.7"
+    assert 'EXT_VERSION = "1.6.7"' in bg_js
 
     # Key handlers present in content.js
     for symbol in (
