@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.3.2
+
+### 修复
+- **Chrome 伴生扩展实机 Google Colab DOM 适配**：
+  - 修复 `extension/content.js` 中 `queryAllDeep(selector, root)` 漏遍历根节点自身 `shadowRoot` 导致无法定位 `colab-connect-button` 按钮的问题。
+  - 新增 `dispatchClosureClick()`（`mouseover` → `mousedown` → `mouseup`）完整鼠标事件序列，解决 Google Closure UI 顶栏 `#runtime-menu-button` 与「更改运行时类型」菜单项不响应单纯 `.click()` 的问题。
+  - 修复 `selectHardwareInDialog()` 兼容 Material Web `mwc-radio` 的 `value="GPU,H100"` / `TPU,V6E1` 与 `opacity: 0` 原生单选/开关输入可见性判定；`triggerConnectButton()` 兼容 `连接 H100 高 RAM` 等中文前缀与 `colab-toolbar-button#connect`，`extension/background.js` 兼容 `/notebook#create=true` 路径，并优化 `/pair` 引导页内联代码排版与 5 分钟有效期提示。
+
 ## v1.3.1
 
 ### 新增

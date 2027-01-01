@@ -35,8 +35,12 @@
 
   function queryAllDeep(selector, root = document) {
     const out = [];
+    const seenRoots = new Set();
     const visit = (node) => {
-      if (!node || !node.querySelectorAll) return;
+      if (!node || seenRoots.has(node)) return;
+      seenRoots.add(node);
+      if (node.shadowRoot) visit(node.shadowRoot);
+      if (!node.querySelectorAll) return;
       try {
         out.push(...node.querySelectorAll(selector));
       } catch {}
@@ -47,6 +51,27 @@
     };
     visit(root);
     return out;
+  }
+
+  function dispatchClosureClick(el) {
+    if (!el) return;
+    const r = el.getBoundingClientRect();
+    const base = {
+      bubbles: true,
+      cancelable: true,
+      composed: true,
+      view: window,
+      button: 0,
+      clientX: r.left + r.width / 2,
+      clientY: r.top + r.height / 2,
+    };
+    el.dispatchEvent(new MouseEvent("mouseover", { ...base, buttons: 0 }));
+    el.dispatchEvent(new MouseEvent("mousedown", { ...base, buttons: 1 }));
+    el.dispatchEvent(new MouseEvent("mouseup", { ...base, buttons: 0 }));
+    const cls = typeof el.className === "string" ? el.className : "";
+    if (!cls.includes("goog-menu-button") && !cls.includes("goog-menuitem")) {
+      el.click();
+    }
   }
 
   // Extract visible human text recursively across Shadow DOM while ignoring <style>/<script>/<template>
@@ -199,7 +224,9 @@
       (el) => isVisible(el)
     );
     if (byId) return byId;
-    const menuBtns = queryAllDeep("colab-menu-button, .goog-menu-button, [role='menubar'] [role='menuitem']");
+    const menuBtns = queryAllDeep(
+      "colab-menu-button, .goog-menu-button, [role='menubar'] button, [role='menubar'] [role='button'], [role='menubar'] [role='menuitem']"
+    );
     for (const btn of menuBtns) {
       if (!isVisible(btn)) continue;
       const txt = getDeepText(btn).trim();
@@ -345,8 +372,8 @@
         txt.includes("ランタイムのタイプを変更") ||
         txt.includes("런타임 유형 변경")
       ) {
-        item.click();
-        await sleep(450);
+        dispatchClosureClick(item);
+        await sleep(500);
         return true;
       }
     }
@@ -361,8 +388,8 @@
       runtimeMenu = findRuntimeMenuButton();
     }
     if (runtimeMenu && isVisible(runtimeMenu)) {
-      runtimeMenu.click();
-      await sleep(350);
+      dispatchClosureClick(runtimeMenu);
+      await sleep(380);
       if (await clickChangeRuntimeMenuItem()) {
         return true;
       }
@@ -373,8 +400,8 @@
     // Path 2: Collapsed top-bar fallback -> top-right colab-connect-button dropdown arrow
     const dropdownBtn = findConnectDropdownButton();
     if (dropdownBtn && isVisible(dropdownBtn)) {
-      dropdownBtn.click();
-      await sleep(350);
+      dispatchClosureClick(dropdownBtn);
+      await sleep(380);
       if (await clickChangeRuntimeMenuItem()) {
         return true;
       }
@@ -407,25 +434,38 @@
       A100: /\ba100\b/i,
       L4: /\bl4\b/i,
       T4: /\bt4\b/i,
-      V5E1: /\bv5e\b|\bv5e-?1\b/i,
-      V6E1: /\bv6e\b|\bv6e-?1\b/i,
+      V5E1: /\bv5e-?1\b|\bv5e\b/i,
+      V6E1: /\bv6e-?1\b|\bv6e\b/i,
       CPU: /\bcpu\b/i,
     };
     const re = matchers[targetUpper] || new RegExp(`\\b${escapeRe(targetUpper)}\\b`, "i");
 
-    // Inspect each individual radio control directly so we never click a group container's first radio (CPU)
-    const radios = queryAllDeep('md-radio, mwc-radio, input[type="radio"], [role="radio"]', dlg);
+    // Inspect each individual radio control directly so we never click a group container's first radio (CPU).
+    // Material Web (mwc-radio / md-radio) sets opacity: 0 on its native <input> while the host holds value="GPU,H100"
+    // and the inner <input> holds aria-label="H100 GPU".
+    const radios = queryAllDeep('mwc-radio, md-radio, input[type="radio"], [role="radio"]', dlg);
     let selected = false;
     for (const radio of radios) {
-      if (!isVisible(radio)) continue;
-      const ariaLbl = String(radio.getAttribute("aria-label") || "").trim();
+      const rootNode = radio.getRootNode ? radio.getRootNode() : null;
+      const shadowHost = rootNode instanceof ShadowRoot ? rootNode.host : null;
+      const visTarget = radio.tagName === "INPUT" && shadowHost ? shadowHost : radio;
+      if (!isVisible(visTarget)) continue;
+
+      const innerInput = radio.shadowRoot ? radio.shadowRoot.querySelector('input[type="radio"]') : null;
+      const rawVal = String(
+        radio.value || radio.getAttribute("value") || (innerInput ? innerInput.value : "") || ""
+      ).trim();
+      const valText = rawVal.replace(/[,_/]+/g, " ");
+      const ariaLbl = String(
+        radio.getAttribute("aria-label") ||
+          (innerInput ? innerInput.getAttribute("aria-label") : "") ||
+          (shadowHost ? shadowHost.getAttribute("aria-label") : "") ||
+          ""
+      ).trim();
       const radioId = radio.getAttribute("id") || "";
       let labelEl = radio.closest("label");
-      if (!labelEl && radioId) {
-        const rootNode = radio.getRootNode();
-        if (rootNode && rootNode.querySelector) {
-          labelEl = rootNode.querySelector(`label[for="${CSS.escape(radioId)}"]`);
-        }
+      if (!labelEl && radioId && rootNode && rootNode.querySelector) {
+        labelEl = rootNode.querySelector(`label[for="${CSS.escape(radioId)}"]`);
       }
       // Only inspect parent container if it contains a single radio button (avoid radio-group container)
       const parent = radio.parentElement;
@@ -434,6 +474,7 @@
           ? parent
           : null;
       const candidateText = [
+        valText,
         ariaLbl,
         labelEl ? getDeepText(labelEl) : "",
         singleParent ? getDeepText(singleParent) : "",
@@ -444,16 +485,27 @@
 
       if (!candidateText || !re.test(candidateText)) continue;
 
-      if (radio.disabled || radio.getAttribute("aria-disabled") === "true") {
+      const isDisabled = Boolean(
+        radio.disabled ||
+          radio.getAttribute("aria-disabled") === "true" ||
+          (innerInput && innerInput.disabled) ||
+          (shadowHost && (shadowHost.disabled || shadowHost.getAttribute("aria-disabled") === "true"))
+      );
+      if (isDisabled) {
         return { ok: false, unavailable: true, reason: `目标规格 ${targetUpper} 当前在网页弹窗中不可选` };
       }
-      radio.click();
+      const clickEl = innerInput || radio;
+      clickEl.click();
       await sleep(220);
       const isChecked =
         radio.checked === true ||
+        (innerInput && innerInput.checked === true) ||
         radio.getAttribute("aria-checked") === "true" ||
         radio.hasAttribute("checked");
-      if (!isChecked && (labelEl || singleParent)) {
+      if (!isChecked && radio !== clickEl) {
+        radio.click();
+        await sleep(200);
+      } else if (!isChecked && (labelEl || singleParent)) {
         (labelEl || singleParent).click();
         await sleep(200);
       }
@@ -466,12 +518,22 @@
     }
 
     // Sync High-RAM toggle cleanly (turn ON when highMem=true, turn OFF when highMem=false)
-    const switches = queryAllDeep('md-switch, mwc-switch, input[type="checkbox"]', dlg);
+    const switches = queryAllDeep('md-switch, mwc-switch, input[type="checkbox"], [role="switch"]', dlg);
     for (const sw of switches) {
-      const ctx = getDeepText(sw.closest("label") || sw.parentElement).toLowerCase();
+      const innerSw = sw.shadowRoot ? sw.shadowRoot.querySelector('input, [role="switch"]') : null;
+      const ctx = [
+        sw.getAttribute("aria-label") || "",
+        innerSw ? innerSw.getAttribute("aria-label") || "" : "",
+        getDeepText(sw.closest("label") || sw.parentElement),
+      ]
+        .join(" ")
+        .toLowerCase();
       if (ctx.includes("high-ram") || ctx.includes("高 ram") || ctx.includes("高内存")) {
         const isOn =
-          sw.selected === true || sw.checked === true || sw.getAttribute("aria-checked") === "true";
+          sw.selected === true ||
+          sw.checked === true ||
+          (innerSw && innerSw.checked === true) ||
+          sw.getAttribute("aria-checked") === "true";
         if (Boolean(highMem) !== isOn && !sw.disabled && sw.getAttribute("aria-disabled") !== "true") {
           sw.click();
           await sleep(150);
@@ -496,31 +558,42 @@
   async function triggerConnectButton() {
     const host = document.querySelector("colab-connect-button");
     if (!host) return false;
-    const candidates = queryAllDeep("button, colab-toolbar-button", host);
+    const candidates = queryAllDeep("colab-toolbar-button#connect, md-text-button, colab-toolbar-button, button", host);
     for (const btn of candidates) {
       if (!isVisible(btn)) continue;
-      const txt = getDeepText(btn).trim().toLowerCase();
-      if (!txt) continue;
-      // Never click Disconnect / Manage sessions buttons
+      const meta = getControlMeta(btn);
+      const txt = meta.text.trim().toLowerCase();
+      const combined = `${meta.label} ${txt}`.toLowerCase();
+      if (!combined.trim()) continue;
+      // Never click Disconnect / Manage sessions / Additional connection options dropdown
       if (
-        txt.includes("disconnect") ||
-        txt.includes("断开") ||
-        txt.includes("中斷") ||
-        txt.includes("manage") ||
-        txt.includes("管理会话") ||
-        txt.includes("terminate")
+        combined.includes("disconnect") ||
+        combined.includes("断开") ||
+        combined.includes("中斷") ||
+        combined.includes("manage") ||
+        combined.includes("管理会话") ||
+        combined.includes("terminate") ||
+        combined.includes("connect-dropdown") ||
+        combined.includes("additional connection") ||
+        combined.includes("其他连接选项") ||
+        combined.includes("其他連線選項")
       ) {
         continue;
       }
       if (
+        btn.id === "connect" ||
         txt === "connect" ||
         txt === "reconnect" ||
         txt.startsWith("connect ") ||
         txt.startsWith("reconnect ") ||
         txt === "连接" ||
+        txt.startsWith("连接") ||
         txt === "重新连接" ||
+        txt.startsWith("重新连接") ||
         txt === "連線" ||
-        txt === "重新連線"
+        txt.startsWith("連線") ||
+        txt === "重新連線" ||
+        txt.startsWith("重新連線")
       ) {
         btn.click();
         return true;

@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.3.1";
+const EXT_VERSION = "1.3.2";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -118,6 +118,7 @@ function isNotebookColabUrl(url) {
     u.includes("/github/") ||
     u.includes("/gist/") ||
     u.includes("/notebooks/") ||
+    u.includes("/notebook") ||
     u.includes("#fileId=") ||
     u.includes("#scrollTo=") ||
     u.includes("?authuser=")

@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.3.2 (2027-01-01)
+- **Live-Verified Google Colab Web DOM Fixes for Companion Extension**:
+  - Fixed `queryAllDeep(selector, root)` in `extension/content.js` to also traverse `root.shadowRoot` itself (fixing `colab-connect-button` Connect and dropdown button discovery).
+  - Added `dispatchClosureClick()` (`mouseover` -> `mousedown` -> `mouseup`) so Google Closure UI `#runtime-menu-button` and `.goog-menuitem` (`Change runtime type` / `更改运行时类型`) reliably open and trigger in live Chrome.
+  - Fixed `selectHardwareInDialog()` to match Material Web `mwc-radio` `value="GPU,H100"` / `TPU,V6E1` and host visibility for `opacity: 0` native radio/switch inputs, updated `triggerConnectButton()` to match Chinese prefixed Connect labels (such as `连接 H100 高 RAM`) and `colab-toolbar-button#connect`, added `/notebook` (singular) matching in `extension/background.js`, and polished inline code styling and the 5-minute TTL copy on `GET /pair`.
+
 ## v1.3.1 (2027-01-01)
 - **One-Click Chrome Web Sniper Auto-Pair & Zero-Extension `chrome-devtools` Support**:
   - Added loopback one-time pairing (`GET /pair` + `POST /api/pair` with single-use fragment nonce, `X-ColabHub-Extension: 1`, and strict Origin guard) plus `colab_web_sniper(action="pair_extension")` and `auto_launch_chrome=True`.

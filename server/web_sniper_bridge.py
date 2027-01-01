@@ -135,7 +135,8 @@ def _render_pair_page_html(ext_dir: str, bridge_url: str) -> bytes:
   .status.ok {{ background: rgba(22,163,74,.14); border-color: rgba(22,163,74,.45); }}
   .step {{ margin: 12px 0; line-height: 1.65; font-size: 14px; }}
   .path-row {{ display: flex; gap: 8px; align-items: center; margin-top: 8px; }}
-  code {{ flex: 1; display: block; padding: 8px 10px; border-radius: 8px; background: #f1f5f9; font-size: 12px; word-break: break-all; }}
+  code {{ padding: 2px 6px; border-radius: 6px; background: #f1f5f9; font-size: 12.5px; word-break: break-all; }}
+  .path-row code {{ flex: 1; display: block; padding: 8px 10px; border-radius: 8px; font-size: 12px; }}
   button {{ cursor: pointer; border: none; border-radius: 8px; padding: 8px 14px; font-weight: 600; font-size: 13px; background: #e37400; color: #fff; }}
   button:hover {{ filter: brightness(1.06); }}
   .muted {{ opacity: .75; font-size: 12.5px; margin-top: 14px; }}
@@ -154,7 +155,7 @@ def _render_pair_page_html(ext_dir: str, bridge_url: str) -> bytes:
     </div>
     <div class="step">2. 在 Chrome 新标签页打开 <code>chrome://extensions/</code>，打开右上角「开发者模式」，点击「加载已解压的扩展程序」，按 <strong>⌘⇧G</strong> 粘贴路径并选择。</div>
     <div class="step">3. 加载完成后<strong>刷新本页（⌘R）</strong>，扩展将自动同步本地桥接（<code>{esc_url}</code>）与 Token 并立即开始抢卡。</div>
-    <div class="muted">本页仅运行于本机回环地址 127.0.0.1，一次性配对凭证 60 秒自动失效，零 Cookie 权限。</div>
+    <div class="muted">本页仅运行于本机回环地址 127.0.0.1，一次性配对凭证 5 分钟内有效且用后即焚，零 Cookie 权限。</div>
   </div>
   <script>
     document.getElementById('btn-copy').addEventListener('click', async function () {{
@@ -399,7 +400,7 @@ class LocalWebBridgeServer:
                 if route == "/health":
                     self._send_json(
                         200,
-                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.3.1"},
+                        {"ok": True, "service": "colabhub-web-bridge", "version": "1.3.2"},
                     )
                     return
                 if route == "/pair":

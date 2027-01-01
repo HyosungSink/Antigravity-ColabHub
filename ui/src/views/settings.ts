@@ -597,7 +597,7 @@ export function renderSettingsPanel(snap: Snapshot): string {
         <div class="card-head">
           <div class="item-top">
             <span class="settings-group-title">${escapeHtml(t("版本检测与热更新", "Updates & Hot Updater"))}</span>
-            <span class="tag">v${escapeHtml(upd?.current_version || "1.3.1")}</span>
+            <span class="tag">v${escapeHtml(upd?.current_version || "1.3.2")}</span>
             ${updateStatusHtml}
           </div>
           <div class="controls">
