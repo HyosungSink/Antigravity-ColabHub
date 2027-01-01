@@ -849,6 +849,42 @@ export interface HardwareOption {
   group: "cpu" | "gpu" | "tpu";
 }
 
+export interface DriveBlankNotebookItem {
+  id: string;
+  name: string;
+  size: number | null;
+  modified_time: string;
+  cell_count?: number;
+  reason?: string;
+  reason_label?: string;
+  web_view_link?: string;
+  trashed?: boolean;
+}
+
+export interface DriveCleanupFailedItem {
+  id: string;
+  name: string;
+  error: string;
+}
+
+export interface DriveBlankCleanupResult {
+  ok: boolean;
+  dry_run: boolean;
+  drive_account: string;
+  folder_found: boolean;
+  folder_ids: string[];
+  scanned_count: number;
+  blank_count: number;
+  skipped_count: number;
+  trashed_count: number;
+  failed_count: number;
+  truncated: boolean;
+  blank_files: DriveBlankNotebookItem[];
+  skipped_files: DriveBlankNotebookItem[];
+  failed_files: DriveCleanupFailedItem[];
+  message: string;
+}
+
 export interface AppState {
   currentSnapshot: Snapshot | null;
   activeTab: "overview" | "sniper" | "console" | "history";
@@ -1118,4 +1154,14 @@ export interface AppState {
   driveAuthBusy: boolean;
   driveAuthError: string | null;
   driveDefaultsBusy: boolean;
+
+  // v1.7.9: Safe blank Colab notebook cleanup (preview + move to Google Drive Trash)
+  showBlankCleanupPanel: boolean;
+  driveCleanupDriveAccount: string;
+  driveCleanupScanning: boolean;
+  driveCleanupTrashing: boolean;
+  driveCleanupResult: DriveBlankCleanupResult | null;
+  driveCleanupSelectedIds: string[];
+  driveCleanupError: string | null;
+  driveCleanupEpoch: number;
 }

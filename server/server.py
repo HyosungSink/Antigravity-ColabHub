@@ -63,6 +63,7 @@ from daemon import (  # noqa: E402
     trigger_supervisor_hot_reload,
 )
 from detached_jobs import DetachedJobManager  # noqa: E402
+from drive_cleanup import cleanup_blank_notebooks  # noqa: E402
 from drive_creds import (  # noqa: E402
     begin_drive_oauth_flow,
     complete_drive_oauth_flow,

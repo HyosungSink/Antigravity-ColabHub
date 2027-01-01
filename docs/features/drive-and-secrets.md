@@ -51,6 +51,22 @@ colab_drive(action="heal", session="<实例名>", purge_state=True)
 2. 如果目录正常（且未传 `purge_state=True`）直接返回；
 3. 若确认失效，先校验 `/proc/mounts` 安全卸载并清理残留 DriveFS 进程，传入 `purge_state=True` 时一并清理 `/root/.config/Google/DriveFS` 损坏的 sqlite 缓存，随后保留原 `mode` / `read_only` / `drive_account` 配置原地重挂。整个过程不重启 Python 内核，显存里的模型和内存变量会保留。
 
+### 安全清理空白笔记本（`Untitled*.ipynb`）
+
+网页端反复打开 Colab 或网页抢卡时，`My Drive/Colab Notebooks/` 下容易积累大量空白的 `Untitled1.ipynb` ~ `UntitledN.ipynb`。自 `v1.7.9` 起，[server/drive_cleanup.py](https://github.com/HyosungSink/Antigravity-ColabHub/blob/main/server/drive_cleanup.py) 复用已授权的零浏览器 DriveFS 凭据直连 Drive API v3，在面板（「账号管理」抽屉与「排队抢卡」页「清理空白笔记本」按钮）和 `colab_drive` 工具中提供安全清理能力：
+
+- **严格目录与命名边界**：仅扫描本人 `My Drive/Colab Notebooks/` 下未进回收站、文件名匹配 `^Untitled(?:\d+)?(?:\s*\(\d+\))?\.ipynb$`、且本人拥有且具备 `canTrash` 权限的文件，不扫描共享盘或其他子目录。
+- **逐文件严格空白校验**：单文件超过 256 KB 直接跳过；其余候选下载解析 `.ipynb` JSON，仅当 **0 个 cell**，或**所有 cell 源码去空白后均为空且无任何输出（`outputs`）和附件（`attachments`）** 时才判定为空白本，只要写过一行注释、代码、Markdown 文字或存在输出就跳过并列在保护名单中。
+- **先预览后执行 + 仅移入回收站**：默认 `dry_run=True` 只读预览；确认执行（`dry_run=False`）前还会实时重新拉取内容做 TOCTOU 二次校验，并仅调用 `PATCH {"trashed": true}` 移入 Google Drive 回收站（可随时恢复），代码路径中不存在任何永久删除（`DELETE`）请求。
+
+```text
+# 1. 只读预览空白 Untitled*.ipynb 清单（默认 dry_run=True）
+colab_drive(action="cleanup_blank_notebooks")
+
+# 2. 确认无误后移入 Google Drive 回收站（支持指定 file_ids 精确清理勾选子集）
+colab_drive(action="cleanup_blank_notebooks", dry_run=False, file_ids=["<file_id_1>", "<file_id_2>"])
+```
+
 ## 环境变量与密钥管理
 
 直接通过工具参数把 `WANDB_API_KEY`、`OPENAI_API_KEY` 这类密钥传给 `colab_runtime(action="create", env=...)`，明文会留在对话记录和工具日志里。

@@ -10,6 +10,7 @@ import {
   state,
 } from "../store.js";
 import type { Snapshot } from "../types.js";
+import { renderBlankNotebookCleanupPanel } from "./drive_cleanup.js";
 
 function formatCountdownHuman(sec: number): string {
   const s = Math.max(0, Math.floor(sec));
@@ -578,6 +579,7 @@ function renderWebSniper(snap: Snapshot): string {
           <div class="controls">
             <button type="button" id="btn-web-pair-chrome" class="btn ${extConnected ? "btn-secondary" : "btn-primary"} btn-sm" ${state.webSniperBusy ? "disabled" : ""}>${escapeHtml(extConnected ? t("重新唤醒 Chrome", "Wake Chrome") : t("一键配对 Chrome", "Auto-Pair Chrome"))}</button>
             <button type="button" id="btn-web-open-colab" class="btn btn-secondary btn-sm">${escapeHtml(t("打开 Colab 网页端", "Open Colab Web"))}</button>
+            <button type="button" id="btn-web-cleanup-blanks" class="btn btn-secondary btn-sm ${state.showBlankCleanupPanel ? "btn-active-soft" : ""}" title="${escapeHtml(t("扫描并安全移入回收站：My Drive/Colab Notebooks/ 下的空白 Untitled*.ipynb", "Scan and safely move blank Untitled*.ipynb notebooks to Drive Trash"))}">${ICONS.trash}<span>${escapeHtml(t("清理空白笔记本", "Clean Blanks"))}</span></button>
             <button type="button" id="btn-web-adopt-now" class="btn btn-secondary btn-sm" ${state.webSniperBusy ? "disabled" : ""}>
               ${escapeHtml(state.webSniperBusy ? t("扫描中...", "Scanning...") : t("立即接管当前网页实例", "Adopt Active Web Runtime"))}
             </button>
@@ -616,6 +618,8 @@ function renderWebSniper(snap: Snapshot): string {
           </div>
         </div>
       </div>
+
+      ${state.showBlankCleanupPanel && !state.showAccountDrawer ? renderBlankNotebookCleanupPanel(snap, "sniper") : ""}
 
       <div class="hw-picker">
         ${hwOpts

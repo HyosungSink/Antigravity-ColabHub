@@ -100,18 +100,20 @@
 合并原 `colab_list_files`、`colab_upload_file`、`colab_download_file`、`colab_delete_file`。大文件或目录自动复用 `ControlMaster` SSH 走 `rsync --partial` 断点续传。
 
 ### `colab_drive` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">colab_drive(action="mount", session="", mount_path="/content/drive", mode="auto", read_only=None, drive_account="", purge_state=False, force_remount=False, job_id="", account="")</div>
+<div class="api-sig">colab_drive(action="mount", session="", mount_path="/content/drive", mode="auto", read_only=None, drive_account="", purge_state=False, force_remount=False, job_id="", account="", dry_run=True, file_ids=None)</div>
 
-升级替代原 `mount_colab_drive`，支持 **零浏览器 DriveFS 挂载 + 原生只读 + 跨账号共享盘**：
+升级替代原 `mount_colab_drive`，支持 **零浏览器 DriveFS 挂载 + 原生只读 + 跨账号共享盘 + 空白 `Untitled*.ipynb` 安全清理**：
 
 | 参数 | 类型 | 默认值 | 说明 |
 | :--- | :--- | :--- | :--- |
-| `action` | `"mount" \| "unmount" \| "status" \| "heal" \| "confirm" \| "cancel"` | `"mount"` | 挂载、安全卸载、查状态、FUSE 原地自愈、官方协议确认/取消 |
+| `action` | `"mount" \| "unmount" \| "status" \| "heal" \| "confirm" \| "cancel" \| "cleanup_blank_notebooks"` | `"mount"` | 挂载、安全卸载、查状态、FUSE 原地自愈、官方协议确认/取消，或安全扫描/移入回收站清理 `My Drive/Colab Notebooks/` 空白 `Untitled*.ipynb` |
 | `mode` | `"auto" \| "dfs" \| "official"` | `"auto"` | `auto` 优先走零浏览器 DriveFS（已授权时秒挂），未授权回退官方弹窗协议 |
 | `read_only` | `bool \| None` | `None` | `True` 开启 DriveFS 原生 FUSE 只读模式（防脚本或 Agent 误删数据）；`None` 沿用账号默认设置 |
 | `drive_account` | `str` | `""` | 指定存储盘账号邮箱/备注（支持用算力账号 A 挂载存储账号 B 的大容量 Drive） |
 | `purge_state` | `bool` | `False` | 清理云端 `/root/.config/Google/DriveFS` 损坏 sqlite 缓存后再挂载 |
 | `force_remount` | `bool` | `False` | 强制重新挂载（清理前严格校验 `/proc/mounts` 防止误删云盘文件） |
+| `dry_run` | `bool` | `True` | 仅用于 `cleanup_blank_notebooks`：`True` 只读预览待清理与保护跳过清单；`False` 实时二次校验后仅 `PATCH trashed=true` 移入回收站 |
+| `file_ids` | `list[str] \| None` | `None` | 仅用于 `cleanup_blank_notebooks`：按预览结果指定精确清理的 Drive 文件 ID 列表（`dry_run=False` 传空列表 `[]` 安全跳过 0 个文件） |
 
 ## 5. 自动抢卡、看门狗与守护进程、SSH 与 GPU 租约
 

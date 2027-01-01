@@ -2,7 +2,7 @@
 
 [![Docs](https://img.shields.io/badge/docs-GitHub%20Pages-F9AB00?style=flat-square&logo=googlecolab&logoColor=white)](https://hyosungsink.github.io/Antigravity-ColabHub/)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-v1.7.8-E8710A?style=flat-square)](CHANGELOG.md)
+[![Version](https://img.shields.io/badge/version-v1.7.9-E8710A?style=flat-square)](CHANGELOG.md)
 
 在 **Google Antigravity** 中管理 Google Colab 实例的 macOS 原生 MCP 插件与控制面板。
 

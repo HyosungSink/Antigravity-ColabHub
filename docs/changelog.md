@@ -1,5 +1,13 @@
 # 更新日志
 
+## v1.7.9
+
+- **安全清理 Google Drive 空白笔记本（`server/drive_cleanup.py`、`colab_drive`、面板「清理空白笔记本」）**：
+  - 复用已授权的零浏览器 DriveFS 凭据直连 Google Drive API v3（自动走 ColabHub 免 TUN 代理引擎并支持 HTTP `401` 令牌自动续期），在 `colab_drive` 新增 `action="cleanup_blank_notebooks"`（默认 `dry_run=True` 预览，支持 `file_ids` 精确子集清理）。
+  - **严格安全边界与空白校验**：仅扫描本人 `My Drive/Colab Notebooks/` 下未进回收站且匹配 `Untitled*.ipynb` 的本人可操作文件，超过 256 KB 直接跳过；逐个下载解析 `.ipynb` JSON，仅当 **0 个 cell** 或 **全部 cell 均为空内容且无任何输出与附件** 时才列为可清理项，含任意代码、注释、文字或输出的文件一律保护跳过。
+  - **先预览后移入回收站 + TOCTOU 二次校验**：执行清理（`dry_run=False`）前实时重新核验目录归属与文件内容，仅调用 `PATCH {"trashed": true}` 移入 Google Drive 回收站（可随时恢复），代码路径中绝不发起永久删除（`DELETE`）请求。
+  - **面板交互集成**：在右上角「账号管理 → 零浏览器 Google Drive 授权」与「排队抢卡」页（`打开 Colab 网页端` 旁「清理空白笔记本」按钮）新增预览与勾选移入回收站面板，支持多 Drive 账号切换、单文件打开核查、保护跳过清单折叠查阅以及切号自动重置状态。
+
 ## v1.7.8
 
 - **全仓库深度审查 66 项缺陷全量修复（8 项 P0、34 项 P1、24 项 P2，新增 60+ 回归测试）**：

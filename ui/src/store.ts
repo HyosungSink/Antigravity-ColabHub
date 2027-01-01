@@ -266,6 +266,15 @@ export const state: AppState = {
   driveAuthBusy: false,
   driveAuthError: null,
   driveDefaultsBusy: false,
+
+  showBlankCleanupPanel: false,
+  driveCleanupDriveAccount: "",
+  driveCleanupScanning: false,
+  driveCleanupTrashing: false,
+  driveCleanupResult: null,
+  driveCleanupSelectedIds: [],
+  driveCleanupError: null,
+  driveCleanupEpoch: 0,
 };
 
 export function escapeHtml(value: unknown): string {

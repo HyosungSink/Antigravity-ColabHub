@@ -32,7 +32,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.7.8" }, {});
+const app = new App({ name: "ColabHub", version: "1.7.9" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -2382,6 +2382,7 @@ async function handleRemoveDriveAccount(driveAcct: string) {
       ) {
         state.sniperDriveAccountDraft = "";
       }
+      resetBlankCleanupState({ keepPanelOpen: state.showBlankCleanupPanel });
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
@@ -2412,6 +2413,187 @@ async function handleSaveDriveDefaults(opts: { default_drive_account?: string; d
   } finally {
     state.driveDefaultsBusy = false;
     render();
+  }
+}
+
+function resetBlankCleanupState(
+  opts: { keepPanelOpen?: boolean; keepDriveAccount?: boolean } = {}
+) {
+  state.driveCleanupEpoch++;
+  state.driveCleanupScanning = false;
+  state.driveCleanupTrashing = false;
+  state.driveCleanupResult = null;
+  state.driveCleanupSelectedIds = [];
+  state.driveCleanupError = null;
+  if (!opts.keepPanelOpen) state.showBlankCleanupPanel = false;
+  if (!opts.keepDriveAccount) state.driveCleanupDriveAccount = "";
+}
+
+function getEffectiveCleanupDriveAccount(): string {
+  const driveAuth = state.currentSnapshot?.drive_auth;
+  const accounts = (driveAuth?.accounts || []).filter((a) => a.has_credentials);
+  if (
+    state.driveCleanupDriveAccount &&
+    accounts.some((a) => a.id === state.driveCleanupDriveAccount)
+  ) {
+    return state.driveCleanupDriveAccount;
+  }
+  return (
+    driveAuth?.effective_drive_account ||
+    driveAuth?.default_drive_account ||
+    (accounts.length === 1 ? accounts[0].id : "")
+  );
+}
+
+function extractToolErrorText(res: any, fallback: string): string {
+  const sc = res?.structuredContent;
+  if (sc?.error) return String(sc.error);
+  const content = res?.content;
+  if (Array.isArray(content)) {
+    const txt = content
+      .map((c: any) => (typeof c?.text === "string" ? c.text : ""))
+      .filter(Boolean)
+      .join(" ")
+      .trim();
+    if (txt) return txt;
+  }
+  return fallback;
+}
+
+async function handleScanBlankNotebooks() {
+  if (state.driveCleanupScanning || state.driveCleanupTrashing) return;
+  const epoch = ++state.driveCleanupEpoch;
+  state.driveCleanupScanning = true;
+  state.driveCleanupError = null;
+  render();
+  try {
+    const driveAcct = getEffectiveCleanupDriveAccount();
+    const res = await app.callServerTool({
+      name: "colab_drive",
+      arguments: {
+        action: "cleanup_blank_notebooks",
+        dry_run: true,
+        drive_account: driveAcct,
+      },
+    });
+    if (epoch !== state.driveCleanupEpoch) return;
+    const sc: any = res.structuredContent;
+    if (res.isError || !sc?.cleanup) {
+      state.driveCleanupError = extractToolErrorText(
+        res,
+        t("扫描空白笔记本失败", "Failed to scan blank notebooks")
+      );
+    } else {
+      const cleanup = sc.cleanup;
+      state.driveCleanupResult = cleanup;
+      state.driveCleanupSelectedIds = (cleanup.blank_files || [])
+        .filter((f: any) => !f.trashed)
+        .map((f: any) => String(f.id));
+    }
+  } catch (err: any) {
+    if (epoch !== state.driveCleanupEpoch) return;
+    state.driveCleanupError = `${t("扫描空白笔记本失败", "Scan error")}: ${err?.message || err}`;
+  } finally {
+    if (epoch === state.driveCleanupEpoch) {
+      state.driveCleanupScanning = false;
+      render();
+    }
+  }
+}
+
+async function handleTrashBlankNotebooks() {
+  if (state.driveCleanupScanning || state.driveCleanupTrashing) return;
+  const prev = state.driveCleanupResult;
+  if (!prev) return;
+  const selectedSet = new Set(state.driveCleanupSelectedIds);
+  const targetIds = (prev.blank_files || [])
+    .filter((f) => !f.trashed && selectedSet.has(f.id))
+    .map((f) => f.id);
+  if (targetIds.length === 0) {
+    showToast(t("请至少勾选一个空白笔记本", "Select at least one blank notebook"), "info");
+    return;
+  }
+
+  const epoch = ++state.driveCleanupEpoch;
+  state.driveCleanupTrashing = true;
+  state.driveCleanupError = null;
+  render();
+  try {
+    const driveAcct = getEffectiveCleanupDriveAccount();
+    const res = await app.callServerTool({
+      name: "colab_drive",
+      arguments: {
+        action: "cleanup_blank_notebooks",
+        dry_run: false,
+        drive_account: driveAcct,
+        file_ids: targetIds,
+      },
+    });
+    if (epoch !== state.driveCleanupEpoch) return;
+    const sc: any = res.structuredContent;
+    if (!sc?.cleanup) {
+      const msg = extractToolErrorText(
+        res,
+        t("移入回收站失败", "Failed to move blank notebooks to Trash")
+      );
+      state.driveCleanupError = msg;
+      showToast(msg, "error");
+    } else {
+      const next = sc.cleanup;
+      const targetIdSet = new Set(targetIds);
+      const trashedIds = new Set(
+        (next.blank_files || [])
+          .filter((f: any) => f.trashed)
+          .map((f: any) => String(f.id))
+      );
+      const skippedNewIds = new Set(
+        (next.skipped_files || []).map((f: any) => String(f.id))
+      );
+      // Preserve any unchecked blank notebooks from the preview so users can still act on them
+      const keptUntouched = (prev.blank_files || []).filter(
+        (f) => !f.trashed && !targetIdSet.has(f.id)
+      );
+      const failedBlanks = (next.blank_files || []).filter(
+        (f: any) => !f.trashed
+      );
+      const mergedBlanks = [...keptUntouched, ...failedBlanks];
+      const mergedSkippedMap = new Map<string, any>();
+      for (const sf of prev.skipped_files || []) {
+        mergedSkippedMap.set(String(sf.id), sf);
+      }
+      for (const sf of next.skipped_files || []) {
+        mergedSkippedMap.set(String(sf.id), sf);
+      }
+
+      state.driveCleanupResult = {
+        ...next,
+        blank_files: mergedBlanks,
+        blank_count: mergedBlanks.length,
+        skipped_files: Array.from(mergedSkippedMap.values()),
+        skipped_count: mergedSkippedMap.size,
+      };
+      state.driveCleanupSelectedIds = mergedBlanks
+        .filter((f) => !trashedIds.has(f.id) && !skippedNewIds.has(f.id))
+        .map((f) => f.id);
+
+      if (next.trashed_count > 0 && next.failed_count === 0) {
+        showToast(next.message, "success");
+      } else if (next.failed_count > 0) {
+        showToast(next.message, "error");
+      } else {
+        showToast(next.message, "info");
+      }
+    }
+  } catch (err: any) {
+    if (epoch !== state.driveCleanupEpoch) return;
+    const msg = `${t("移入回收站失败", "Trash error")}: ${err?.message || err}`;
+    state.driveCleanupError = msg;
+    showToast(msg, "error");
+  } finally {
+    if (epoch === state.driveCleanupEpoch) {
+      state.driveCleanupTrashing = false;
+      render();
+    }
   }
 }
 
@@ -2589,6 +2771,7 @@ function resetAccountTransientState() {
   state.sniperAccountDraft = "";
   state.webBridgeSecrets = null;
   state.webSniperShowBridgeToken = false;
+  resetBlankCleanupState();
 
   // Clear Usage & Billing (ledger history) state so previous account data/filters never bleed across accounts
   state.ledgerHistoryHw = "";
@@ -4263,6 +4446,79 @@ function bindEvents() {
   });
   document.getElementById("btn-web-open-colab")?.addEventListener("click", () => {
     void openExternalLink("https://colab.research.google.com/#create=true", "colab_web");
+  });
+  document.getElementById("btn-web-cleanup-blanks")?.addEventListener("click", () => {
+    state.showBlankCleanupPanel = !state.showBlankCleanupPanel;
+    if (state.showBlankCleanupPanel) {
+      state.showAccountDrawer = false;
+    }
+    const hasCreds = (state.currentSnapshot?.drive_auth?.accounts || []).some(
+      (a) => a.has_credentials
+    );
+    render();
+    if (
+      state.showBlankCleanupPanel &&
+      hasCreds &&
+      !state.driveCleanupResult &&
+      !state.driveCleanupScanning
+    ) {
+      void handleScanBlankNotebooks();
+    }
+  });
+  root.querySelectorAll<HTMLSelectElement>("[data-cleanup-drive-select]").forEach((sel) => {
+    sel.addEventListener("change", () => {
+      state.driveCleanupDriveAccount = sel.value;
+      resetBlankCleanupState({ keepPanelOpen: state.showBlankCleanupPanel, keepDriveAccount: true });
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLElement>("[data-cleanup-action]").forEach((el) => {
+    const act = el.dataset.cleanupAction;
+    if (act === "toggle-all") {
+      el.addEventListener("change", () => {
+        const checked = (el as HTMLInputElement).checked;
+        const remaining = (state.driveCleanupResult?.blank_files || []).filter(
+          (f) => !f.trashed
+        );
+        state.driveCleanupSelectedIds = checked ? remaining.map((f) => f.id) : [];
+        render();
+      });
+      return;
+    }
+    el.addEventListener("click", () => {
+      if (act === "scan") {
+        void handleScanBlankNotebooks();
+      } else if (act === "trash") {
+        void handleTrashBlankNotebooks();
+      } else if (act === "close") {
+        state.showBlankCleanupPanel = false;
+        render();
+      } else if (act === "open-drive-auth") {
+        state.showAccountDrawer = true;
+        state.showDriveAuthForm = true;
+        state.driveAuthError = null;
+        render();
+      }
+    });
+  });
+  root.querySelectorAll<HTMLInputElement>("[data-cleanup-file-id]").forEach((chk) => {
+    chk.addEventListener("change", () => {
+      const fid = chk.dataset.cleanupFileId || "";
+      if (!fid) return;
+      const cur = new Set(state.driveCleanupSelectedIds);
+      if (chk.checked) cur.add(fid);
+      else cur.delete(fid);
+      state.driveCleanupSelectedIds = Array.from(cur);
+      render();
+    });
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-cleanup-open-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const url = btn.dataset.cleanupOpenUrl || "";
+      if (url.startsWith("https://colab.research.google.com/drive/")) {
+        void openExternalLink(url, "colab_cleanup_nb");
+      }
+    });
   });
   document.getElementById("btn-web-sniper-start")?.addEventListener("click", () => {
     void handleWebSniperAction("start");

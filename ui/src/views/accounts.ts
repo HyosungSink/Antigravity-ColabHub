@@ -2,6 +2,7 @@ import { ICONS } from "../constants.js";
 import { t } from "../i18n.js";
 import { escapeHtml, state } from "../store.js";
 import type { AccountSummaryItem, Snapshot } from "../types.js";
+import { renderBlankNotebookCleanupPanel } from "./drive_cleanup.js";
 
 function shortEmail(email: string): string {
   const clean = (email || "").trim();
@@ -398,6 +399,7 @@ export function renderAccountDrawer(snap: Snapshot | null): string {
       }
 
       ${driveAuthFormHtml}
+      ${renderBlankNotebookCleanupPanel(snap, "accounts")}
     </div>
   `;
 

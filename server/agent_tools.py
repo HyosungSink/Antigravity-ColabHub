@@ -1065,15 +1065,23 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         except Exception as exc:
             return srv._error_result(f"文件操作失败：{exc}")
 
-    # 11. colab_drive (Zero-Browser DriveFS + Read-Only + Cross-Account + Official + Unmount + Heal)
+    # 11. colab_drive (Zero-Browser DriveFS + Read-Only + Cross-Account + Official + Unmount + Heal + Blank Cleanup)
     @mcp.tool(
         name="colab_drive",
-        title="Mount, Unmount or Heal Google Drive",
-        description="Mount Google Drive (zero-browser DriveFS with read_only & cross-account, or official), unmount, status, heal.",
+        title="Mount, Unmount, Heal Drive & Clean Blank Notebooks",
+        description="Mount Google Drive (zero-browser DriveFS/official), unmount, status, heal, or safely scan/trash empty Untitled*.ipynb.",
         meta=MODEL_AND_APP_META,
     )
     async def colab_drive(
-        action: Literal["mount", "unmount", "status", "heal", "confirm", "cancel"] = "mount",
+        action: Literal[
+            "mount",
+            "unmount",
+            "status",
+            "heal",
+            "confirm",
+            "cancel",
+            "cleanup_blank_notebooks",
+        ] = "mount",
         session: str = "",
         mount_path: str = srv.DEFAULT_MOUNT_PATH,
         mode: Literal["auto", "dfs", "official"] = "auto",
@@ -1083,9 +1091,55 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
         force_remount: bool = False,
         job_id: str = "",
         account: str = "",
+        dry_run: bool = True,
+        file_ids: Optional[list[str]] = None,
     ) -> types.CallToolResult:
         act = (action or "mount").strip().lower()
         try:
+            if act == "cleanup_blank_notebooks":
+                res = await asyncio.to_thread(
+                    srv.cleanup_blank_notebooks,
+                    account=account,
+                    drive_account=drive_account,
+                    dry_run=bool(dry_run),
+                    file_ids=file_ids,
+                )
+                lines = [str(res.get("message") or "")]
+                blanks = res.get("blank_files") or []
+                skipped = res.get("skipped_files") or []
+                failed = res.get("failed_files") or []
+                if blanks:
+                    verb = "待移入回收站" if res.get("dry_run") else "已移入回收站"
+                    shown = blanks[:20]
+                    names = ", ".join(
+                        f"{f['name']} ({f.get('cell_count', 0)} cell)"
+                        for f in shown
+                        if res.get("dry_run") or f.get("trashed")
+                    )
+                    if names:
+                        more = f" 等共 {len(blanks)} 个" if len(blanks) > len(shown) else ""
+                        lines.append(f"{verb}：{names}{more}")
+                if skipped:
+                    shown_sk = skipped[:10]
+                    sk_str = ", ".join(
+                        f"{f['name']} ({f.get('reason_label') or f.get('reason')})"
+                        for f in shown_sk
+                    )
+                    more_sk = f" 等共 {len(skipped)} 个" if len(skipped) > len(shown_sk) else ""
+                    lines.append(f"已保护跳过：{sk_str}{more_sk}")
+                if failed:
+                    fl_str = ", ".join(f"{f['name']}: {f['error']}" for f in failed[:5])
+                    lines.append(f"失败：{fl_str}")
+                if res.get("dry_run") and blanks:
+                    lines.append(
+                        "如需执行，请确认后调用 colab_drive(action='cleanup_blank_notebooks', dry_run=False)（仅移入 Google Drive 回收站，绝不永久删除）。"
+                    )
+                return types.CallToolResult(
+                    content=[types.TextContent(type="text", text="\n".join(lines))],
+                    structuredContent={"ok": bool(res.get("ok")), "cleanup": res},
+                    isError=not bool(res.get("ok")),
+                )
+
             if act == "heal":
                 res = await asyncio.to_thread(
                     srv.drive_mount_manager.heal_mount,

@@ -1,5 +1,12 @@
 # Changelog
 
+## v1.7.9 (2027-01-02)
+- **Safe Blank Colab Notebook Cleanup (`server/drive_cleanup.py`, `server/agent_tools.py`, `ui/src/views/drive_cleanup.ts`, `ui/src/views/accounts.ts`, `ui/src/views/sniper.ts`)**:
+  - Added `colab_drive(action="cleanup_blank_notebooks", dry_run=True, file_ids=None, drive_account="", account="")` reusing authorized Zero-Browser DriveFS credentials directly against Google Drive API v3 over ColabHub's no-TUN proxy engine (with automatic HTTP 401 token refresh).
+  - **Strict Scope & Empty-Content Verification**: Scans only personal `My Drive/Colab Notebooks/` (`'root' in parents`, `trashed = false`, `ownedByMe`, `canTrash`), matches only default Colab scratch filenames (`^Untitled(?:\d+)?(?:\s*\(\d+\))?\.ipynb$`), skips files > 256 KB without downloading, and parses every candidate `.ipynb` JSON to confirm either 0 cells or all whitespace-only cells with zero `outputs` and zero `attachments`.
+  - **Preview First + Trash Only + Live TOCTOU Guard**: Defaults to read-only `dry_run=True` preview; before moving confirmed files to Google Drive Trash (`PATCH {"trashed": true}` — never permanent `DELETE`), re-verifies folder membership and live `.ipynb` content so any notebook edited after preview is automatically protected and skipped.
+  - **Dashboard UI Integration**: Added an interactive preview-and-confirm Blank Notebook Cleaner in both the **Accounts Drawer** (DriveFS section) and the **Web Sniper** tab (`Clean Blanks` button next to `Open Colab Web`), with per-file checkboxes, Colab inspection links, collapsible protected-skip list, multi-Drive account picker, and automatic state reset on account switch.
+
 ## v1.7.8 (2027-01-01)
 - **Full-Codebase Deep Audit Remediation — All 66 Verified P0 / P1 / P2 Bugs Fixed (8 P0, 34 P1, 24 P2)**:
   - **Standalone Daemon, Sniper, Public API & Supervisor (`server/daemon.py`, `server/sniper.py`, `server/public_api.py`, `server/quota_project.py`, `server/web_sniper_bridge.py`, `server/supervisor.py`, `server/engine_utils.py`)**:

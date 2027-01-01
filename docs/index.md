@@ -6,7 +6,7 @@ outline: [2, 3]
 # Antigravity-ColabHub
 
 <div class="doc-meta-row">
-  <span class="doc-version-tag">v1.7.8</span>
+  <span class="doc-version-tag">v1.7.9</span>
   <span>Google Colab MCP 插件与控制面板</span>
   <span>·</span>
   <a href="/Antigravity-ColabHub/guide/getting-started">安装与登录</a>
@@ -99,4 +99,4 @@ uv --directory ~/.gemini/config/plugins/colabhub/server sync
 | SSH、内嵌终端、转发与文件传输 | `ssh_bridge.py`, `ssh_tunnel.py`, `terminal_pty.py`, `file_transfer.py` | `colab_ssh`, `colab_files`, `app_terminal`, `app_file_editor`, `app_upload_file` |
 | 代理 | `proxy_tunnel.py`, `proxy_detect.py` | `app_proxy` |
 | 保活、守护与热重载 | `keepalive.py`, `daemon.py`, `supervisor.py` | `colab_kernel` (`keepalive`), `colab_watchdog` (`daemon_*` / `reload`) |
-| 零浏览器 DriveFS 与密钥管理 | `drive_mount.py`, `drive_creds.py`, `secrets_vault.py` | `colab_drive`, `app_auth`, `app_secrets` |
+| 零浏览器 DriveFS、空白本清理与密钥管理 | `drive_mount.py`, `drive_creds.py`, `drive_cleanup.py`, `secrets_vault.py` | `colab_drive`, `app_auth`, `app_secrets` |
