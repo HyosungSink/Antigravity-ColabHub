@@ -747,7 +747,18 @@ export function renderOverviewTab(snap: Snapshot): string {
                 driveJob &&
                 !driveJob.finished &&
                 (driveJob.status === "starting" || driveJob.status === "mounting");
-              const driveMountedPath = a.drive_mounted || null;
+              const driveMountedPath = a.drive_mounted || a.drive_info?.mount_path || null;
+              const driveInfo = a.drive_info || null;
+              const driveDfsReady = Boolean(snap.drive_auth?.ready);
+              const driveTagText = driveMountedPath
+                ? `${t("Drive 已挂载", "Drive Mounted")}${driveInfo?.read_only ? " (RO)" : ""}${
+                    driveInfo?.drive_account &&
+                    cloud.account_id &&
+                    driveInfo.drive_account !== cloud.account_id
+                      ? ` · ${driveInfo.drive_account.split("@")[0]}`
+                      : ""
+                  }`
+                : "";
 
               const lease = a.lease || null;
               const leaseShard =
@@ -763,7 +774,7 @@ export function renderOverviewTab(snap: Snapshot): string {
                       <span class="tag">${escapeHtml(a.shape)}</span>
                       ${rtRate ? `<span class="tag">${escapeHtml(rtRate)}</span>` : ""}
                       ${regionText ? `<span class="tag tag-region" title="${escapeHtml(t("云端机房地区", "Datacenter region"))}">${escapeHtml(regionText)}</span>` : ""}
-                      ${driveMountedPath ? `<span class="tag tag-drive-mounted" title="${escapeHtml(t(`Google Drive 已挂载到 ${driveMountedPath}/MyDrive`, `Google Drive mounted at ${driveMountedPath}/MyDrive`))}">${escapeHtml(t("Drive 已挂载", "Drive Mounted"))}</span>` : ""}
+                      ${driveMountedPath ? `<span class="tag tag-drive-mounted" title="${escapeHtml(t(`Google Drive 已挂载到 ${driveMountedPath}/MyDrive${driveInfo?.read_only ? "（只读）" : ""}`, `Google Drive mounted at ${driveMountedPath}/MyDrive${driveInfo?.read_only ? " (Read-Only)" : ""}`))}">${escapeHtml(driveTagText)}</span>` : ""}
                     </div>
                     <span class="pill ${kPillClass}">${escapeHtml(kLabel)}</span>
                   </div>
@@ -908,10 +919,20 @@ export function renderOverviewTab(snap: Snapshot): string {
                                   </button>
                                   <button class="btn btn-ghost btn-sm" data-heal-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy ? "disabled" : ""} title="${escapeHtml(t("检测 Google Drive FUSE 是否假死并原地自愈重挂（无需重启 GPU）", "Detect stalled Google Drive FUSE and remount in-place without restarting GPU"))}">
                                     <span>${escapeHtml(t("修复 FUSE", "Heal FUSE"))}</span>
+                                  </button>
+                                  <button class="btn btn-ghost btn-sm" data-unmount-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy ? "disabled" : ""} title="${escapeHtml(t("安全卸载 Google Drive 并关闭本地 Metadata 通道", "Safely unmount Google Drive"))}">
+                                    <span>${escapeHtml(t("卸载 Drive", "Unmount"))}</span>
                                   </button>`
-                                : `<button class="btn btn-ghost btn-sm" data-mount-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy || isAwaitingDriveAuth || isDriveMounting ? "disabled" : ""} title="${escapeHtml(t("使用 Colab 官方协议一键挂载 Google Drive 到 /content/drive", "Mount Google Drive to /content/drive via official Colab protocol"))}">
-                                    ${ICONS.drive}<span>${escapeHtml(isDriveBusy || isDriveMounting ? t("挂载中...", "Mounting...") : isAwaitingDriveAuth ? t("待授权", "Auth Pending") : t("挂载 Drive", "Mount Drive"))}</span>
-                                  </button>`
+                                : `<button class="btn btn-ghost btn-sm" data-mount-drive="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy || isAwaitingDriveAuth || isDriveMounting ? "disabled" : ""} title="${escapeHtml(driveDfsReady ? t("免浏览器秒挂 Google Drive 到 /content/drive", "Zero-browser mount Google Drive to /content/drive") : t("挂载 Google Drive 到 /content/drive", "Mount Google Drive to /content/drive"))}">
+                                    ${ICONS.drive}<span>${escapeHtml(isDriveBusy || isDriveMounting ? t("挂载中...", "Mounting...") : isAwaitingDriveAuth ? t("待授权", "Auth Pending") : driveDfsReady ? t("秒挂 Drive", "Mount Drive") : t("挂载 Drive", "Mount Drive"))}</span>
+                                  </button>
+                                  ${
+                                    driveDfsReady
+                                      ? `<button class="btn btn-ghost btn-sm" data-mount-drive-ro="${escapeHtml(targetKey)}" data-drive-ep="${escapeHtml(a.endpoint)}" ${isDriveBusy || isAwaitingDriveAuth || isDriveMounting ? "disabled" : ""} title="${escapeHtml(t("以原生只读模式挂载 Google Drive（防止训练脚本或 Agent 误删数据）", "Mount Google Drive read-only (FUSE RO guard)"))}">
+                                          <span>${escapeHtml(t("只读挂盘", "Mount RO"))}</span>
+                                        </button>`
+                                      : ""
+                                  }`
                             }
                             <button class="btn btn-ghost btn-sm" data-wd-toggle="${escapeHtml(a.endpoint)}" title="${escapeHtml(t("配置云端自动停机看门狗 / 定时关机 / 消费上限（关软件仍生效）", "Configure cloud auto-stop watchdog / timer / spend cap"))}">
                               <span>${escapeHtml(t("看门狗", "Watchdog"))}</span>

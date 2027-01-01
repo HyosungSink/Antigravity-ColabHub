@@ -1,44 +1,35 @@
-"""Human-readable text summaries for ColabHub MCP tool results."""
+"""Human-readable text summaries for ColabHub MCP tool results.
+
+Defaults to compact 300-600 char text summaries for the LLM context window while full
+structured snapshots remain inside MCP App `structuredContent` for dashboard rendering.
+Pass `verbose=True` to expand renewal batches, eligible accelerators, and multi-account details.
+"""
 
 from __future__ import annotations
 
 from typing import Any
 
 
-def format_summary(snapshot: dict[str, Any]) -> str:
+def format_summary(snapshot: dict[str, Any], *, verbose: bool = False) -> str:
     cloud = snapshot["cloud"]
-    lines: list[str] = ["Antigravity-ColabHub Status:"]
+    lines: list[str] = ["ColabHub:"]
     if cloud["authenticated"]:
         email = cloud.get("email") or "已登录"
         acct_label = (cloud.get("account_label") or "").strip()
         acct_display = f"{acct_label} ({email})" if acct_label else email
-        lines.append(f"- Google Account: {acct_display}")
         usage = cloud.get("usage")
         if usage:
             est = (
-                f" (~{usage['estimated_hours_remaining']}h remaining)"
+                f" (~{usage['estimated_hours_remaining']}h)"
                 if usage.get("estimated_hours_remaining") is not None
                 else ""
             )
             lines.append(
-                f"- Compute Units: {usage['balance']:.2f} CU | Rate: {usage['rate_hourly']:.2f}/hr{est} | Active: {usage['assignments_count']}"
+                f"- {acct_display} | {usage['balance']:.2f} CU | {usage['rate_hourly']:.2f}/hr{est} | Active: {usage['assignments_count']}"
             )
-        renewal = cloud.get("renewal") or {}
-        if renewal.get("next_renewal_date"):
-            lines.append(
-                f"- Next Monthly Grant: {renewal['next_renewal_date']} "
-                f"(in {renewal['days_until_renewal']} days; +{renewal.get('monthly_grant_units', 200)} CU)"
-            )
-        exp = renewal.get("next_expiring")
-        if exp:
-            lines.append(
-                f"- Soonest Expiring Units: {exp['units']:.2f} CU on {exp['expires_at']} "
-                f"(in {exp['days_until_expiry']} days; {exp.get('source', 'estimated')})"
-            )
-        if cloud.get("eligible_gpus") or cloud.get("eligible_tpus"):
-            lines.append(
-                f"- Eligible Accelerators: GPUs={cloud.get('eligible_gpus')}, TPUs={cloud.get('eligible_tpus')}"
-            )
+        else:
+            lines.append(f"- {acct_display}")
+
         assignments = cloud.get("assignments") or []
         if assignments:
             for a in assignments:
@@ -46,61 +37,98 @@ def format_summary(snapshot: dict[str, Any]) -> str:
                 kstat = a.get("kernel_status", "ready")
                 spec_bits: list[str] = []
                 sp = a.get("specs") or {}
-                if sp.get("location_label") or sp.get("zone") or sp.get("region"):
-                    spec_bits.append(f"Region={sp.get('location_label') or sp.get('zone') or sp.get('region')}")
                 if sp.get("gpu_name") and sp.get("gpu_vram_total_gb") is not None:
                     gpu_extra = []
                     if sp.get("gpu_util_pct") is not None:
                         gpu_extra.append(f"{sp['gpu_util_pct']}%")
-                    if sp.get("gpu_temp_c") is not None:
+                    if verbose and sp.get("gpu_temp_c") is not None:
                         gpu_extra.append(f"{sp['gpu_temp_c']}°C")
                     extra_s = f", {' '.join(gpu_extra)}" if gpu_extra else ""
                     spec_bits.append(
-                        f"GPU={sp['gpu_name']} ({sp.get('gpu_vram_used_gb', 0)}/{sp['gpu_vram_total_gb']} GB{extra_s})"
+                        f"GPU {sp['gpu_name']} {sp.get('gpu_vram_used_gb', 0)}/{sp['gpu_vram_total_gb']}GB{extra_s}"
                     )
-                if sp.get("ram_total_gb") is not None:
-                    spec_bits.append(f"RAM={sp.get('ram_used_gb', 0)}/{sp['ram_total_gb']} GB")
+                if verbose and sp.get("ram_total_gb") is not None:
+                    spec_bits.append(f"RAM {sp.get('ram_used_gb', 0)}/{sp['ram_total_gb']}GB")
+                if verbose and (sp.get("location_label") or sp.get("zone") or sp.get("region")):
+                    spec_bits.append(f"Region={sp.get('location_label') or sp.get('zone') or sp.get('region')}")
                 if a.get("idle_countdown_minutes") is not None:
-                    spec_bits.append(f"IdleCountdown={a['idle_countdown_minutes']}m/90m")
+                    spec_bits.append(f"Idle={a['idle_countdown_minutes']}m/90m")
+                dinfo = a.get("drive_info") or {}
+                if dinfo.get("mounted") or a.get("drive_mounted"):
+                    ro_s = " RO" if dinfo.get("read_only") else ""
+                    spec_bits.append(f"Drive={dinfo.get('mount_path') or a.get('drive_mounted')}{ro_s}")
                 spec_str = f" | {'; '.join(spec_bits)}" if spec_bits else ""
                 lines.append(
-                    f"  - Runtime {label}({a['hardware']} / {a['shape']} | kernel={kstat}{spec_str}): {a['endpoint']}"
+                    f"  - {label}({a['hardware']}/{a['shape']} {kstat}{spec_str}): {a['endpoint']}"
                 )
         else:
-            lines.append("- Cloud Runtimes: None active")
+            lines.append("- Runtimes: none")
+
+        if verbose:
+            renewal = cloud.get("renewal") or {}
+            if renewal.get("next_renewal_date"):
+                lines.append(
+                    f"- Next Grant: {renewal['next_renewal_date']} "
+                    f"(in {renewal['days_until_renewal']}d; +{renewal.get('monthly_grant_units', 200)} CU)"
+                )
+            exp = renewal.get("next_expiring")
+            if exp:
+                lines.append(
+                    f"- Expiring: {exp['units']:.2f} CU on {exp['expires_at']} "
+                    f"(in {exp['days_until_expiry']}d; {exp.get('source', 'estimated')})"
+                )
+            if cloud.get("eligible_gpus") or cloud.get("eligible_tpus"):
+                lines.append(
+                    f"- Eligible: GPUs={cloud.get('eligible_gpus')}, TPUs={cloud.get('eligible_tpus')}"
+                )
+
         if cloud.get("error"):
-            lines.append(f"- Cloud Warning: {cloud['error']}")
+            lines.append(f"- Warning: {cloud['error']}")
     else:
-        lines.append("- Google Account: Not signed in yet (open ColabHub panel to sign in via official OAuth).")
+        lines.append("- Not signed in (open ColabHub dashboard to sign in).")
 
     ka = snapshot.get("keepalive") or {}
-    if ka:
-        lines.append(
-            f"- 4-Min Background Keep-Alive: {'ON' if ka.get('enabled') else 'OFF'} "
-            f"(runs={ka.get('runs', 0)}, last_ok={ka.get('last_ok_at') or 'n/a'})"
-        )
+    px = snapshot.get("proxy") or {}
+    pub = snapshot.get("public_api") or {}
+    drv = snapshot.get("drive_auth") or {}
+    status_bits = [
+        f"KeepAlive={'ON' if ka.get('enabled') else 'OFF'}",
+        f"API={'v1beta' if pub.get('ready') else 'tunnel'}",
+        f"DriveDFS={'ready' if drv.get('ready') else 'off'}",
+        f"Proxy={px.get('effective_mode') or 'direct'}",
+    ]
+    lines.append("- " + " | ".join(status_bits))
 
     sn = snapshot.get("sniper") or {}
     if sn.get("running") or sn.get("acquired_runtime"):
-        lines.append(f"- GPU Sniper Queue: {sn.get('status_text')} (attempts={sn.get('attempts', 0)})")
+        lines.append(f"- Sniper: {sn.get('status_text')} (attempts={sn.get('attempts', 0)})")
+    wsn = snapshot.get("web_sniper") or {}
+    if wsn.get("watching") or wsn.get("adopted_runtime"):
+        lines.append(f"- WebSniper: {wsn.get('status_text')}")
 
-    px = snapshot.get("proxy") or {}
-    if px:
-        lines.append(
-            f"- Proxy Routing: {px.get('effective_mode')} ({px.get('effective_display_url') or 'direct'})"
-        )
+    alerts = snapshot.get("alerts") or {}
+    if (alerts.get("low_balance") or {}).get("active"):
+        lines.append(f"- Alert: Low balance ({alerts['low_balance'].get('balance')} CU)")
+    wd = snapshot.get("watchdog") or {}
+    if wd.get("pending_shutdowns"):
+        lines.append(f"- Alert: {len(wd['pending_shutdowns'])} pending 60s pre-shutdown warning(s)")
 
     accounts_info = snapshot.get("accounts") or {}
     items = accounts_info.get("items") or []
     if len(items) > 1:
-        lines.append(f"- Connected Accounts ({len(items)}):")
-        for acc in items:
-            tag = " [ACTIVE]" if acc.get("active") else ""
-            lbl = f"{acc['label']} ({acc['email']})" if acc.get("label") else str(acc.get("email") or acc.get("id"))
-            bal = f"{acc['balance']:.2f} CU" if isinstance(acc.get("balance"), (int, float)) else "-- CU"
-            lines.append(
-                f"  - {lbl}{tag}: {bal} | Rate: {acc.get('rate_hourly', 0.0):.2f}/hr | Active: {acc.get('assignments_count', 0)}"
-            )
+        if verbose:
+            lines.append(f"- Connected Accounts ({len(items)}):")
+            for acc in items:
+                tag = " [ACTIVE]" if acc.get("active") else ""
+                lbl = f"{acc['label']} ({acc['email']})" if acc.get("label") else str(acc.get("email") or acc.get("id"))
+                bal = f"{acc['balance']:.2f} CU" if isinstance(acc.get("balance"), (int, float)) else "-- CU"
+                lines.append(
+                    f"  - {lbl}{tag}: {bal} | {acc.get('rate_hourly', 0.0):.2f}/hr | Active: {acc.get('assignments_count', 0)}"
+                )
+        else:
+            other_cnt = int(accounts_info.get("other_active_count") or 0)
+            other_note = f", {other_cnt} active on other accounts" if other_cnt > 0 else ""
+            lines.append(f"- Accounts: {len(items)} connected{other_note}")
 
     if snapshot.get("notice"):
         lines.append(f"- Notice: {snapshot['notice']}")

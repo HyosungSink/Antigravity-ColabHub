@@ -246,6 +246,161 @@ export function renderAccountDrawer(snap: Snapshot | null): string {
     `
     : "";
 
+  const driveAuth = snap.drive_auth;
+  const driveAccounts = driveAuth?.accounts || [];
+  const defaultDriveAcct = driveAuth?.default_drive_account || "";
+  const defaultDriveRo = Boolean(driveAuth?.default_drive_readonly);
+
+  const driveAuthFormHtml = state.showDriveAuthForm
+    ? `
+      <div class="account-add-panel">
+        <div class="account-add-head">
+          <span class="settings-group-title">${escapeHtml(t("一次性零浏览器 Google Drive 授权", "One-Time Zero-Browser DriveFS Auth"))}</span>
+          <button id="btn-cancel-drive-auth" class="btn btn-ghost btn-sm">${escapeHtml(t("收起", "Collapse"))}</button>
+        </div>
+        <div class="tiny-label">
+          ${t(
+            "Refresh Token <strong>仅加密存在本机 macOS Keychain</strong>，永不上传至云端 VM；后续每次新开机将经 Reverse SSH 秒挂 Drive，支持原生只读（RO）与跨账号挂载大容量云盘。",
+            "Refresh tokens stay <strong>strictly in macOS Keychain</strong> and are never uploaded to Colab VMs. Future mounts attach via Reverse SSH in seconds with native read-only and cross-account Drive support."
+          )}
+        </div>
+        <div class="field-col">
+          <label class="field-label" for="drive-auth-label-input">${escapeHtml(t("存储盘备注（可选）", "Drive Account Label (Optional)"))}</label>
+          <div class="auth-row">
+            <input
+              id="drive-auth-label-input"
+              class="code-input"
+              type="text"
+              maxlength="32"
+              placeholder="${escapeHtml(t("例如：20TB 存储盘 / 数据集主盘", "e.g. 20TB Storage / Dataset Drive"))}"
+              value="${escapeHtml(state.driveAuthLabelDraft)}"
+              ${state.driveAuthBusy ? "disabled" : ""}
+            />
+            <button id="btn-drive-begin-auth" class="btn ${state.driveAuthUrl ? "btn-secondary" : "btn-primary"} btn-sm" ${state.driveAuthBusy ? "disabled" : ""}>
+              ${escapeHtml(
+                state.driveAuthBusy && !state.driveAuthUrl
+                  ? t("生成链接中...", "Generating...")
+                  : state.driveAuthUrl
+                  ? t("重新生成链接", "Regenerate")
+                  : t("1. 打开 Drive 授权页", "1. Open Drive Consent")
+              )}
+            </button>
+            ${
+              state.driveAuthUrl
+                ? `<button id="btn-drive-reopen-auth" class="btn btn-ghost btn-sm">${escapeHtml(t("重新打开", "Reopen"))}</button>`
+                : ""
+            }
+          </div>
+        </div>
+        ${
+          state.driveAuthUrl
+            ? `
+          <div class="auth-url-box">
+            <div class="tiny-label">${escapeHtml(t("若未自动打开浏览器，请复制下方链接：", "Copy link if browser did not open:"))}</div>
+            <div class="auth-row">
+              <input class="code-input url-readonly" type="text" readonly value="${escapeHtml(state.driveAuthUrl)}" />
+              <button data-copy-drive-auth-url="1" class="btn btn-secondary btn-sm">
+                ${escapeHtml(state.copiedKey === "drive_auth_url" ? t("已复制", "Copied") : t("复制", "Copy"))}
+              </button>
+            </div>
+          </div>
+          <div class="field-col">
+            <label class="field-label" for="drive-auth-code-input">${escapeHtml(t("2. 粘贴 Google 返回的授权码", "2. Paste authorization code"))}</label>
+            <div class="auth-row">
+              <input
+                id="drive-auth-code-input"
+                class="code-input"
+                type="text"
+                placeholder="${escapeHtml(t("在此粘贴 4/0A... 开头的授权码", "Paste 4/0A... code here"))}"
+                value="${escapeHtml(state.driveAuthCodeDraft)}"
+                autocomplete="off"
+                ${state.driveAuthBusy ? "disabled" : ""}
+              />
+              <button id="btn-drive-complete-auth" class="btn btn-primary btn-sm" ${state.driveAuthBusy ? "disabled" : ""}>
+                ${escapeHtml(state.driveAuthBusy ? t("保存中...", "Saving...") : t("存入 Keychain", "Save to Keychain"))}
+              </button>
+            </div>
+          </div>
+        `
+            : ""
+        }
+        ${state.driveAuthError ? `<div class="inline-error">${escapeHtml(state.driveAuthError)}</div>` : ""}
+      </div>
+    `
+    : "";
+
+  const driveSectionHtml = `
+    <div class="settings-group" style="margin-top:12px;padding-top:12px;border-top:1px solid var(--border-subtle,rgba(0,0,0,0.08));">
+      <div class="card-head">
+        <div class="item-top">
+          ${ICONS.drive}
+          <span class="settings-group-title">${escapeHtml(t("零浏览器 Google Drive 授权与共享盘", "Zero-Browser DriveFS & Shared Drive"))}</span>
+          <span class="tag ${driveAuth?.ready ? "tag-ok" : ""}">${escapeHtml(
+            driveAuth?.ready
+              ? t("已就绪（免浏览器秒挂）", "Ready (Zero-Browser)")
+              : t("未授权（当前走官方弹窗）", "Not Configured")
+          )}</span>
+        </div>
+        ${
+          !state.showDriveAuthForm
+            ? `<button id="btn-open-drive-auth" class="btn btn-secondary btn-sm">${ICONS.plus}<span>${escapeHtml(t("授权 Drive 账号", "Authorize Drive"))}</span></button>`
+            : ""
+        }
+      </div>
+
+      ${
+        driveAccounts.length > 0
+          ? `
+        <div class="account-list" style="margin-bottom:8px;">
+          ${driveAccounts
+            .map(
+              (da) => `
+            <div class="account-row">
+              <div class="account-row-main">
+                <div class="account-row-title">
+                  <span class="account-name">${escapeHtml(da.label ? `${da.label} (${da.email})` : da.email)}</span>
+                  <span class="tag ${da.has_credentials ? "tag-ok" : ""}">${escapeHtml(da.has_credentials ? "Keychain" : t("凭据缺失", "Missing"))}</span>
+                </div>
+              </div>
+              <div class="account-row-actions">
+                <button class="btn btn-outline-danger btn-xs" data-remove-drive-account="${escapeHtml(da.id)}" ${state.driveAuthBusy ? "disabled" : ""}>${escapeHtml(t("移除", "Remove"))}</button>
+              </div>
+            </div>
+          `
+            )
+            .join("")}
+        </div>
+        <div class="settings-grid settings-grid-2" style="align-items:center;">
+          <div class="field-col">
+            <label class="field-label" for="drive-default-account-select">${escapeHtml(t("当前算力账号默认挂载盘（支持跨账号）", "Default Shared Drive for Active Compute Account"))}</label>
+            <select id="drive-default-account-select" class="select-input" ${state.driveDefaultsBusy ? "disabled" : ""}>
+              <option value="" ${!defaultDriveAcct ? "selected" : ""}>${escapeHtml(t("自动匹配当前算力账号", "Auto-match active compute account"))}</option>
+              ${driveAccounts
+                .map(
+                  (da) =>
+                    `<option value="${escapeHtml(da.id)}" ${defaultDriveAcct === da.id ? "selected" : ""}>${escapeHtml(da.label ? `${da.label} (${da.email})` : da.email)}</option>`
+                )
+                .join("")}
+            </select>
+          </div>
+          <label class="checkbox-label" style="margin-top:18px;">
+            <input id="drive-default-readonly-check" type="checkbox" ${defaultDriveRo ? "checked" : ""} ${state.driveDefaultsBusy ? "disabled" : ""} />
+            <span>${escapeHtml(t("默认只读挂载（FUSE 只读保护，防误删数据）", "Default read-only mount (FUSE RO guard)"))}</span>
+          </label>
+        </div>
+      `
+          : `<div class="tiny-label">${escapeHtml(
+              t(
+                "完成一次授权后，新开实例即可免浏览器秒挂 Google Drive，并支持只读挂载（防 Agent 误删）与跨账号共享大容量云盘。",
+                "Authorize once to mount Google Drive on any VM without browser popups, with native read-only protection and cross-account shared Drive support."
+              )
+            )}</div>`
+      }
+
+      ${driveAuthFormHtml}
+    </div>
+  `;
+
   return `
     <section class="card account-drawer">
       <div class="card-head">
@@ -271,6 +426,7 @@ export function renderAccountDrawer(snap: Snapshot | null): string {
       }
 
       ${addPanelHtml}
+      ${driveSectionHtml}
     </section>
   `;
 }

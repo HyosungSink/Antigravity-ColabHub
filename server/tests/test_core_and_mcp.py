@@ -95,43 +95,60 @@ def test_mcp_app_manifest_and_64char_tool_limit() -> None:
 
     expected_model_tools = {
         "open_colabhub",
-        "get_colab_status",
-        "colab_accounts_switch",
-        "set_billing_day",
-        "create_colab_runtime",
-        "inspect_colab_runtime",
-        "stop_colab_runtime",
-        "restart_colab_kernel",
-        "interrupt_colab_kernel",
-        "get_colab_web_url",
-        "colab_runtime_keepalive",
-        "colab_sniper_start",
-        "colab_sniper_status",
-        "colab_sniper_stop",
+        "colab_status",
+        "colab_runtime",
+        "colab_kernel",
         "run_colab_code",
         "run_colab_shell",
         "run_colab_notebook",
         "install_colab_packages",
-        "colab_list_files",
-        "colab_upload_file",
-        "colab_download_file",
-        "colab_delete_file",
-        "mount_colab_drive",
+        "colab_job",
+        "colab_files",
+        "colab_drive",
+        "colab_sniper",
+        "colab_watchdog",
+        "colab_ssh",
+        "colab_gpu_lease",
     }
     expected_app_tools = {
+        "app_secrets",
         "app_auth",
         "app_settings",
+        "app_web_bridge",
         "app_proxy",
         "app_console_job",
+        "app_file_editor",
+        "app_terminal",
         "app_upload_file",
     }
-    assert expected_model_tools.issubset(tool_names)
-    assert expected_app_tools.issubset(tool_names)
+    agent_tools = {
+        t.name
+        for t in tools
+        if (t.meta or {}).get("ui", {}).get("visibility") != ["app"]
+    }
+    app_tools = {
+        t.name
+        for t in tools
+        if (t.meta or {}).get("ui", {}).get("visibility") == ["app"]
+    }
+    assert agent_tools == expected_model_tools
+    assert app_tools == expected_app_tools
+    assert len(agent_tools) == 15
+    assert len(app_tools) == 9
 
     # Every tool must stay strictly under Antigravity's 64-char limit even with repo dir name
-    for name in tool_names:
-        assert len(f"colabhub_hub_{name}") <= 64
-        assert len(f"Antigravity-ColabHub_hub_{name}") <= 64
+    for t in tools:
+        assert len(f"colabhub_hub_{t.name}") <= 64
+        assert len(f"Antigravity-ColabHub_hub_{t.name}") <= 64
+        if t.name in expected_model_tools:
+            assert len(t.description or "") <= 125
+
+    # Redundant provisioning params trimmed from colab_files & install_colab_packages
+    files_props = next(t for t in tools if t.name == "colab_files").parameters.get("properties", {})
+    pkg_props = next(t for t in tools if t.name == "install_colab_packages").parameters.get("properties", {})
+    for redundant in ("accelerator", "high_mem", "auto_create"):
+        assert redundant not in files_props
+        assert redundant not in pkg_props
 
     # Verify official MCP App entrypoints on open_colabhub
     open_tool = next(t for t in tools if t.name == "open_colabhub")

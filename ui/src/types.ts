@@ -96,6 +96,34 @@ export interface DriveMountJobInfo {
   finished: boolean;
 }
 
+export interface DriveMountInfo {
+  mounted: boolean;
+  mount_path: string;
+  mode: "dfs" | "official" | string;
+  transport: "dfs_ssh" | "dfs_push" | "official" | string;
+  read_only: boolean;
+  drive_account: string;
+  mounted_at?: string;
+}
+
+export interface DriveAccountItem {
+  id: string;
+  email: string;
+  label: string;
+  flavor: string;
+  authorized_at: string;
+  has_credentials: boolean;
+}
+
+export interface DriveAuthInfo {
+  account_id: string;
+  ready: boolean;
+  effective_drive_account: string;
+  default_drive_account: string;
+  default_drive_readonly: boolean;
+  accounts: DriveAccountItem[];
+}
+
 export interface GpuLeaseInfo {
   endpoint: string;
   runtime_name?: string;
@@ -194,6 +222,7 @@ export interface AssignmentItem {
   idle_countdown_minutes?: number | null;
   is_idle_alert?: boolean;
   drive_mounted?: string | null;
+  drive_info?: DriveMountInfo | null;
   drive_mount_job?: DriveMountJobInfo | null;
   watchdog?: RuntimeWatchdogInfo | null;
   lease?: GpuLeaseInfo | null;
@@ -669,6 +698,7 @@ export interface Snapshot {
   detached_jobs?: DetachedJobItem[];
   ssh?: SshStatusInfo;
   public_api?: PublicApiInfo;
+  drive_auth?: DriveAuthInfo;
   gpu_leases?: Record<string, GpuLeaseInfo>;
   heatmap?: HeatmapSummaryInfo;
   sniper?: SniperInfo;
@@ -914,4 +944,13 @@ export interface AppState {
   terminalError: string | null;
 
   leaseBusyEndpoint: string | null;
+
+  // v1.4.0: Zero-browser DriveFS OAuth & cross-account shared Drive defaults
+  showDriveAuthForm: boolean;
+  driveAuthUrl: string | null;
+  driveAuthCodeDraft: string;
+  driveAuthLabelDraft: string;
+  driveAuthBusy: boolean;
+  driveAuthError: string | null;
+  driveDefaultsBusy: boolean;
 }

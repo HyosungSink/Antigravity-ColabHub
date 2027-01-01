@@ -212,6 +212,14 @@ export const state: AppState = {
   terminalError: null,
 
   leaseBusyEndpoint: null,
+
+  showDriveAuthForm: false,
+  driveAuthUrl: null,
+  driveAuthCodeDraft: "",
+  driveAuthLabelDraft: "",
+  driveAuthBusy: false,
+  driveAuthError: null,
+  driveDefaultsBusy: false,
 };
 
 export function escapeHtml(value: unknown): string {

@@ -31,7 +31,7 @@ import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.3.3" }, {});
+const app = new App({ name: "ColabHub", version: "1.4.0" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -436,9 +436,17 @@ async function handlePublicApiAction(action: "init_quota_project" | "check_specs
   state.publicApiTosUrl = null;
   render();
   try {
+    const actionMap: Record<string, string> = {
+      init_quota_project: "api_init",
+      check_specs: "check_specs",
+      set_backend: "set_backend",
+    };
     const res = await app.callServerTool({
-      name: "colab_public_api",
-      arguments: { action, backend: state.settingsApiBackendDraft },
+      name: "colab_runtime",
+      arguments: {
+        action: actionMap[action] || "api_status",
+        backend: state.settingsApiBackendDraft,
+      },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -820,8 +828,8 @@ async function pollSniperStatus() {
 
     if (snap.sniper?.running) {
       const res = await app.callServerTool({
-        name: "colab_sniper_status",
-        arguments: {},
+        name: "colab_sniper",
+        arguments: { mode: "poll", action: "status" },
       });
       if (myEpoch !== state.sniperPollEpoch) return;
       const sc: any = res.structuredContent;
@@ -846,8 +854,8 @@ async function pollSniperStatus() {
 
     if (snap.web_sniper?.watching) {
       const wres = await app.callServerTool({
-        name: "colab_web_sniper",
-        arguments: { action: "status" },
+        name: "colab_sniper",
+        arguments: { mode: "web", action: "status" },
       });
       if (myEpoch !== state.sniperPollEpoch) return;
       const wsc: any = wres.structuredContent;
@@ -1171,8 +1179,8 @@ async function refreshNow(silent = false) {
   let rendered = false;
   try {
     const res = await app.callServerTool({
-      name: "get_colab_status",
-      arguments: silent ? {} : { all_accounts: true },
+      name: "colab_status",
+      arguments: silent ? { action: "overview" } : { action: "overview", all_accounts: true },
     });
     if (myEpoch !== state.refreshEpoch) return;
     if (res.isError) {
@@ -1337,8 +1345,8 @@ async function handleLoadFiles(path?: string, sessionOverride?: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_list_files",
-      arguments: { path: nextPath, session: targetSession },
+      name: "colab_files",
+      arguments: { action: "list", path: nextPath, session: targetSession },
     });
     if (myEpoch !== state.filesLoadEpoch) return;
     const sc: any = res.structuredContent;
@@ -1370,8 +1378,8 @@ async function handleDeleteFile(remotePath: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_delete_file",
-      arguments: { remote_path: remotePath, session: targetSession },
+      name: "colab_files",
+      arguments: { action: "delete", remote_path: remotePath, session: targetSession },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1464,10 +1472,10 @@ async function handleKeepAlive(enabled: boolean | null, trigger: boolean) {
   state.keepAliveBusy = true;
   render();
   try {
-    const args: Record<string, unknown> = { trigger };
+    const args: Record<string, unknown> = { action: "keepalive", trigger };
     if (enabled !== null) args.enabled = enabled;
     const res = await app.callServerTool({
-      name: "colab_runtime_keepalive",
+      name: "colab_kernel",
       arguments: args,
     });
     const sc: any = res.structuredContent;
@@ -1493,8 +1501,10 @@ async function handleStartSniper() {
   try {
     const isAllAccounts = state.sniperAccountDraft === "all";
     const res = await app.callServerTool({
-      name: "colab_sniper_start",
+      name: "colab_sniper",
       arguments: {
+        mode: "poll",
+        action: "start",
         accelerator: state.sniperHwDraft,
         high_mem: state.sniperHighMemDraft,
         interval: iv,
@@ -1597,7 +1607,7 @@ async function handleStartDetachedJob() {
       args.accelerator = state.consoleTarget.slice("auto:".length) || "CPU";
       args.auto_create = true;
     }
-    const res = await app.callServerTool({ name: "colab_job_start", arguments: args });
+    const res = await app.callServerTool({ name: "colab_job", arguments: { action: "start", ...args } });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       showToast(sc?.error || t("启动后台任务失败", "Failed to start detached job"), "error");
@@ -1626,8 +1636,8 @@ async function handlePollDetachedJob(jobId: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_job_logs",
-      arguments: { job_id: jobId, tail_lines: 200 },
+      name: "colab_job",
+      arguments: { action: "logs", job_id: jobId, tail_lines: 200 },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1651,8 +1661,8 @@ async function handleStopDetachedJob(jobId: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_job_stop",
-      arguments: { job_id: jobId },
+      name: "colab_job",
+      arguments: { action: "stop", job_id: jobId },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1683,13 +1693,13 @@ async function handlePortForwardStart(
   render();
   try {
     const args: Record<string, unknown> = {
-      action: "start",
+      action: "forward_start",
       session,
       remote_port: remotePort,
       label,
     };
     if (localPort && localPort > 0) args.local_port = localPort;
-    const res = await app.callServerTool({ name: "colab_port_forward", arguments: args });
+    const res = await app.callServerTool({ name: "colab_ssh", arguments: args });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       showToast(sc?.error || t("开启端口转发失败", "Failed to start port forward"), "error");
@@ -1712,8 +1722,8 @@ async function handlePortForwardStop(localPort: number, endpoint: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_port_forward",
-      arguments: { action: "stop", local_port: localPort, session: endpoint },
+      name: "colab_ssh",
+      arguments: { action: "forward_stop", local_port: localPort, session: endpoint },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1735,8 +1745,8 @@ async function handleGetSshConfig(session: string, endpoint: string, writeConfig
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_ssh_config",
-      arguments: { session, write_ssh_config: writeConfig },
+      name: "colab_ssh",
+      arguments: { action: "config", session, write_ssh_config: writeConfig },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1764,8 +1774,8 @@ async function handleStopSniper() {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_sniper_stop",
-      arguments: {},
+      name: "colab_sniper",
+      arguments: { mode: "poll", action: "stop" },
     });
     if (!res.isError) {
       applySnapshotFromResult(res);
@@ -1821,8 +1831,8 @@ async function handleWebSniperAction(
       args.auto_launch_chrome = true;
     }
     const res = await app.callServerTool({
-      name: "colab_web_sniper",
-      arguments: args,
+      name: "colab_sniper",
+      arguments: { mode: "web", ...args },
     });
     const sc: any = res.structuredContent;
     if (sc?.snapshot) {
@@ -1891,9 +1901,14 @@ async function handleDaemonAction(action: "start" | "stop" | "reload") {
   state.daemonBusy = true;
   render();
   try {
+    const daemonActionMap: Record<string, string> = {
+      start: "daemon_start",
+      stop: "daemon_stop",
+      reload: "reload",
+    };
     const res = await app.callServerTool({
-      name: "colab_daemon",
-      arguments: { action },
+      name: "colab_watchdog",
+      arguments: { action: daemonActionMap[action] || "daemon_status" },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -1919,7 +1934,7 @@ async function handleHealDrive(session: string, endpoint: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "mount_colab_drive",
+      name: "colab_drive",
       arguments: { action: "heal", session },
     });
     const sc: any = res.structuredContent;
@@ -1932,6 +1947,143 @@ async function handleHealDrive(session: string, endpoint: string) {
     showToast(`${t("Drive FUSE 自愈失败", "Drive heal error")}: ${err?.message || err}`, "error");
   } finally {
     state.driveMountBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleUnmountDrive(session: string, endpoint: string) {
+  if (state.driveMountBusyEndpoint) return;
+  state.driveMountBusyEndpoint = endpoint;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "colab_drive",
+      arguments: { action: "unmount", session },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("卸载 Google Drive 失败", "Failed to unmount Google Drive"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("卸载 Google Drive 失败", "Unmount Drive error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.driveMountBusyEndpoint = null;
+    render();
+  }
+}
+
+async function handleBeginDriveAuth() {
+  if (state.driveAuthBusy) return;
+  state.driveAuthBusy = true;
+  state.driveAuthError = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_auth",
+      arguments: {
+        action: "drive_begin",
+        label: state.driveAuthLabelDraft.trim(),
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || !sc?.ok || !sc?.auth_url) {
+      state.driveAuthError = sc?.error || t("生成 Drive 授权链接失败", "Failed to generate Drive OAuth link");
+    } else {
+      state.driveAuthUrl = String(sc.auth_url);
+      void openExternalLink(state.driveAuthUrl, "drive_auth_url");
+    }
+  } catch (err: any) {
+    state.driveAuthError = `${t("启动 Drive 授权失败", "Drive auth start error")}: ${err?.message || err}`;
+  } finally {
+    state.driveAuthBusy = false;
+    render();
+  }
+}
+
+async function handleCompleteDriveAuth() {
+  const input = document.getElementById("drive-auth-code-input") as HTMLInputElement | null;
+  const code = (input ? input.value : state.driveAuthCodeDraft).trim();
+  if (!code) {
+    state.driveAuthError = t("请先粘贴 Google 返回的授权码", "Paste the authorization code first");
+    render();
+    return;
+  }
+  if (state.driveAuthBusy) return;
+  state.driveAuthBusy = true;
+  state.driveAuthError = null;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_auth",
+      arguments: {
+        action: "drive_complete",
+        code,
+        label: state.driveAuthLabelDraft.trim(),
+      },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      state.driveAuthError = sc?.error || t("保存 Drive 授权失败", "Failed to save Drive credentials");
+    } else {
+      state.showDriveAuthForm = false;
+      state.driveAuthUrl = null;
+      state.driveAuthCodeDraft = "";
+      state.driveAuthLabelDraft = "";
+      state.driveAuthError = null;
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    state.driveAuthError = `${t("保存 Drive 授权失败", "Save Drive auth error")}: ${err?.message || err}`;
+  } finally {
+    state.driveAuthBusy = false;
+    render();
+  }
+}
+
+async function handleRemoveDriveAccount(driveAcct: string) {
+  if (state.driveAuthBusy) return;
+  state.driveAuthBusy = true;
+  render();
+  try {
+    const res = await app.callServerTool({
+      name: "app_auth",
+      arguments: { action: "drive_remove", account: driveAcct },
+    });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("移除 Drive 授权失败", "Failed to remove Drive auth"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("移除 Drive 授权失败", "Remove Drive auth error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.driveAuthBusy = false;
+    render();
+  }
+}
+
+async function handleSaveDriveDefaults(opts: { default_drive_account?: string; default_drive_readonly?: boolean }) {
+  if (state.driveDefaultsBusy) return;
+  state.driveDefaultsBusy = true;
+  render();
+  try {
+    const args: Record<string, unknown> = { action: "drive_defaults" };
+    if (opts.default_drive_account !== undefined) args.default_drive_account = opts.default_drive_account;
+    if (opts.default_drive_readonly !== undefined) args.default_drive_readonly = opts.default_drive_readonly;
+    const res = await app.callServerTool({ name: "app_auth", arguments: args });
+    const sc: any = res.structuredContent;
+    if (res.isError || sc?.ok === false) {
+      showToast(sc?.error || t("保存默认 Drive 配置失败", "Failed to save Drive defaults"), "error");
+    } else {
+      applySnapshotFromResult(res);
+    }
+  } catch (err: any) {
+    showToast(`${t("保存默认 Drive 配置失败", "Drive defaults error")}: ${err?.message || err}`, "error");
+  } finally {
+    state.driveDefaultsBusy = false;
     render();
   }
 }
@@ -2295,8 +2447,8 @@ async function handleCreateRuntime() {
     }
 
     const res = await app.callServerTool({
-      name: "create_colab_runtime",
-      arguments: args,
+      name: "colab_runtime",
+      arguments: { action: "create", ...args },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -2324,8 +2476,8 @@ async function handleInspectRuntime(endpointOrName: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "inspect_colab_runtime",
-      arguments: { session: endpointOrName },
+      name: "colab_runtime",
+      arguments: { action: "inspect", session: endpointOrName },
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -2341,14 +2493,25 @@ async function handleInspectRuntime(endpointOrName: string) {
   }
 }
 
-async function handleStartDriveMount(sessionKey: string, endpoint: string) {
+async function handleStartDriveMount(
+  sessionKey: string,
+  endpoint: string,
+  readOnlyOverride?: boolean
+) {
   if (state.driveMountBusyEndpoint) return;
   state.driveMountBusyEndpoint = endpoint;
   render();
   try {
+    const mountArgs: Record<string, unknown> = {
+      action: "mount",
+      session: sessionKey,
+    };
+    if (readOnlyOverride !== undefined) {
+      mountArgs.read_only = readOnlyOverride;
+    }
     const res = await app.callServerTool({
-      name: "mount_colab_drive",
-      arguments: { action: "start", session: sessionKey },
+      name: "colab_drive",
+      arguments: mountArgs,
     });
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
@@ -2385,7 +2548,7 @@ async function handleConfirmDriveMount(jobId: string, endpoint: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "mount_colab_drive",
+      name: "colab_drive",
       arguments: { action: "confirm", job_id: jobId },
     });
     const sc: any = res.structuredContent;
@@ -2411,7 +2574,7 @@ async function handleCancelDriveMount(jobId: string, endpoint: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "mount_colab_drive",
+      name: "colab_drive",
       arguments: { action: "cancel", job_id: jobId, session: endpoint },
     });
     delete state.driveMountJobs[endpoint];
@@ -2449,7 +2612,7 @@ async function handleStopAssignment(endpoint: string) {
     const assignment = findAssignmentByEndpointOrName(endpoint);
     const lease =
       assignment?.lease || state.currentSnapshot?.gpu_leases?.[endpoint] || null;
-    const args: Record<string, unknown> = { endpoint_or_name: endpoint };
+    const args: Record<string, unknown> = { action: "stop", session: endpoint };
     if (lease) {
       if (lease.owner === "dashboard-user") {
         args.owner = "dashboard-user";
@@ -2458,7 +2621,7 @@ async function handleStopAssignment(endpoint: string) {
       }
     }
     const res = await app.callServerTool({
-      name: "stop_colab_runtime",
+      name: "colab_runtime",
       arguments: args,
     });
     const sc: any = res.structuredContent;
@@ -2494,7 +2657,7 @@ async function handleRestartKernel(endpointOrName: string, confirmedForce = fals
   state.restartingEndpoint = endpointOrName;
   render();
   try {
-    const args: Record<string, unknown> = { session: endpointOrName };
+    const args: Record<string, unknown> = { action: "restart", session: endpointOrName };
     if (lease) {
       if (lease.owner === "dashboard-user") {
         args.owner = "dashboard-user";
@@ -2503,7 +2666,7 @@ async function handleRestartKernel(endpointOrName: string, confirmedForce = fals
       }
     }
     const res = await app.callServerTool({
-      name: "restart_colab_kernel",
+      name: "colab_kernel",
       arguments: args,
     });
     const sc: any = res.structuredContent;
@@ -2804,12 +2967,12 @@ async function handleUploadLocalPath() {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_upload_file",
+      name: "colab_files",
       arguments: {
+        action: "upload",
         local_path: localPath,
         remote_path: remoteTarget,
         session: targetSession,
-        auto_create: false,
       },
     });
     const sc: any = res.structuredContent;
@@ -2838,8 +3001,9 @@ async function handleDownloadRemoteFile(remotePath: string) {
   render();
   try {
     const res = await app.callServerTool({
-      name: "colab_download_file",
+      name: "colab_files",
       arguments: {
+        action: "download",
         remote_path: remotePath,
         local_path: state.filesDownloadDirDraft.trim(),
         session: targetSession,
@@ -2866,10 +3030,10 @@ async function handleSaveBillingDay(dayValue: number, monthlyGrant = 0) {
   state.savingBillingDay = true;
   render();
   try {
-    const args: Record<string, number> = { day_of_month: dayValue };
+    const args: Record<string, unknown> = { action: "set_billing", day_of_month: dayValue };
     if (monthlyGrant > 0) args.monthly_grant_units = monthlyGrant;
     const res = await app.callServerTool({
-      name: "set_billing_day",
+      name: "colab_status",
       arguments: args,
     });
     const sc: any = res.structuredContent;
@@ -2893,8 +3057,8 @@ async function refreshPricingNow() {
   render();
   try {
     const res = await app.callServerTool({
-      name: "get_colab_status",
-      arguments: { refresh_pricing: true },
+      name: "colab_status",
+      arguments: { action: "overview", refresh_pricing: true },
     });
     if (res.isError) {
       showToast(t("刷新机型与费率失败，请稍后重试", "Failed to sync pricing rates"), "error");
@@ -3333,6 +3497,60 @@ function bindEvents() {
       const target = btn.dataset.confirmRemoveAccount;
       if (target) void handleSignOut(target);
     });
+  });
+
+  // Zero-browser DriveFS OAuth & shared-drive defaults inside Account Drawer
+  document.getElementById("btn-open-drive-auth")?.addEventListener("click", () => {
+    state.showDriveAuthForm = true;
+    state.driveAuthUrl = null;
+    state.driveAuthCodeDraft = "";
+    state.driveAuthLabelDraft = "";
+    state.driveAuthError = null;
+    render();
+  });
+  document.getElementById("btn-cancel-drive-auth")?.addEventListener("click", () => {
+    state.showDriveAuthForm = false;
+    state.driveAuthUrl = null;
+    state.driveAuthCodeDraft = "";
+    state.driveAuthError = null;
+    render();
+  });
+  document.getElementById("drive-auth-label-input")?.addEventListener("input", (e) => {
+    state.driveAuthLabelDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("drive-auth-code-input")?.addEventListener("input", (e) => {
+    state.driveAuthCodeDraft = (e.target as HTMLInputElement).value;
+  });
+  document.getElementById("drive-auth-code-input")?.addEventListener("keydown", (e) => {
+    if (e.key === "Enter") void handleCompleteDriveAuth();
+  });
+  document.getElementById("btn-drive-begin-auth")?.addEventListener("click", () => {
+    void handleBeginDriveAuth();
+  });
+  document.getElementById("btn-drive-reopen-auth")?.addEventListener("click", () => {
+    if (state.driveAuthUrl) void openExternalLink(state.driveAuthUrl, "drive_auth_url");
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-copy-drive-auth-url]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (state.driveAuthUrl) void copyText(state.driveAuthUrl, "drive_auth_url");
+    });
+  });
+  document.getElementById("btn-drive-complete-auth")?.addEventListener("click", () => {
+    void handleCompleteDriveAuth();
+  });
+  root.querySelectorAll<HTMLButtonElement>("[data-remove-drive-account]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.removeDriveAccount;
+      if (target) void handleRemoveDriveAccount(target);
+    });
+  });
+  document.getElementById("drive-default-account-select")?.addEventListener("change", (e) => {
+    const val = (e.target as HTMLSelectElement).value;
+    void handleSaveDriveDefaults({ default_drive_account: val });
+  });
+  document.getElementById("drive-default-readonly-check")?.addEventListener("change", (e) => {
+    const checked = (e.target as HTMLInputElement).checked;
+    void handleSaveDriveDefaults({ default_drive_readonly: checked });
   });
 
   document.getElementById("btn-refresh")?.addEventListener("click", () => {
@@ -4327,6 +4545,22 @@ function bindEvents() {
       const key = btn.dataset.mountDrive;
       const ep = btn.dataset.driveEp || key;
       if (key && ep) void handleStartDriveMount(key, ep);
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-mount-drive-ro]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.mountDriveRo;
+      const ep = btn.dataset.driveEp || key;
+      if (key && ep) void handleStartDriveMount(key, ep, true);
+    });
+  });
+
+  root.querySelectorAll<HTMLButtonElement>("[data-unmount-drive]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const key = btn.dataset.unmountDrive;
+      const ep = btn.dataset.driveEp || key;
+      if (key && ep) void handleUnmountDrive(key, ep);
     });
   });
 

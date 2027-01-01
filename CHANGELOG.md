@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.4.0 (2027-01-01)
+- **Zero-Browser Google DriveFS Mount, Native Read-Only & Cross-Account Shared Drive**:
+  - Added `server/drive_creds.py` storing one-time DriveFS OAuth credentials (including Gaia `user_id`) in a dedicated macOS Keychain service (`colabhub-drive-accounts`) via App-Only `app_auth` actions (`drive_begin`, `drive_complete`, `drive_remove`, `drive_defaults`), so refresh tokens and client secrets NEVER leave the user's Mac or touch LLM context.
+  - Upgraded `server/drive_mount.py` and `server/ssh_tunnel.py` (`start_reverse_forward` / `stop_reverse_forward` via ControlMaster `-R`) to a 3-tier mount architecture: (1) Reverse SSH Mac-side localhost GCE Metadata server (`dfs_ssh`, zero tokens on VM disk), (2) automatic memory-only short-lived access-token shim fallback (`dfs_push`, piped via stdin with zero disk credentials and auto-refreshed by the 4-minute `KeepAliveManager` post-sweep hook), and (3) seamless fallback to official `credentials-propagation`.
+  - Unlocked native DriveFS FUSE read-only mode (`read_only=True` -> `--features=...,read_only_mode:true`), cross-account shared Drive mounting (`drive_account`, plus per-account defaults in the Accounts drawer), safe `unmount` + `purge_state`, fail-closed safety guards against silent read-only/account downgrade, and strict `/proc/mounts` checks refusing directory cleanup while FUSE is still mounted.
+- **MCP Tool Consolidation (34 Agent Tools -> 15 Tools, >50% Context Reduction)**:
+  - Refactored Agent MCP registration into `server/agent_tools.py` with 15 cohesive tools (`open_colabhub`, `colab_status`, `colab_runtime`, `colab_kernel`, `run_colab_code`, `run_colab_shell`, `run_colab_notebook`, `install_colab_packages`, `colab_job`, `colab_files`, `colab_drive`, `colab_sniper`, `colab_watchdog`, `colab_ssh`, `colab_gpu_lease`) + 9 App-Only tools, concise `<=120`-char descriptions, typed `Literal[...]` enums, and trimmed redundant VM-provisioning parameters from `colab_files` and `install_colab_packages`.
+  - Made `formatters.format_summary()` return compact 300–600 char default text summaries (with `verbose=True` expansion) while keeping full dashboard snapshots inside MCP App `structuredContent`.
+  - Added opt-in backward compatibility via `server/legacy_tools.py` (`COLABHUB_LEGACY_TOOLS=1`), migrated the entire MCP App UI (`ui/src/app.ts`) to the 15 consolidated tools, and synchronized `rules/AGENTS.md`, `skills/colabhub/SKILL.md`, and VitePress docs.
+
 ## v1.3.3 (2027-01-01)
 - **Headless API Sniper Anti-Stall, Public API Live Spec Parsing & Real-Time UI Feedback**:
   - Fixed `_parse_runtimespecs_payload()` in `server/public_api.py` to parse Google's live `GET /v1beta/runtimespecs` wire format (`{"eligible": true, "key": {...}}`) alongside `runtimeSpec`, restoring full spec eligibility discovery (including `H100`, `G4`, `A100`, `L4`, `T4`, `V6E1`, `V5E1`, `CPU`).

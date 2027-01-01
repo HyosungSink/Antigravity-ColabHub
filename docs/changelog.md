@@ -1,5 +1,18 @@
 # 更新日志
 
+## v1.4.0
+
+### 新增与架构升级
+- **真正「零浏览器」Google DriveFS 挂载 + 原生只读 + 跨账号共享盘**：
+  - 新增 `server/drive_creds.py`：在 macOS Keychain 独立服务（`colabhub-drive-accounts`）中完成一次 DriveFS OAuth 授权（全程仅面板可见 `app_auth`，不经过模型），长期 `refresh_token` 与 `client_secret` 永不离开 Mac。
+  - 升级 `server/drive_mount.py` 与 `server/ssh_tunnel.py`（ControlMaster `-R` 反向隧道）为三级凭据架构：优先经 Reverse SSH 回连本机 `127.0.0.1` GCE Metadata 服务零落盘秒挂；无 SSH 时自动回退至仅通过 `stdin` 传递 60 分钟短期令牌的内存 Shim 并由 4 分钟保活循环自动续推；未授权或通宵离线训练时无缝回退官方 `credentials-propagation` 协议。
+  - 原生支持 FUSE 只读挂载（`read_only=True`，防训练脚本或 Agent 误删 20TB 云盘数据）、跨账号挂载共享 Drive（A 号付费 GPU 挂载 B 号大容量云盘）、安全卸载（`unmount`）、坏缓存清理（`purge_state=True`），并在重挂/卸载前严格校验 `/proc/mounts` 杜绝误删真实云盘文件。
+  - 面板账号抽屉新增一次性零浏览器 Drive 授权、默认共享盘绑定与默认只读开关；实例卡片新增「秒挂 Drive / 只读挂盘 / 卸载 Drive」与只读/跨账号标签。
+- **MCP 工具精简（34 → 15 个 Agent 工具，大幅降低上下文 Token 占用）**：
+  - 将原 34 个 Agent 工具按领域无损聚合为 15 个（`open_colabhub`、`colab_status`、`colab_runtime`、`colab_kernel`、`run_colab_code`、`run_colab_shell`、`run_colab_notebook`、`install_colab_packages`、`colab_job`、`colab_files`、`colab_drive`、`colab_sniper`、`colab_watchdog`、`colab_ssh`、`colab_gpu_lease`）+ 9 个仅面板工具，采用 `Literal` 枚举、精简描述与裁剪冗余建机参数。
+  - 默认摘要输出压缩至 300–600 字符（`colab_status(..., verbose=True)` 按需展开），大对象仅通过 MCP App `structuredContent` 传给前端面板。
+  - 提供环境变量 `COLABHUB_LEGACY_TOOLS=1` 按需开启旧工具名兼容别名，同步迁移控制面板前端、`rules/AGENTS.md`、`skills/colabhub/SKILL.md` 及全套文档。
+
 ## v1.3.3
 
 ### 修复与优化
