@@ -519,7 +519,12 @@ class FileTransferMixin:
         )
         try:
             exec_res = self.run_code(  # type: ignore[attr-defined]
-                code=zip_code, session=s.name, auto_create=False, timeout=180.0, account=account
+                code=zip_code,
+                session=s.name,
+                auto_create=False,
+                timeout=180.0,
+                account=account,
+                force=True,
             )
             if not exec_res["ok"]:
                 raise RuntimeError(f"远程打包目录失败：{exec_res.get('errors')}")

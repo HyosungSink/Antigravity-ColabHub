@@ -53,8 +53,10 @@ from public_api import DualEngineClient
 from settings import (
     MAX_ACCOUNT_LABEL_LEN,
     account_sessions_path,
+    atomic_write_json,
     collect_proxy_config,
     ensure_account_entry,
+    file_lock,
     get_active_account_id,
     get_data_dir,
     load_settings,
@@ -681,12 +683,30 @@ def _scoped_session_timeout(session: Any, timeout: float) -> Iterator[None]:
         yield
         return
 
+    sess_dict = getattr(session, "__dict__", None)
+    had_attr = isinstance(sess_dict, dict) and "request" in sess_dict
+    orig_instance_request = sess_dict.get("request") if had_attr else None
+
     def _wrapped_request(method: Any, url: Any, *args: Any, **kwargs: Any) -> Any:
         cur_to = kwargs.get("timeout")
         if cur_to is None:
             kwargs["timeout"] = timeout
-        elif isinstance(cur_to, (int, float)) and float(cur_to) > timeout:
-            kwargs["timeout"] = timeout
+        elif isinstance(cur_to, (int, float)) and not isinstance(cur_to, bool):
+            if float(cur_to) > timeout:
+                kwargs["timeout"] = timeout
+        elif isinstance(cur_to, tuple) and len(cur_to) == 2:
+            c_to, r_to = cur_to
+            new_c = (
+                min(float(c_to), timeout)
+                if isinstance(c_to, (int, float)) and not isinstance(c_to, bool)
+                else timeout
+            )
+            new_r = (
+                min(float(r_to), timeout)
+                if isinstance(r_to, (int, float)) and not isinstance(r_to, bool)
+                else timeout
+            )
+            kwargs["timeout"] = (new_c, new_r)
         return orig_request(method, url, *args, **kwargs)
 
     try:
@@ -698,7 +718,10 @@ def _scoped_session_timeout(session: Any, timeout: float) -> Iterator[None]:
         yield
     finally:
         try:
-            setattr(session, "request", orig_request)
+            if had_attr:
+                setattr(session, "request", orig_instance_request)
+            else:
+                delattr(session, "request")
         except Exception:
             pass
 
@@ -926,27 +949,28 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
     """Sign out the specified account (or active account if omitted)."""
     global _pending_flow, _pending_label
 
-    def _mutate(settings: dict[str, Any]) -> tuple[Optional[str], Optional[str], str]:
+    def _mutate(settings: dict[str, Any]) -> tuple[Optional[str], Optional[str], str, list[str]]:
         accounts = settings.get("accounts")
         if not isinstance(accounts, dict) or not accounts:
             settings["active_account"] = None
             settings["legacy_account_migrated"] = True
-            return None, None, ""
+            return None, None, "", []
         target_id = resolve_account_id(settings, account, strict=bool((account or "").strip()))
         if not target_id:
-            return None, get_active_account_id(settings), ""
+            return None, get_active_account_id(settings), "", []
         removed_entry = accounts.pop(target_id, None)
         removed_email = normalize_account_id(
             (removed_entry.get("email") if isinstance(removed_entry, dict) else "") or target_id
         )
+        stale_wd_eps: list[str] = []
         wd_pols = settings.get("watchdog_policies")
         if isinstance(wd_pols, dict):
-            stale_eps = [
+            stale_wd_eps = [
                 ep
                 for ep, pol in wd_pols.items()
                 if isinstance(pol, dict) and normalize_account_id(pol.get("account_id")) == target_id
             ]
-            for ep in stale_eps:
+            for ep in stale_wd_eps:
                 wd_pols.pop(ep, None)
         settings["legacy_account_migrated"] = True
         if normalize_account_id(settings.get("active_account")) == target_id:
@@ -954,9 +978,9 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
             settings["active_account"] = next_id
         else:
             next_id = get_active_account_id(settings)
-        return target_id, next_id, removed_email
+        return target_id, next_id, removed_email, stale_wd_eps
 
-    _, (removed_id, next_active, removed_email) = update_settings(_mutate)
+    _, (removed_id, next_active, removed_email, stale_wd_eps) = update_settings(_mutate)
     if removed_id:
         with _get_account_lock(removed_id):
             _delete_account_token(removed_id)
@@ -990,6 +1014,43 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
                     lease_mgr.clear_endpoint(ep)
         except Exception as exc:
             logger.debug("Skipped cleaning gpu_leases for %s: %s", removed_id, exc)
+        try:
+            rt_path = get_data_dir() / "watchdog_runtime.json"
+            rt_lock = get_data_dir() / ".watchdog_runtime.lock"
+            if rt_path.is_file():
+                with file_lock(rt_lock):
+                    raw_rt = json.loads(rt_path.read_text(encoding="utf-8"))
+                    if isinstance(raw_rt, dict):
+                        removed_eps = set(stale_wd_eps)
+                        changed_rt = False
+                        for bucket_key in ("pending_warnings", "runtime_baselines"):
+                            bucket = raw_rt.get(bucket_key)
+                            if isinstance(bucket, dict):
+                                for ep, val in list(bucket.items()):
+                                    if isinstance(val, dict) and normalize_account_id(val.get("account_id")) == removed_id:
+                                        bucket.pop(ep, None)
+                                        removed_eps.add(ep)
+                                        changed_rt = True
+                        tripped = raw_rt.get("tripped_endpoints")
+                        if isinstance(tripped, dict):
+                            for ep, val in list(tripped.items()):
+                                t_scope = normalize_account_id(
+                                    val.get("scope") if isinstance(val, dict) else str(val or "")
+                                )
+                                if t_scope == removed_id or ep in removed_eps:
+                                    tripped.pop(ep, None)
+                                    removed_eps.add(ep)
+                                    changed_rt = True
+                        snooze = raw_rt.get("snooze_quiet_until")
+                        if isinstance(snooze, dict):
+                            for ep in removed_eps:
+                                if ep in snooze:
+                                    snooze.pop(ep, None)
+                                    changed_rt = True
+                        if changed_rt:
+                            atomic_write_json(rt_path, raw_rt)
+        except Exception as exc:
+            logger.debug("Skipped cleaning watchdog_runtime.json for %s: %s", removed_id, exc)
     else:
         invalidate_token_cache(None)
         invalidate_session_pool(None)
@@ -997,6 +1058,14 @@ def sign_out(account: str = "") -> tuple[Optional[str], Optional[str]]:
             from public_api import clear_specs_mem_cache
 
             clear_specs_mem_cache(None)
+        except Exception:
+            pass
+        try:
+            rt_path = get_data_dir() / "watchdog_runtime.json"
+            rt_lock = get_data_dir() / ".watchdog_runtime.lock"
+            if rt_path.is_file():
+                with file_lock(rt_lock):
+                    rt_path.unlink(missing_ok=True)
         except Exception:
             pass
         with _auth_lock:

@@ -2,7 +2,7 @@
 // Strictly loopback-only communication with http://127.0.0.1:<port> using Bearer token.
 // Zero cookie access. Zero external network calls.
 
-const EXT_VERSION = "1.7.9";
+const EXT_VERSION = "1.7.10";
 const DEFAULT_BRIDGE_URL = "http://127.0.0.1:19731";
 const ALARM_TICK = "colabhub_web_sniper_tick";
 const ALARM_HEARTBEAT = "colabhub_web_sniper_heartbeat";
@@ -48,6 +48,16 @@ const RECENT_CLOSED_TABS_SESSION_KEY = "recentClosedUsageTabs";
 const TAB_CLOSED_DEDUP_WINDOW_MS = 10000;
 const passiveUsageTabs = new Map();
 const recentClosedUsageTabs = new Map();
+let passiveTabsQueue = Promise.resolve();
+
+function withPassiveTabsLock(fn) {
+  const next = passiveTabsQueue.then(fn, fn);
+  passiveTabsQueue = next.then(
+    () => {},
+    () => {}
+  );
+  return next;
+}
 
 function hasSessionStorage() {
   return Boolean(
@@ -59,7 +69,7 @@ function hasSessionStorage() {
   );
 }
 
-async function loadPassiveUsageTabs() {
+async function _loadPassiveUsageTabsUnlocked() {
   if (hasSessionStorage()) {
     try {
       const data = await chrome.storage.session.get([PASSIVE_TABS_SESSION_KEY]);
@@ -78,7 +88,7 @@ async function loadPassiveUsageTabs() {
   return passiveUsageTabs;
 }
 
-async function savePassiveUsageTabs() {
+async function _savePassiveUsageTabsUnlocked() {
   if (!hasSessionStorage()) return;
   try {
     const obj = {};
@@ -89,30 +99,59 @@ async function savePassiveUsageTabs() {
   } catch {}
 }
 
+async function loadPassiveUsageTabs() {
+  return withPassiveTabsLock(() => _loadPassiveUsageTabsUnlocked());
+}
+
+async function savePassiveUsageTabs() {
+  return withPassiveTabsLock(() => _savePassiveUsageTabsUnlocked());
+}
+
 async function setPassiveUsageTab(tabId, entry) {
-  await loadPassiveUsageTabs();
-  passiveUsageTabs.set(tabId, entry);
-  await savePassiveUsageTabs();
+  return withPassiveTabsLock(async () => {
+    await _loadPassiveUsageTabsUnlocked();
+    passiveUsageTabs.set(tabId, entry);
+    await _savePassiveUsageTabsUnlocked();
+  });
 }
 
 async function getPassiveUsageTab(tabId) {
-  await loadPassiveUsageTabs();
-  return passiveUsageTabs.get(tabId) || null;
+  return withPassiveTabsLock(async () => {
+    await _loadPassiveUsageTabsUnlocked();
+    return passiveUsageTabs.get(tabId) || null;
+  });
+}
+
+async function updatePassiveUsageTab(tabId, updater) {
+  return withPassiveTabsLock(async () => {
+    await _loadPassiveUsageTabsUnlocked();
+    const prev = passiveUsageTabs.get(tabId) || null;
+    const next = updater(prev);
+    if (next) {
+      passiveUsageTabs.set(tabId, next);
+      await _savePassiveUsageTabsUnlocked();
+    }
+    return { prev, next };
+  });
 }
 
 async function deletePassiveUsageTab(tabId) {
-  await loadPassiveUsageTabs();
-  const prev = passiveUsageTabs.get(tabId) || null;
-  if (prev) {
-    passiveUsageTabs.delete(tabId);
-    await savePassiveUsageTabs();
-  }
-  return prev;
+  return withPassiveTabsLock(async () => {
+    await _loadPassiveUsageTabsUnlocked();
+    const prev = passiveUsageTabs.get(tabId) || null;
+    if (prev) {
+      passiveUsageTabs.delete(tabId);
+      await _savePassiveUsageTabsUnlocked();
+    }
+    return prev;
+  });
 }
 
 async function getPassiveUsageTabsSnapshot() {
-  await loadPassiveUsageTabs();
-  return new Map(passiveUsageTabs);
+  return withPassiveTabsLock(async () => {
+    await _loadPassiveUsageTabsUnlocked();
+    return new Map(passiveUsageTabs);
+  });
 }
 
 async function clearRecentClosedTab(tabKey) {
@@ -175,6 +214,30 @@ async function forwardPassiveUsageEvent(payload) {
 
 if (chrome.tabs && chrome.tabs.onRemoved && typeof chrome.tabs.onRemoved.addListener === "function") {
   chrome.tabs.onRemoved.addListener((tabId) => {
+    void (async () => {
+      try {
+        const rt = await getRuntime();
+        const isOwnedRemoved =
+          typeof rt.autoOpenedTabId === "number" && rt.autoOpenedTabId === tabId;
+        const isPendingRemoved = Boolean(
+          rt.pendingAttempt &&
+            (rt.pendingAttempt.tabId === tabId ||
+              (isOwnedRemoved && rt.pendingAttempt.tabId == null))
+        );
+        if (isOwnedRemoved || isPendingRemoved) {
+          const patch = {};
+          if (isOwnedRemoved) {
+            patch.autoOpenedTabId = null;
+            patch.autoOpenedAt = 0;
+          }
+          if (isPendingRemoved) {
+            patch.pendingAttempt = null;
+          }
+          await updateRuntime(patch);
+        }
+      } catch {}
+    })();
+
     const tabKey = String(tabId);
     const nowMs = Date.now();
     const memPrev = recentClosedUsageTabs.get(tabKey) || 0;
@@ -402,16 +465,28 @@ async function ensureNotebookColabTab() {
         }
       }
     } catch {
-      await updateRuntime({ autoOpenedTabId: null });
+      const deadTabId = rt.autoOpenedTabId;
+      const clearPatch = { autoOpenedTabId: null, autoOpenedAt: 0 };
+      if (
+        rt.pendingAttempt &&
+        (rt.pendingAttempt.tabId === deadTabId || rt.pendingAttempt.tabId == null)
+      ) {
+        clearPatch.pendingAttempt = null;
+      }
+      await updateRuntime(clearPatch);
+      rt.autoOpenedTabId = null;
+      rt.autoOpenedAt = 0;
+      if ("pendingAttempt" in clearPatch) rt.pendingAttempt = null;
     }
   }
 
   // 2. Fall back to existing Colab tabs, preferring idle/disconnected tabs over active working notebooks
   const existing = await findColabTab(rt.autoOpenedTabId);
+  let existingBusy = false;
   if (existing && typeof existing.id === "number") {
     if (isNotebookColabUrl(existing.url)) {
       const passiveMap = await getPassiveUsageTabsSnapshot();
-      const existingBusy = passiveMap.has(existing.id);
+      existingBusy = passiveMap.has(existing.id);
       if (!existingBusy) {
         return { ...existing, sniperOwned: existing.id === rt.autoOpenedTabId };
       }
@@ -426,10 +501,11 @@ async function ensureNotebookColabTab() {
     }
   }
 
+  const fallbackExisting = existingBusy ? null : existing;
   const now = Date.now();
   // Avoid spawning multiple tabs if we just auto-opened one within the last 90 seconds
   if (rt.autoOpenedAt && now - Number(rt.autoOpenedAt) < 90000) {
-    return existing;
+    return fallbackExisting;
   }
   try {
     await updateRuntime(
@@ -441,16 +517,16 @@ async function ensureNotebookColabTab() {
       active: false,
     });
     if (!created || typeof created.id !== "number") {
-      return existing;
+      return fallbackExisting;
     }
     await updateRuntime({ autoOpenedTabId: created.id });
     const settled = (await waitForTabComplete(created.id, 12000)) || created;
     if (settled && !isColabOriginUrl(settled.url) && !isTabLoadingColab(settled)) {
       return { loginRedirected: true, tab: settled };
     }
-    return settled ? { ...settled, sniperOwned: true } : existing;
+    return settled ? { ...settled, sniperOwned: true } : fallbackExisting;
   } catch {
-    return existing;
+    return fallbackExisting;
   }
 }
 
@@ -491,11 +567,23 @@ async function ensureIdleHeartbeatAlarm() {
 async function runIdleHeartbeat() {
   if (tickInFlight) return;
   const cfg = await getConfig();
-  if (!cfg.bridgeToken) return;
-  const rt = await getRuntime();
+  const startToken = String(cfg.bridgeToken || "").trim();
+  if (!startToken) return;
+  const myGen = runGeneration;
+  const checkNotStale = async () => {
+    if (myGen !== runGeneration) return null;
+    const latestCfg = await getConfig();
+    if (myGen !== runGeneration) return null;
+    if (String(latestCfg.bridgeToken || "").trim() !== startToken) return null;
+    return latestCfg;
+  };
   try {
     const remoteState = await callBridge("/api/state", "GET");
     if (tickInFlight) return;
+    const curCfg = await checkNotStale();
+    if (!curCfg || tickInFlight) return;
+    const curRt = await getRuntime();
+    if (myGen !== runGeneration || tickInFlight) return;
     await updateRuntime({
       connectedToBridge: true,
       remoteWatching: Boolean(remoteState.watching),
@@ -504,7 +592,7 @@ async function runIdleHeartbeat() {
       pausedReason: remoteState.paused_reason || "",
     });
     // Remote stop from Antigravity dashboard
-    if (cfg.enabled && rt.remoteControlled && !remoteState.watching) {
+    if (curCfg.enabled && curRt.remoteControlled && !remoteState.watching) {
       runGeneration += 1;
       pendingImmediateTick = false;
       await setConfig({ enabled: false });
@@ -524,19 +612,19 @@ async function runIdleHeartbeat() {
     }
     // Remote auto-start from Antigravity dashboard when user clicked Start there
     const recentlyConnected =
-      rt.state === "connected" && Date.now() - Number(rt.connectedAt || 0) < 90000;
+      curRt.state === "connected" && Date.now() - Number(curRt.connectedAt || 0) < 90000;
     if (
       remoteState.watching &&
-      !cfg.enabled &&
+      !curCfg.enabled &&
       !remoteState.paused_human &&
       !remoteState.acquired &&
       !remoteState.adopting &&
       !recentlyConnected &&
-      !rt.userStoppedManually
+      !curRt.userStoppedManually
     ) {
       runGeneration += 1;
       await setConfig({ enabled: true });
-      await scheduleNextAlarm(remoteState.interval_seconds || cfg.intervalSec);
+      await scheduleNextAlarm(remoteState.interval_seconds || curCfg.intervalSec);
       await updateRuntime(
         {
           remoteControlled: true,
@@ -554,14 +642,14 @@ async function runIdleHeartbeat() {
       void syncAndRunTick(true);
       return;
     }
-    if (!remoteState.watching && rt.userStoppedManually) {
+    if (!remoteState.watching && curRt.userStoppedManually) {
       await updateRuntime({ userStoppedManually: false });
     }
     // If paused awaiting human verification and user clicked "Resume" in Antigravity, auto-resume!
-    if (rt.awaitingResume && !remoteState.paused_human && remoteState.watching) {
+    if (curRt.awaitingResume && !remoteState.paused_human && remoteState.watching) {
       runGeneration += 1;
       await setConfig({ enabled: true });
-      await scheduleNextAlarm(cfg.intervalSec);
+      await scheduleNextAlarm(curCfg.intervalSec);
       await updateRuntime(
         { awaitingResume: false, pausedHuman: false, remoteControlled: true, state: "sniping", connectedAt: 0, lastMessage: "已收到 Antigravity 恢复信号，继续网页抢卡" },
         "收到 Antigravity 验证完成信号，自动恢复抢卡"
@@ -570,9 +658,10 @@ async function runIdleHeartbeat() {
       return;
     }
     if (tickInFlight) return;
-    const freshCfg = await getConfig();
+    const freshCfg = await checkNotStale();
+    if (!freshCfg || tickInFlight) return;
     const freshRt = await getRuntime();
-    if (tickInFlight) return;
+    if (myGen !== runGeneration || tickInFlight) return;
     const hbState = freshCfg.enabled
       ? "sniping"
       : freshRt.pausedHuman
@@ -593,9 +682,11 @@ async function runIdleHeartbeat() {
     }
     await callBridge("/api/heartbeat", "POST", hbPayload);
   } catch (err) {
+    const curCfg = await checkNotStale();
+    if (!curCfg) return;
     if (isBridgeAuthError(err)) {
       const authMsg = "桥接 Token 已失效或轮换，请在 ColabHub 面板重新配对";
-      if (cfg.enabled) {
+      if (curCfg.enabled) {
         runGeneration += 1;
         pendingImmediateTick = false;
         await setConfig({ enabled: false });
@@ -732,6 +823,20 @@ async function syncAndRunTick(forceAttempt = false) {
       return;
     }
 
+    if (remoteState && remoteState.adopting) {
+      if (isStale()) return;
+      await updateRuntime({
+        state: "adopting",
+        lastMessage: "正在接管新实例，等待确认...",
+      });
+      if (!isStale()) {
+        await chrome.alarms.create(ALARM_TICK, {
+          delayInMinutes: 8 / 60,
+        });
+      }
+      return;
+    }
+
     // If started remotely from ColabHub dashboard and the user clicked Stop there, stop synchronously!
     const rtNow = await getRuntime();
     if (remoteState && !remoteState.watching && rtNow.remoteControlled) {
@@ -832,6 +937,10 @@ async function syncAndRunTick(forceAttempt = false) {
         ? {
             attempt: Number(curRt.pendingAttempt.attempt),
             target: String(curRt.pendingAttempt.target || ""),
+            tabId:
+              typeof curRt.pendingAttempt.tabId === "number"
+                ? curRt.pendingAttempt.tabId
+                : null,
           }
         : null;
     const nextAttempt = prevAttempt + 1;
@@ -916,7 +1025,9 @@ async function syncAndRunTick(forceAttempt = false) {
         tab.sniperOwned ||
           (typeof curRt.autoOpenedTabId === "number" && tab.id === curRt.autoOpenedTabId)
       );
-      const allowPreexistingDelete = Boolean(isSniperOwnedTab || Boolean(pendingPrev));
+      const allowPreexistingDelete = Boolean(
+        isSniperOwnedTab || (pendingPrev && pendingPrev.tabId === tab.id)
+      );
       const reply = await sendAttemptWithInjectFallback(tab.id, {
         type: "COLABHUB_RUN_ATTEMPT",
         target: targetHw,
@@ -1070,9 +1181,11 @@ async function syncAndRunTick(forceAttempt = false) {
       }
 
       const nextPending = isWaiting
-        ? pendingPrev || { attempt: effAttempt, target: effTarget }
+        ? pendingPrev && pendingPrev.tabId === tab.id
+          ? pendingPrev
+          : { attempt: effAttempt, target: effTarget, tabId: tab.id }
         : replyStatusLower === "attempting"
-        ? { attempt: effAttempt, target: effTarget }
+        ? { attempt: effAttempt, target: effTarget, tabId: tab.id }
         : null;
 
       if (prevMissPayload) {
@@ -1503,16 +1616,23 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           if (tid !== null) await setPassiveUsageTab(tid, entry);
           connectedTs = nowMs;
         } else if (ev === "hardware_update") {
-          const prev = tid !== null ? await getPassiveUsageTab(tid) : null;
-          connectedTs = Number(prev?.connected_ts || nowMs);
-          const updated = {
-            hardware: hw,
-            is_cpu: isCpu,
-            title: title || String(prev?.title || ""),
-            tab_url: tabUrl || String(prev?.tab_url || ""),
-            connected_ts: connectedTs,
-          };
-          if (tid !== null) await setPassiveUsageTab(tid, updated);
+          if (tid !== null) {
+            const { prev } = await updatePassiveUsageTab(tid, (cur) => {
+              const baseTs = Number(cur?.connected_ts || nowMs);
+              return {
+                hardware: hw,
+                is_cpu: isCpu,
+                title: title || String(cur?.title || ""),
+                tab_url: tabUrl || String(cur?.tab_url || ""),
+                connected_ts: baseTs,
+              };
+            });
+            connectedTs = Number(prev?.connected_ts || nowMs);
+            if (!title && prev?.title) title = String(prev.title);
+            if (!tabUrl && prev?.tab_url) tabUrl = String(prev.tab_url);
+          } else {
+            connectedTs = nowMs;
+          }
         } else if (ev === "tab_closed") {
           const claimed = await claimTabClosedEvent(tabKey);
           if (!claimed) {

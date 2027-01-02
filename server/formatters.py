@@ -19,13 +19,25 @@ def format_summary(snapshot: dict[str, Any], *, verbose: bool = False) -> str:
         acct_display = f"{acct_label} ({email})" if acct_label else email
         usage = cloud.get("usage")
         if usage:
+            bal_val = usage.get("balance")
+            bal_str = (
+                f"{bal_val:.2f} CU"
+                if isinstance(bal_val, (int, float)) and not isinstance(bal_val, bool)
+                else "-- CU"
+            )
+            rate_val = usage.get("rate_hourly")
+            rate_str = (
+                f"{rate_val:.2f}/hr"
+                if isinstance(rate_val, (int, float)) and not isinstance(rate_val, bool)
+                else "0.00/hr"
+            )
             est = (
                 f" (~{usage['estimated_hours_remaining']}h)"
                 if usage.get("estimated_hours_remaining") is not None
                 else ""
             )
             lines.append(
-                f"- {acct_display} | {usage['balance']:.2f} CU | {usage['rate_hourly']:.2f}/hr{est} | Active: {usage['assignments_count']}"
+                f"- {acct_display} | {bal_str} | {rate_str}{est} | Active: {usage.get('assignments_count', 0)}"
             )
         else:
             lines.append(f"- {acct_display}")
@@ -121,9 +133,19 @@ def format_summary(snapshot: dict[str, Any], *, verbose: bool = False) -> str:
             for acc in items:
                 tag = " [ACTIVE]" if acc.get("active") else ""
                 lbl = f"{acc['label']} ({acc['email']})" if acc.get("label") else str(acc.get("email") or acc.get("id"))
-                bal = f"{acc['balance']:.2f} CU" if isinstance(acc.get("balance"), (int, float)) else "-- CU"
+                bal = (
+                    f"{acc['balance']:.2f} CU"
+                    if isinstance(acc.get("balance"), (int, float)) and not isinstance(acc.get("balance"), bool)
+                    else "-- CU"
+                )
+                acc_rate = acc.get("rate_hourly")
+                rate_s = (
+                    f"{acc_rate:.2f}/hr"
+                    if isinstance(acc_rate, (int, float)) and not isinstance(acc_rate, bool)
+                    else "0.00/hr"
+                )
                 lines.append(
-                    f"  - {lbl}{tag}: {bal} | {acc.get('rate_hourly', 0.0):.2f}/hr | Active: {acc.get('assignments_count', 0)}"
+                    f"  - {lbl}{tag}: {bal} | {rate_s} | Active: {acc.get('assignments_count', 0)}"
                 )
         else:
             other_cnt = int(accounts_info.get("other_active_count") or 0)

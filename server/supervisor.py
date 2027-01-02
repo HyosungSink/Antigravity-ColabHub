@@ -67,6 +67,7 @@ class StdioHotSwapSupervisor:
         self._swapping = False
         self._crash_paused = False
         self._child_reader_exited = False
+        self._child_recovery_gen = -1
         self._pending_lines: list[str] = []
         self._last_trigger_sig = self._read_trigger_sig()
         self._init_reply_event = threading.Event()
@@ -101,7 +102,9 @@ class StdioHotSwapSupervisor:
             }
             self._write_host(json.dumps(payload, ensure_ascii=False))
 
-    def _spawn_child(self) -> subprocess.Popen[str]:
+    def _spawn_child(self) -> Optional[subprocess.Popen[str]]:
+        if self._stop_event.is_set():
+            return None
         env = dict(os.environ)
         env["COLABHUB_SUPERVISED"] = "1"
         env["COLABHUB_DATA_DIR"] = str(self._data_dir)
@@ -118,12 +121,21 @@ class StdioHotSwapSupervisor:
             bufsize=1,
             env=env,
         )
+        aborted = False
+        gen = 0
         with self._lock:
-            self._child = proc
-            self._child_gen += 1
-            self._child_reader_exited = False
-            self._crash_paused = False
-            gen = self._child_gen
+            if self._stop_event.is_set():
+                self._child = None
+                aborted = True
+            else:
+                self._child = proc
+                self._child_gen += 1
+                self._child_reader_exited = False
+                self._crash_paused = False
+                gen = self._child_gen
+        if aborted:
+            self._terminate_child(proc)
+            return None
         threading.Thread(
             target=self._child_stdout_reader,
             args=(proc, gen),
@@ -135,11 +147,12 @@ class StdioHotSwapSupervisor:
     def _terminate_child(self, proc: Optional[subprocess.Popen[str]]) -> None:
         if proc is None:
             return
-        try:
-            if proc.stdin:
-                proc.stdin.close()
-        except OSError:
-            pass
+        with self._stdin_write_lock:
+            try:
+                if proc.stdin:
+                    proc.stdin.close()
+            except (OSError, ValueError):
+                pass
         if proc.poll() is None:
             try:
                 proc.terminate()
@@ -157,8 +170,13 @@ class StdioHotSwapSupervisor:
         with self._stdin_write_lock:
             if proc.stdin is None or proc.stdin.closed:
                 raise BrokenPipeError("Child stdin closed")
-            proc.stdin.write(line)
-            proc.stdin.flush()
+            try:
+                proc.stdin.write(line)
+                proc.stdin.flush()
+            except ValueError as exc:
+                raise BrokenPipeError(f"Child stdin closed: {exc}") from exc
+            except OSError as exc:
+                raise BrokenPipeError(f"Child stdin unavailable: {exc}") from exc
 
     def _replay_handshake(self, proc: subprocess.Popen[str]) -> bool:
         if self._cached_init_params is None:
@@ -256,6 +274,7 @@ class StdioHotSwapSupervisor:
         replayed = False
         dropped_ids: list[Any] = []
         queued: list[str] = []
+        need_crash_recovery = False
         t0 = time.monotonic()
 
         try:
@@ -279,6 +298,7 @@ class StdioHotSwapSupervisor:
                 if self._child is old_proc:
                     self._child = None
                 self._child_gen += 1
+                self._child_reader_exited = False
 
             sys.stderr.write(f"[colabhub-supervisor] Hot-swapping server child ({reason})...\n")
             self._terminate_child(old_proc)
@@ -293,6 +313,8 @@ class StdioHotSwapSupervisor:
                 return
 
             new_proc = self._spawn_child()
+            if new_proc is None:
+                return
             with self._lock:
                 has_queued_init = self._pending_has_leading_initialize(self._pending_lines)
             if has_queued_init:
@@ -328,6 +350,14 @@ class StdioHotSwapSupervisor:
                 with self._lock:
                     if not self._pending_lines:
                         self._swapping = False
+                        if (
+                            self._child is new_proc
+                            and not self._stop_event.is_set()
+                            and self._child_recovery_gen != self._child_gen
+                            and (self._child_reader_exited or new_proc.poll() is not None)
+                        ):
+                            self._child_recovery_gen = self._child_gen
+                            need_crash_recovery = True
                         break
                     batch = list(self._pending_lines)
                     self._pending_lines.clear()
@@ -337,12 +367,30 @@ class StdioHotSwapSupervisor:
             sys.stderr.write(f"[colabhub-supervisor] Hot-swap error: {exc}\n")
         finally:
             with self._lock:
+                was_swapping = self._swapping
                 self._swapping = False
+                if (
+                    was_swapping
+                    and new_proc is not None
+                    and self._child is new_proc
+                    and not self._stop_event.is_set()
+                    and self._child_recovery_gen != self._child_gen
+                    and (self._child_reader_exited or new_proc.poll() is not None)
+                ):
+                    self._child_recovery_gen = self._child_gen
+                    need_crash_recovery = True
 
         if self._reload_again_event.is_set() and not self._stop_event.is_set():
             self._reload_again_event.clear()
             threading.Thread(
                 target=self.hot_swap, args=("reload_trigger_queued",), daemon=True
+            ).start()
+        elif need_crash_recovery and not self._stop_event.is_set():
+            sys.stderr.write(
+                "[colabhub-supervisor] New child exited during hot-swap drain; auto-restarting...\n"
+            )
+            threading.Thread(
+                target=self.hot_swap, args=("crash_recovery",), daemon=True
             ).start()
 
     @staticmethod
@@ -390,7 +438,7 @@ class StdioHotSwapSupervisor:
                 self._in_flight_drained.clear()
         try:
             self._send_to_child(proc, stripped)
-        except OSError:
+        except (OSError, ValueError):
             if req_id is not None:
                 with self._lock:
                     self._in_flight_ids.discard(req_id)
@@ -412,7 +460,16 @@ class StdioHotSwapSupervisor:
                 try:
                     msg = json.loads(stripped)
                 except ValueError:
-                    self._write_host(line)
+                    with self._lock:
+                        is_current = self._child is proc and self._child_gen == gen
+                    if is_current:
+                        try:
+                            sys.stderr.write(
+                                f"[colabhub-supervisor] Non-JSON child stdout diverted: {stripped[:300]}\n"
+                            )
+                            sys.stderr.flush()
+                        except OSError:
+                            pass
                     continue
 
                 if isinstance(msg, dict) and msg.get("id") == INTERNAL_INIT_ID:
@@ -446,6 +503,7 @@ class StdioHotSwapSupervisor:
                     proc.stdout.close()
             except OSError:
                 pass
+            should_recover = False
             with self._lock:
                 is_current = self._child is proc and self._child_gen == gen
                 swapping = self._swapping
@@ -455,7 +513,14 @@ class StdioHotSwapSupervisor:
                     if not self._init_reply_event.is_set():
                         self._init_reply_ok = False
                         self._init_reply_event.set()
-            if is_current and not swapping and not self._stop_event.is_set():
+                    if (
+                        not swapping
+                        and not self._stop_event.is_set()
+                        and self._child_recovery_gen != gen
+                    ):
+                        self._child_recovery_gen = gen
+                        should_recover = True
+            if should_recover:
                 sys.stderr.write("[colabhub-supervisor] Child exited unexpectedly; auto-restarting...\n")
                 threading.Thread(
                     target=self.hot_swap, args=("crash_recovery",), daemon=True
@@ -482,6 +547,7 @@ class StdioHotSwapSupervisor:
             msg = None
 
         proc: Optional[subprocess.Popen[str]] = None
+        proc_gen = 0
         crash_paused_drop = False
         with self._lock:
             if isinstance(msg, dict):
@@ -509,6 +575,7 @@ class StdioHotSwapSupervisor:
                 return
             else:
                 proc = self._child
+                proc_gen = self._child_gen
                 if req_id is not None:
                     self._in_flight_ids.add(req_id)
                     self._in_flight_drained.clear()
@@ -524,16 +591,21 @@ class StdioHotSwapSupervisor:
 
         try:
             self._send_to_child(proc, stripped)
-        except OSError:
+        except (OSError, ValueError):
             paused_now = False
+            still_same_child = False
             with self._lock:
-                if req_id is not None:
-                    self._in_flight_ids.discard(req_id)
-                    if not self._in_flight_ids:
-                        self._in_flight_drained.set()
-                paused_now = self._crash_paused
-                if not paused_now:
-                    self._pending_lines.append(stripped)
+                still_same_child = self._child is proc and self._child_gen == proc_gen
+                if still_same_child:
+                    if req_id is not None:
+                        self._in_flight_ids.discard(req_id)
+                        if not self._in_flight_ids:
+                            self._in_flight_drained.set()
+                    paused_now = self._crash_paused
+                    if not paused_now:
+                        self._pending_lines.append(stripped)
+            if not still_same_child:
+                return
             if paused_now:
                 if req_id is not None:
                     self._synthesize_reload_errors(

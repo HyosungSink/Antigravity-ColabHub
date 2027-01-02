@@ -32,7 +32,7 @@ ColabHub 通过 MCP App（`ui://colabhub/dashboard.html`）在 Antigravity 里�
 
 排队抢卡页顶部提供两种模式切换：
 
-- **网页抢卡**：配合浏览器在 `colab.research.google.com` 分配算力，ColabHub 通过本地 `127.0.0.1` 桥接自动接管新实例。页面支持一键打开 `/pair` 自动配对 Chrome 伴生扩展、复制 Webhook 地址与 Token，也支持点击「立即接管当前网页实例」。
+- **网页抢卡**：配合浏览器在 `colab.research.google.com` 分配算力，ColabHub 通过本地 `127.0.0.1` 桥接自动接管新实例。页面支持一键打开 `/pair` 自动配对 Chrome 伴生扩展、复制 Webhook 地址与 Token，也支持点击「立即接管当前网页实例」；工具栏同时提供 **「清理空白笔记本」** 折叠面板入口，可在网页抢卡产生大量临时 `Untitled*.ipynb` 后直接预览并安全移入 Google Drive 回收站。
 - **后台 API 抢卡**：直接在后台按间隔轮询申请（已初始化配额项目时优先走官方 `v1beta/runtimes` 异步 `:wait` 接口），支持多规格回退、动态热池降频、智能错峰策略、最低显存检查、定时开始、抢后自动零浏览器挂 Drive（含只读与跨账号）、自动部署看门狗/消费上限以及抢后脱钩脚本完结自停；启动后同步确保独立守护进程就绪，关闭 Antigravity 不中断。
 
 底部区域展示**近 7 天放货热力图**（卡型 × 24h 命中率与高峰窗口统计）和**抢卡日志卡片**：
@@ -63,7 +63,8 @@ ColabHub 通过 MCP App（`ui://colabhub/dashboard.html`）在 Antigravity 里�
 点击顶栏右上角的账号按钮可展开账号管理抽屉：
 
 - 连接、切换、备注与移除多个 Google Colab 账号（凭据分槽存入 macOS Keychain）；
-- **零浏览器 Google Drive 授权与共享盘绑定**：一次性授权任意存储账号的 DriveFS 权限（Refresh Token 仅存本机 macOS Keychain 永不上云），为当前算力账号绑定跨账号默认共享盘并勾选默认只读挂载（FUSE RO 保护）。
+- **零浏览器 Google Drive 授权与共享盘绑定**：一次性授权任意存储账号的 DriveFS 权限（Refresh Token 仅存本机 macOS Keychain 永不上云），为当前算力账号绑定跨账号默认共享盘并勾选默认只读挂载（FUSE RO 保护）；
+- **清理空白笔记本（Colab Notebooks）**：复用已授权 Drive 账号凭据直连 Drive API，扫描 `My Drive/Colab Notebooks/` 下未进回收站的 `Untitled*.ipynb`，严格校验 0 个 cell 或全空 cell 且无输出/附件后展示预览与受保护跳过清单，勾选确认后仅移入 Google Drive 回收站（可恢复，绝不永久删除）。
 
 ## 设置抽屉
 

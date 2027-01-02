@@ -1136,6 +1136,7 @@ export interface AppState {
   editorError: string | null;
   editorConflict: boolean;
   editorDiscardPrompt: string | null;
+  editorEpoch: number;
 
   showTerminal: boolean;
   terminalId: string | null;

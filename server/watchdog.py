@@ -246,16 +246,24 @@ def sync_keep_paths(state: dict) -> list[str]:
         log(f"Keep Plan failed creating target dir {target_dir}: {exc}")
         return []
     synced = []
-    for raw_p in keep_paths:
-        src = Path(str(raw_p).strip())
+    src_items = [Path(str(raw_p).strip().rstrip("/") or "/") for raw_p in keep_paths if str(raw_p or "").strip()]
+    name_counts: dict[str, int] = {}
+    for _sp in src_items:
+        name_counts[_sp.name] = name_counts.get(_sp.name, 0) + 1
+    for src in src_items:
         if not src.exists():
             log(f"Keep Plan path missing: {src}")
             continue
-        dst = target_dir / src.name
+        if name_counts.get(src.name, 0) > 1:
+            rel_parts = [p for p in str(src).lstrip("/").split("/") if p and p not in (".", "..")]
+            dst = target_dir.joinpath(*rel_parts) if rel_parts else (target_dir / src.name)
+        else:
+            dst = target_dir / src.name
         try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             if shutil.which("rsync"):
                 res = subprocess.run(
-                    ["rsync", "-a", str(src), str(target_dir) + "/"],
+                    ["rsync", "-a", str(src), str(dst.parent) + "/"],
                     capture_output=True,
                     text=True,
                     timeout=180,
@@ -270,7 +278,7 @@ def sync_keep_paths(state: dict) -> list[str]:
             else:
                 shutil.copy2(src, dst)
             synced.append(str(src))
-            log(f"Keep Plan synced {src} -> {target_dir}")
+            log(f"Keep Plan synced {src} -> {dst}")
         except Exception as exc:
             log(f"Keep Plan error syncing {src}: {exc}")
     return synced
@@ -347,6 +355,21 @@ def is_in_quiet_hours_vm(now_epoch: float, state: dict) -> bool:
     return cur_m >= start_m or cur_m < end_m
 
 
+def is_vm_busy(now: float, state: dict, *, include_cpu: bool = True) -> bool:
+    """Return True if detached jobs, GPU utilization, busy Jupyter kernel, or (optionally) CPU load are active."""
+    if has_active_detached_job(now):
+        return True
+    gpu_thresh = int(state.get("gpu_idle_threshold_pct") or 5)
+    gpu_u = max_gpu_utilization()
+    if gpu_u >= 0:
+        if (gpu_u >= gpu_thresh) or has_busy_jupyter_kernel():
+            return True
+        return (cpu_utilization_pct() >= 25.0) if include_cpu else False
+    if has_busy_jupyter_kernel():
+        return True
+    return (cpu_utilization_pct() >= 15.0) if include_cpu else False
+
+
 def _check_shutdown_cancelled(reason: str, init_cancel_seq: int) -> bool:
     fresh = load_state()
     if not fresh or not fresh.get("enabled", True):
@@ -366,6 +389,13 @@ def _check_shutdown_cancelled(reason: str, init_cancel_seq: int) -> bool:
             return True
         if float(fresh.get("snooze_quiet_until") or 0) > time.time():
             log("Pre-shutdown cancelled: quiet hours snoozed")
+            return True
+    if reason.startswith("idle_timeout_"):
+        if int(fresh.get("idle_stop_minutes") or 0) <= 0:
+            log("Pre-shutdown cancelled: idle_stop_minutes disabled")
+            return True
+        if is_vm_busy(time.time(), fresh, include_cpu=False):
+            log("Pre-shutdown cancelled: VM became active during idle grace period")
             return True
     return False
 
@@ -467,25 +497,15 @@ def main() -> None:
         prev_idle_stop_min = idle_stop_min
 
         if idle_stop_min > 0:
-            gpu_thresh = int(state.get("gpu_idle_threshold_pct") or 5)
-            gpu_u = max_gpu_utilization()
-            if gpu_u >= 0:
-                busy = (
-                    has_active_detached_job(now)
-                    or (gpu_u >= gpu_thresh)
-                    or has_busy_jupyter_kernel()
-                )
-                if not busy:
-                    busy = cpu_utilization_pct() >= 25.0
-            else:
-                # CPU-only VM fallback: check detached jobs, busy Jupyter kernel, or >=15% CPU load
-                busy = has_active_detached_job(now) or has_busy_jupyter_kernel() or (cpu_utilization_pct() >= 15.0)
+            busy = is_vm_busy(now, state, include_cpu=True)
             if busy:
                 last_active = now
             elif (now - last_active) >= idle_stop_min * 60:
-                if wait_pre_shutdown_grace(f"idle_timeout_{idle_stop_min}m", state, grace_sec=60):
-                    trigger_self_destruct(f"idle_timeout_{idle_stop_min}m", load_state() or state)
-                    return
+                idle_reason = f"idle_timeout_{idle_stop_min}m"
+                if wait_pre_shutdown_grace(idle_reason, state, grace_sec=60):
+                    if not _check_shutdown_cancelled(idle_reason, int(state.get("cancel_seq") or 0)):
+                        trigger_self_destruct(idle_reason, load_state() or state)
+                        return
                 last_active = time.time()
                 continue
 
@@ -640,20 +660,29 @@ if _paths and (not _dest.startswith("/content/drive") or Path("/content/drive/My
     _sess = str(_cfg.get("session") or "runtime").replace("/", "_")
     _target = Path(_dest) / f"{{_sess}}_{{_stamp}}"
     _target.mkdir(parents=True, exist_ok=True)
-    for _rp in _paths:
-        _src = Path(str(_rp))
+    _src_items = [Path(str(_rp).strip().rstrip("/") or "/") for _rp in _paths if str(_rp or "").strip()]
+    _name_counts = {{}}
+    for _sp in _src_items:
+        _name_counts[_sp.name] = _name_counts.get(_sp.name, 0) + 1
+    for _src in _src_items:
         if not _src.exists():
             continue
+        if _name_counts.get(_src.name, 0) > 1:
+            _rel_parts = [p for p in str(_src).lstrip("/").split("/") if p and p not in (".", "..")]
+            _dst = _target.joinpath(*_rel_parts) if _rel_parts else (_target / _src.name)
+        else:
+            _dst = _target / _src.name
         try:
+            _dst.parent.mkdir(parents=True, exist_ok=True)
             if shutil.which("rsync"):
-                _r = subprocess.run(["rsync", "-a", str(_src), str(_target) + "/"], capture_output=True, text=True, timeout=120, check=False)
+                _r = subprocess.run(["rsync", "-a", str(_src), str(_dst.parent) + "/"], capture_output=True, text=True, timeout=120, check=False)
                 if _r.returncode != 0:
                     _errors.append(f"{{_src}}: rsync rc={{_r.returncode}} {{(_r.stderr or _r.stdout or '').strip()[:120]}}")
                     continue
             elif _src.is_dir():
-                shutil.copytree(_src, _target / _src.name, dirs_exist_ok=True)
+                shutil.copytree(_src, _dst, dirs_exist_ok=True)
             else:
-                shutil.copy2(_src, _target / _src.name)
+                shutil.copy2(_src, _dst)
             _synced.append(str(_src))
         except Exception as _e:
             _errors.append(f"{{_src}}: {{_e}}")
@@ -686,6 +715,7 @@ class WatchdogManager:
         self._snooze_quiet_until: dict[str, float] = {}
 
     TRIPPED_ENDPOINT_TTL_SEC = 180.0
+    PENDING_WARNING_STALE_SEC = 180.0
 
     @staticmethod
     def _runtime_state_path() -> Path:
@@ -785,20 +815,46 @@ class WatchdogManager:
         return normalize_account_id(resolved)
 
     def has_urgent_pending(self, now_ts: Optional[float] = None) -> bool:
-        """Return True if any 60s shutdown warning is active or any enabled deadline is within 120s."""
+        """Return True if any non-expired 60s shutdown warning is active or any enabled deadline is within 120s."""
         now = now_ts if now_ts is not None else time.time()
+        settings = load_settings()
+        accts_map = settings.get("accounts")
+        reg_aids: Optional[set[str]] = (
+            {normalize_account_id(k) for k in accts_map.keys() if str(k).strip()}
+            if isinstance(accts_map, dict) and len(accts_map) > 0
+            else None
+        )
         with self._lock:
             with file_lock(self._runtime_lock_path()):
                 self._load_runtime_state_locked()
+                pruned = False
+                for ep, w in list(self._pending_warnings.items()):
+                    if not isinstance(w, dict):
+                        self._pending_warnings.pop(ep, None)
+                        pruned = True
+                        continue
+                    sh_at = float(w.get("shutdown_at") or 0.0)
+                    w_acct = normalize_account_id(w.get("account_id"))
+                    is_expired = sh_at > 0.0 and (now - sh_at) > self.PENDING_WARNING_STALE_SEC
+                    is_orphan = bool(reg_aids is not None and w_acct and w_acct not in reg_aids)
+                    if is_expired or is_orphan:
+                        self._pending_warnings.pop(ep, None)
+                        pruned = True
+                if pruned:
+                    self._save_runtime_state_locked()
                 if self._pending_warnings:
                     return True
-        policies = self._load_policies()
-        for pol in policies.values():
-            if not isinstance(pol, dict) or not pol.get("enabled"):
-                continue
-            dl = float(pol.get("deadline_epoch") or 0.0)
-            if dl > 0 and (dl - now) <= 120.0:
-                return True
+        policies = settings.get("watchdog_policies")
+        if isinstance(policies, dict):
+            for pol in policies.values():
+                if not isinstance(pol, dict) or not pol.get("enabled"):
+                    continue
+                pol_acct = normalize_account_id(pol.get("account_id"))
+                if reg_aids is not None and pol_acct and pol_acct not in reg_aids:
+                    continue
+                dl = float(pol.get("deadline_epoch") or 0.0)
+                if dl > 0 and (dl - now) <= 120.0:
+                    return True
         return False
 
     def _exec_vm(
@@ -883,6 +939,40 @@ class WatchdogManager:
             self._save_policy(ep, None)
         except OSError:
             pass
+
+    def clear_for_account(self, account_id: str) -> None:
+        """Clear runtime watchdog state (warnings, baselines, tripped, snoozes) for a signed-out account."""
+        scope = normalize_account_id(account_id)
+        if not scope:
+            return
+        removed_eps: set[str] = set()
+        try:
+            for ep, pol in self._load_policies().items():
+                if isinstance(pol, dict) and normalize_account_id(pol.get("account_id")) == scope:
+                    removed_eps.add(ep)
+        except Exception:
+            pass
+        with self._lock:
+            with file_lock(self._runtime_lock_path()):
+                self._load_runtime_state_locked()
+                for ep, w in list(self._pending_warnings.items()):
+                    if isinstance(w, dict) and normalize_account_id(w.get("account_id")) == scope:
+                        self._pending_warnings.pop(ep, None)
+                        removed_eps.add(ep)
+                for ep, b in list(self._runtime_baselines.items()):
+                    if isinstance(b, dict) and normalize_account_id(b.get("account_id")) == scope:
+                        self._runtime_baselines.pop(ep, None)
+                        removed_eps.add(ep)
+                for ep, t in list(self._tripped_endpoints.items()):
+                    t_scope = normalize_account_id(
+                        t.get("scope") if isinstance(t, dict) else str(t or "")
+                    )
+                    if t_scope == scope or ep in removed_eps:
+                        self._tripped_endpoints.pop(ep, None)
+                        removed_eps.add(ep)
+                for ep in removed_eps:
+                    self._snooze_quiet_until.pop(ep, None)
+                self._save_runtime_state_locked()
 
     def cancel_pending_shutdown(
         self,
@@ -1098,7 +1188,7 @@ class WatchdogManager:
                 keep_local_dir,
             )
         )
-        if not has_runtime_cfg and not (session or "").strip():
+        if not has_runtime_cfg:
             return {"ok": True, **self.get_status(account_id=acct_scope, now_ts=now)}
 
         s, _ = self._engine.resolve_or_create_session(
@@ -1146,6 +1236,22 @@ class WatchdogManager:
                 (now + max_min * 60.0) if max_min > 0 else 0.0
             )
         enabled = bool(max_min > 0 or idle_min > 0 or cap_cu > 0)
+        default_paths = normalize_keep_paths(prefs.get("default_keep_paths"))
+        default_dest = str(prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
+        default_local = str(prefs.get("default_keep_local_dir") or "").strip()
+        explicit_keep_arg = any(v is not None for v in (keep_paths, keep_dest_dir, keep_local_dir))
+        has_keep_data = bool(
+            paths
+            or (dest_dir and dest_dir != DEFAULT_KEEP_DEST_DIR)
+            or local_pull_dir
+        )
+        has_custom_keep = bool(
+            (paths and (explicit_keep_arg or paths != default_paths))
+            or (dest_dir and dest_dir != DEFAULT_KEEP_DEST_DIR and (explicit_keep_arg or dest_dir != default_dest))
+            or (local_pull_dir and (explicit_keep_arg or local_pull_dir != default_local))
+        )
+        was_keep_only = bool(existing and not existing.get("enabled") and has_keep_data)
+        has_policy_data = bool(enabled or has_custom_keep or was_keep_only)
 
         policy: dict[str, Any] = {
             "endpoint": s.endpoint,
@@ -1174,7 +1280,7 @@ class WatchdogManager:
             vm_result = self._deploy_policy_to_vm(s, policy, account=account)
             policy["vm_pid"] = vm_result.get("pid")
 
-        self._save_policy(s.endpoint, policy if enabled else None)
+        self._save_policy(s.endpoint, policy if has_policy_data else None)
         with self._lock:
             with file_lock(self._runtime_lock_path()):
                 self._load_runtime_state_locked()
@@ -1228,6 +1334,7 @@ class WatchdogManager:
             session=session, auto_create=False, account=account
         )
         existing = self._load_policies().get(s.endpoint) or {}
+        prefs = collect_preferences(load_settings())
         base_epoch = max(now, float(existing.get("deadline_epoch") or now))
         new_deadline = base_epoch + hrs * 3600.0
         remaining_min = max(1, int(round((new_deadline - now) / 60.0)))
@@ -1245,8 +1352,15 @@ class WatchdogManager:
             "idle_stop_minutes": int(existing.get("idle_stop_minutes") or 0),
             "gpu_idle_threshold_pct": int(existing.get("gpu_idle_threshold_pct") or 5),
             "spending_cap_cu": float(existing.get("spending_cap_cu") or 0.0),
-            "keep_paths": list(existing.get("keep_paths") or []),
-            "keep_dest_dir": str(existing.get("keep_dest_dir") or DEFAULT_KEEP_DEST_DIR),
+            "keep_paths": list(
+                existing.get("keep_paths") or normalize_keep_paths(prefs.get("default_keep_paths"))
+            ),
+            "keep_dest_dir": str(
+                existing.get("keep_dest_dir") or prefs.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR
+            ),
+            "keep_local_dir": str(
+                existing.get("keep_local_dir") or prefs.get("default_keep_local_dir") or ""
+            ).strip(),
             "updated_at": datetime.fromtimestamp(now, tz=timezone.utc).isoformat(),
         }
         vm_result = self._deploy_policy_to_vm(s, policy, account=account)
@@ -1379,11 +1493,26 @@ class WatchdogManager:
             except OSError as exc:
                 logger.warning("Keep Plan local dir create failed (%s): %s", dest_root, exc)
                 return synced
+            name_counts: dict[str, int] = {}
+            for rp in keep_paths:
+                bn = Path(str(rp).strip().rstrip("/") or "/").name
+                name_counts[bn] = name_counts.get(bn, 0) + 1
             for rp in keep_paths:
                 try:
+                    clean_rp = str(rp).strip().rstrip("/") or "/"
+                    bn = Path(clean_rp).name
+                    if name_counts.get(bn, 0) > 1:
+                        rel_parts = [
+                            p for p in clean_rp.lstrip("/").split("/") if p and p not in (".", "..")
+                        ]
+                        parent_parts = rel_parts[:-1]
+                        item_dest = dest_root.joinpath(*parent_parts) if parent_parts else dest_root
+                        item_dest.mkdir(parents=True, exist_ok=True)
+                    else:
+                        item_dest = dest_root
                     self._engine.download_file(
                         remote_path=rp,
-                        local_path=str(dest_root),
+                        local_path=str(item_dest),
                         session=session_name or endpoint,
                         account=account_id,
                     )
@@ -1392,13 +1521,67 @@ class WatchdogManager:
                     logger.warning("Keep Plan local pull failed for %s: %s", rp, exc)
         return synced
 
+    @staticmethod
+    def _read_vm_warning_via_contents_api(
+        proxy_url: str,
+        proxy_token: str,
+        *,
+        timeout: float = 4.0,
+    ) -> Optional[dict[str, Any]]:
+        """Read /tmp/colabhub_watchdog/warning.json via non-executing Jupyter Contents HTTP API."""
+        base = (proxy_url or "").rstrip("/")
+        token = (proxy_token or "").strip()
+        if not base or not token:
+            return None
+        from auth_adapter import create_proxied_session
+
+        sess = create_proxied_session()
+        try:
+            url = f"{base}/api/contents/tmp/colabhub_watchdog/warning.json"
+            headers = {
+                "X-Colab-Runtime-Proxy-Token": token,
+                "X-Colab-Client-Agent": "colab-cli",
+            }
+            params = {
+                "content": "1",
+                "type": "file",
+                "authuser": "0",
+                "colab-runtime-proxy-token": token,
+            }
+            resp = sess.get(url, headers=headers, params=params, timeout=timeout)
+            if getattr(resp, "status_code", None) == 404:
+                return None
+            if not getattr(resp, "ok", False):
+                return None
+            payload = resp.json()
+            if not isinstance(payload, dict):
+                return None
+            raw_content = payload.get("content")
+            fmt = str(payload.get("format") or "").lower()
+            if isinstance(raw_content, dict):
+                parsed = raw_content
+            elif fmt == "base64" and isinstance(raw_content, str):
+                parsed = json.loads(base64.b64decode(raw_content).decode("utf-8"))
+            elif isinstance(raw_content, str) and raw_content.strip():
+                parsed = json.loads(raw_content)
+            else:
+                return None
+            return parsed if isinstance(parsed, dict) and parsed.get("reason") else None
+        finally:
+            close_fn = getattr(sess, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    pass
+
     def poll_vm_warnings(
         self,
         assignments_data: list[dict[str, Any]],
         *,
         account_id: str = "",
     ) -> dict[str, dict[str, Any]]:
-        """Non-blockingly inspect /tmp/colabhub_watchdog/warning.json on idle VMs with idle-stop policies."""
+        """Non-blockingly inspect /tmp/colabhub_watchdog/warning.json on idle VMs via Contents REST API (zero kernel execution)."""
         policies = self._load_policies()
         found: dict[str, dict[str, Any]] = {}
         for a in assignments_data:
@@ -1412,7 +1595,7 @@ class WatchdogManager:
             idle_min = int((pol or {}).get("idle_stop_minutes") or (pol or {}).get("idle_timeout_minutes") or 0)
             if not (isinstance(pol, dict) and pol.get("enabled") and idle_min > 0):
                 continue
-            # Skip only when kernel is explicitly busy so we never block behind running training;
+            # Skip only when kernel is explicitly busy so we never disturb active training;
             # still poll VMs whose kernel_status is idle, ready, None, or "".
             if str(a.get("kernel_status") or "").strip().lower() == "busy":
                 continue
@@ -1420,6 +1603,23 @@ class WatchdogManager:
                 s, _ = self._engine.resolve_or_create_session(
                     session=ep, auto_create=False, account=account_id
                 )
+                refresh_fn = getattr(self._engine, "_refresh_session_token_if_needed", None)
+                if callable(refresh_fn) and getattr(s, "url", None) and getattr(s, "token", None):
+                    try:
+                        s = refresh_fn(s, account=account_id)
+                    except Exception:
+                        pass
+                proxy_url = str(getattr(s, "url", "") or a.get("proxy_url") or "").strip()
+                proxy_token = str(getattr(s, "token", "") or "").strip()
+                if proxy_url and proxy_token:
+                    parsed = self._read_vm_warning_via_contents_api(
+                        proxy_url, proxy_token, timeout=4.0
+                    )
+                    if parsed:
+                        a["vm_warning"] = parsed
+                        found[ep] = parsed
+                    continue
+                # Fallback only for bare session stubs lacking proxy url/token (e.g. unit-test doubles)
                 code = (
                     "from pathlib import Path\n"
                     "_p = Path('/tmp/colabhub_watchdog/warning.json')\n"
@@ -1576,6 +1776,15 @@ class WatchdogManager:
                             "keep_dest_dir": keep_dest,
                             "keep_local_dir": keep_local,
                         }
+                    elif wd_view is not None:
+                        if eff_cap > 0 and not wd_view.get("spending_cap_cu"):
+                            wd_view["spending_cap_cu"] = eff_cap
+                        if keep_paths and not wd_view.get("keep_paths"):
+                            wd_view["keep_paths"] = keep_paths
+                        if keep_local and not wd_view.get("keep_local_dir"):
+                            wd_view["keep_local_dir"] = keep_local
+                        if eff_cap > 0 or balance_floor > 0:
+                            wd_view["enabled"] = True
                     if wd_view is not None:
                         wd_view["session_spent_cu"] = spent_cu
                     a["watchdog"] = wd_view
@@ -1827,9 +2036,22 @@ class WatchdogManager:
             if (account_id or "").strip()
             else ""
         )
+        accts_map = settings.get("accounts")
+        reg_aids: Optional[set[str]] = (
+            {normalize_account_id(k) for k in accts_map.keys() if str(k).strip()}
+            if isinstance(accts_map, dict) and len(accts_map) > 0
+            else None
+        )
         active_views: dict[str, dict[str, Any]] = {}
         for ep, p in policies.items():
-            if not (isinstance(p, dict) and p.get("enabled")):
+            if not isinstance(p, dict):
+                continue
+            has_keep = bool(
+                p.get("keep_paths")
+                or (p.get("keep_dest_dir") and p.get("keep_dest_dir") != DEFAULT_KEEP_DEST_DIR)
+                or p.get("keep_local_dir")
+            )
+            if not (p.get("enabled") or has_keep):
                 continue
             pol_acct = normalize_account_id(p.get("account_id"))
             if acct_filter and pol_acct not in ("", acct_filter):
@@ -1844,10 +2066,17 @@ class WatchdogManager:
 
         pending_list: list[dict[str, Any]] = []
         for w in pending_snapshot:
+            if not isinstance(w, dict):
+                continue
             w_acct = normalize_account_id(w.get("account_id"))
+            sh_at = float(w.get("shutdown_at") or 0.0)
+            if sh_at > 0.0 and (now - sh_at) > self.PENDING_WARNING_STALE_SEC:
+                continue
+            if reg_aids is not None and w_acct and w_acct not in reg_aids:
+                continue
             if acct_filter and w_acct not in ("", acct_filter):
                 continue
-            rem = max(0, int(round(float(w.get("shutdown_at") or now) - now)))
+            rem = max(0, int(round((sh_at if sh_at > 0.0 else now) - now)))
             item: dict[str, Any] = {
                 "endpoint": w["endpoint"],
                 "session": w["session"],

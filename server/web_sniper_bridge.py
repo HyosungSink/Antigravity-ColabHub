@@ -104,8 +104,41 @@ _ALLOWED_PAIR_ORIGIN_RE = re.compile(
     flags=re.I,
 )
 _WEBHOOK_TOKEN_PATH_RE = re.compile(r"/webhook/[^/\s\"']+")
+_ALLOWED_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "[::1]"})
 PAIR_NONCE_TTL_SEC = 300.0
 MAX_PENDING_PAIR_NONCES = 16
+
+
+def _is_allowed_loopback_host(host_header: str) -> bool:
+    """Validate HTTP Host header against strict loopback allowlist (blocks DNS Rebinding)."""
+    raw = (host_header or "").strip().lower()
+    if not raw:
+        return False
+    if raw.startswith("["):
+        end = raw.find("]")
+        if end == -1:
+            return False
+        host_part = raw[: end + 1]
+        rest = raw[end + 1 :]
+        if rest:
+            if not rest.startswith(":") or not rest[1:].isdigit():
+                return False
+            port = int(rest[1:])
+            if not (1 <= port <= 65535):
+                return False
+        return host_part in _ALLOWED_LOOPBACK_HOSTS
+    if raw.count(":") > 1:
+        return False
+    if ":" in raw:
+        host_part, port_str = raw.rsplit(":", 1)
+        if not port_str.isdigit():
+            return False
+        port = int(port_str)
+        if not (1 <= port <= 65535):
+            return False
+    else:
+        host_part = raw
+    return host_part in _ALLOWED_LOOPBACK_HOSTS
 
 
 def _expand_endpoint_ids(
@@ -503,7 +536,16 @@ class LocalWebBridgeServer:
                     except json.JSONDecodeError:
                         return {"raw_text": text[:1000]}
 
+                def _check_loopback_host(self) -> bool:
+                    hosts = self.headers.get_all("Host") or []
+                    if len(hosts) != 1 or not _is_allowed_loopback_host(hosts[0]):
+                        self._send_json(403, {"ok": False, "error": "Forbidden Host header"})
+                        return False
+                    return True
+
                 def do_OPTIONS(self) -> None:  # noqa: N802
+                    if not self._check_loopback_host():
+                        return
                     self.close_connection = True
                     self.send_response(204)
                     self._apply_cors()
@@ -512,12 +554,14 @@ class LocalWebBridgeServer:
                     self.end_headers()
 
                 def do_GET(self) -> None:  # noqa: N802
+                    if not self._check_loopback_host():
+                        return
                     parsed = urlparse(self.path)
                     route, tok = self._extract_token(parsed.path)
                     if route == "/health":
                         self._send_json(
                             200,
-                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.9"},
+                            {"ok": True, "service": "colabhub-web-bridge", "version": "1.7.10"},
                         )
                         return
                     if route == "/pair":
@@ -541,6 +585,8 @@ class LocalWebBridgeServer:
                     self._send_json(404, {"ok": False, "error": "Not found"})
 
                 def do_POST(self) -> None:  # noqa: N802
+                    if not self._check_loopback_host():
+                        return
                     parsed = urlparse(self.path)
                     route, tok = self._extract_token(parsed.path)
                     if route == "/api/pair":
@@ -654,6 +700,8 @@ class WebSniperManager:
         open_url_fn: Optional[Callable[[str, bool], bool]] = None,
         preferred_port: Optional[int] = None,
         auto_start_bridge: bool = True,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        vram_stop_backoff_sec: tuple[float, ...] = (1.0, 2.0),
     ) -> None:
         self._engine = engine
         self._watchdog = watchdog_manager
@@ -664,6 +712,8 @@ class WebSniperManager:
         self._list_assignments_fn = list_assignments_fn
         self._unassign_endpoint_fn = unassign_endpoint_fn
         self._auto_release_downgraded = bool(auto_release_downgraded)
+        self._sleep_fn = sleep_fn
+        self._vram_stop_backoff_sec = tuple(vram_stop_backoff_sec)
         self._open_url_fn: Callable[[str, bool], bool] = (
             open_url_fn if open_url_fn is not None else _default_open_chrome_url
         )
@@ -1444,19 +1494,63 @@ class WebSniperManager:
             if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
                 actual_str = f"{vram_gb:.1f} GB" if vram_gb is not None else "未知"
                 if auto_reject_low_vram and not was_already_managed and not _is_leased_now():
-                    with self._lock:
-                        self._vram_rejections += 1
-                        self._rejected_endpoints.update(
-                            ep_ids | _expand_endpoint_ids(sess.endpoint, rn, account_id=account_id)
+                    stop_ok = False
+                    last_stop_exc: Optional[Exception] = None
+                    backoff_delays = self._vram_stop_backoff_sec
+                    for attempt_idx in range(3):
+                        try:
+                            self._engine.stop_runtime(sess.endpoint, account=account_id)
+                            stop_ok = True
+                            break
+                        except Exception as stop_exc:
+                            last_stop_exc = stop_exc
+                            if attempt_idx < 2:
+                                delay = (
+                                    backoff_delays[attempt_idx]
+                                    if attempt_idx < len(backoff_delays)
+                                    else 2.0
+                                )
+                                if delay > 0:
+                                    self._sleep_fn(delay)
+
+                    if stop_ok:
+                        with self._lock:
+                            self._vram_rejections += 1
+                            self._rejected_endpoints.update(
+                                ep_ids | _expand_endpoint_ids(sess.endpoint, rn, account_id=account_id)
+                            )
+                            self._backend_cache_mono = 0.0
+                        self._push_log(
+                            f"显存验收未通过：{hw} 实测 {actual_str} < {min_vram_gb:g} GB，已自动释放降级实例 {sess.endpoint} 并继续等待",
+                            "warn",
                         )
-                    self._push_log(
-                        f"显存验收未通过：{hw} 实测 {actual_str} < {min_vram_gb:g} GB，已自动释放降级实例 {sess.endpoint} 并继续等待",
-                        "warn",
+                        self._save_state()
+                        return None, True
+
+                    safe_stop_err = scrub_secrets(
+                        str(last_stop_exc or "unknown"), use_cache_only=True
+                    )[:180]
+                    halt_err = (
+                        f"显存验收未通过（{hw} 实测 {actual_str} < {min_vram_gb:g} GB），"
+                        f"但连续 3 次自动释放降级实例 {sess.endpoint} 均失败（{safe_stop_err}）。"
+                        "为防止重复开卡与计费泄漏，已立即停止网页抢卡监听，请手动检查并停止该实例！"
                     )
-                    try:
-                        self._engine.stop_runtime(sess.endpoint, account=account_id)
-                    except Exception as stop_exc:
-                        self._push_log(f"自动释放不达标网页实例失败：{stop_exc}", "warn")
+                    with self._lock:
+                        self._watching = False
+                        self._run_id += 1
+                        self._stop_event.set()
+                        self._wake_event.set()
+                        self._backend_cache_mono = 0.0
+                        self._last_error = halt_err[:260]
+                        self._status_text = (
+                            f"已自动停止：释放低显存实例 {sess.endpoint} 失败，请手动停机防扣费"
+                        )
+                    self._push_log(halt_err, "error")
+                    self._save_state()
+                    self._notify_fn(
+                        "ColabHub 告警：低显存 GPU 释放失败，已停止网页抢卡",
+                        f"实例 {sess.endpoint} ({hw} {actual_str}) 连续 3 次自动停机失败，请立即手动停止以防持续扣费！",
+                    )
                     return None, True
                 if auto_reject_low_vram and (was_already_managed or _is_leased_now()):
                     vram_warning = (
@@ -1549,17 +1643,20 @@ class WebSniperManager:
                     self._push_log(f"接管后初始化脚本启动失败：{safe_init_err[:160]}", "warn")
                     init_meta = {"init_status": "error", "init_error": safe_init_err[:160]}
 
+            shape_lbl = shape_display_label(sess.machine_shape)
             adopted = {
                 "session": sess.name,
                 "endpoint": sess.endpoint,
                 "runtime_name": str(getattr(sess, "runtime_name", "") or rn),
                 "hardware": hardware_label(sess.accelerator),
-                "shape": shape_display_label(sess.machine_shape),
+                "shape": shape_lbl,
+                "high_mem": shape_lbl == "High-RAM",
                 "account_id": account_id,
                 "account_label": account_label,
                 "vram_gb": round(vram_gb, 1) if vram_gb is not None else None,
                 "gpu_name": specs.get("gpu_name") if isinstance(specs, dict) else None,
                 "region": specs.get("region") if isinstance(specs, dict) else None,
+                **({"specs": dict(specs)} if isinstance(specs, dict) and specs else {}),
                 "web_url": build_colab_web_url(sess.endpoint),
                 "source": source,
                 "watchdog_applied": watchdog_applied,
@@ -1782,6 +1879,41 @@ class WebSniperManager:
             pass
         return protected
 
+    def _is_cleanup_allowed_locked(self, eff_run_id: int) -> bool:
+        """Check under self._lock whether downgraded-runtime auto-cleanup is currently allowed."""
+        if (
+            not self._watching
+            or not self._auto_release_downgraded
+            or self._run_id != eff_run_id
+            or self._paused_human
+        ):
+            return False
+        if self._scheduled_start_at:
+            try:
+                sched_dt = datetime.fromisoformat(
+                    self._scheduled_start_at.replace("Z", "+00:00")
+                )
+                if sched_dt.tzinfo is None:
+                    sched_dt = sched_dt.replace(tzinfo=timezone.utc)
+                if sched_dt > datetime.now(timezone.utc):
+                    return False
+            except ValueError:
+                pass
+        if self._off_peak_mode == "offpeak_only":
+            primary_hw_gate = (
+                str(self._targets_queue[0].get("accelerator") or "")
+                if self._targets_queue
+                else ""
+            )
+            op_now = evaluate_off_peak_window(
+                primary_hw_gate,
+                base_interval=self._poll_interval,
+                off_peak_mode=self._off_peak_mode,
+            )
+            if op_now.get("is_peak"):
+                return False
+        return True
+
     def cleanup_downgraded_runtimes(
         self,
         *,
@@ -1796,9 +1928,8 @@ class WebSniperManager:
         or user-owned runtimes are never affected.
         """
         with self._lock:
-            if not self._watching or not self._auto_release_downgraded:
-                return []
-            if run_id is not None and run_id != self._run_id:
+            eff_run_id = run_id if run_id is not None else self._run_id
+            if not self._is_cleanup_allowed_locked(eff_run_id):
                 return []
             aid = self._account_id
             target_order = [
@@ -1838,6 +1969,9 @@ class WebSniperManager:
             hw = hardware_label(acc_val).upper()
             if hw in target_hws:
                 continue
+            with self._lock:
+                if not self._is_cleanup_allowed_locked(eff_run_id):
+                    break
             ok = False
             try:
                 ok = bool(self._unassign_endpoint_fn(aid, ep, rn))
@@ -1846,28 +1980,36 @@ class WebSniperManager:
                 ok = False
 
             if ok:
+                mutated = False
                 with self._lock:
-                    self._rejected_endpoints.update(a_ids)
-                    self._downgrade_releases += 1
-                    self._downgrade_release_retry_after.pop(ep, None)
-                    self._backend_cache_mono = 0.0
-                if record_miss:
-                    try:
-                        record_sniper_outcome(primary_hw, hit=False, source="web")
-                    except Exception:
-                        pass
-                self._push_log(
-                    f"检测到 Colab 网页端将 {primary_hw} 静默降级为 {hw}（非目标规格，{ep[:18]}），已自动释放以防空转扣费与触发「会话太多」上限",
-                    "warn",
-                    hardware=primary_hw,
-                )
-                released.append({"endpoint": ep, "hardware": hw, "target": primary_hw})
+                    if self._watching and self._run_id == eff_run_id:
+                        self._rejected_endpoints.update(a_ids)
+                        self._downgrade_releases += 1
+                        self._downgrade_release_retry_after.pop(ep, None)
+                        self._backend_cache_mono = 0.0
+                        mutated = True
+                if mutated:
+                    if record_miss:
+                        try:
+                            record_sniper_outcome(primary_hw, hit=False, source="web")
+                        except Exception:
+                            pass
+                    self._push_log(
+                        f"检测到 Colab 网页端将 {primary_hw} 静默降级为 {hw}（非目标规格，{ep[:18]}），已自动释放以防空转扣费与触发「会话太多」上限",
+                        "warn",
+                        hardware=primary_hw,
+                    )
+                    released.append({"endpoint": ep, "hardware": hw, "target": primary_hw})
             else:
                 with self._lock:
-                    self._downgrade_release_retry_after[ep] = now_mono + 25.0
+                    if self._watching and self._run_id == eff_run_id:
+                        self._downgrade_release_retry_after[ep] = now_mono + 25.0
 
         if released:
-            self._save_state()
+            with self._lock:
+                still_current = self._watching and self._run_id == eff_run_id
+            if still_current:
+                self._save_state()
         return released
 
     def _scan_and_adopt_once(self, run_id: int, source: str) -> bool:
@@ -2003,9 +2145,10 @@ class WebSniperManager:
                     record_sniper_outcome(str(adopted.get("hardware") or "GPU"), hit=True, source="web")
                 except Exception:
                     pass
+                # NEVER discard a live adopted GPU if shutdown()/stop_watch() concurrently bumped _run_id:
+                # always finalize state, persist watching=False + adopted_runtime, and invoke _on_acquired
+                # so reload/restart cannot resume watching and allocate a second billing GPU.
                 with self._lock:
-                    if run_id != self._run_id:
-                        return False
                     self._adopted_runtime = adopted
                     self._acquired_in_watch = True
                     self._watching = False
@@ -2015,6 +2158,8 @@ class WebSniperManager:
                     self._status_text = (
                         f"已自动接管网页实例 {adopted['hardware']}{vram_note} ({adopted['session']})"
                     )
+                    self._stop_event.set()
+                    self._wake_event.set()
                 self._save_state()
                 if self._on_acquired is not None:
                     try:
@@ -2167,6 +2312,7 @@ class WebSniperManager:
                     list(self._backend_downgraded_hardwares),
                     self._backend_has_new_gpu,
                 )
+            run_id = self._run_id
             aid = self._account_id or get_active_account_id(load_settings()) or ""
             baseline = set(self._baseline_endpoints)
             rejected = set(self._rejected_endpoints)
@@ -2214,20 +2360,25 @@ class WebSniperManager:
             hw = hardware_label(acc_val)
             eps.append(ep)
             hws.append(hw)
-            if watching and not (a_ids & baseline_expanded) and not (a_ids & rejected_expanded):
+            if (
+                watching
+                and not (a_ids & baseline_expanded)
+                and not (a_ids & rejected_expanded)
+                and not (a_ids & protected)
+            ):
                 if target_hws and hw.upper() not in target_hws:
-                    if not (a_ids & protected):
-                        downgraded_hws.append(hw)
+                    downgraded_hws.append(hw)
                 elif hw != "CPU":
                     has_new_gpu = True
                     new_hws.append(hw)
         with self._lock:
-            self._backend_cache_mono = now
-            self._backend_active_endpoints = eps
-            self._backend_active_hardwares = hws
-            self._backend_new_hardwares = new_hws
-            self._backend_downgraded_hardwares = downgraded_hws
-            self._backend_has_new_gpu = has_new_gpu
+            if self._run_id == run_id:
+                self._backend_cache_mono = now
+                self._backend_active_endpoints = eps
+                self._backend_active_hardwares = hws
+                self._backend_new_hardwares = new_hws
+                self._backend_downgraded_hardwares = downgraded_hws
+                self._backend_has_new_gpu = has_new_gpu
         return eps, hws, new_hws, downgraded_hws, has_new_gpu
 
     def get_extension_state(self) -> dict[str, Any]:
@@ -2312,6 +2463,7 @@ class WebSniperManager:
             return True
 
         with self._lock:
+            hb_run_id = self._run_id
             self._ext_last_seen_mono = time.monotonic()
             self._ext_last_seen_at = now_iso
             self._ext_state = st
@@ -2406,6 +2558,7 @@ class WebSniperManager:
             "too_many_sessions",
         ):
             released_items = self.cleanup_downgraded_runtimes(
+                run_id=hb_run_id,
                 source="extension_cleanup",
                 record_miss=False,
             )

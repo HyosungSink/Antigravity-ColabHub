@@ -83,9 +83,9 @@
 逐 Cell 运行本地 `.ipynb` 并将输出与图表写回 Notebook。
 
 ### `install_colab_packages` <span class="api-badge api-badge-agent">Agent + App</span>
-<div class="api-sig">install_colab_packages(packages=None, requirements_file="", session="", timeout=300, account="")</div>
+<div class="api-sig">install_colab_packages(packages=None, requirements_file="", session="", timeout=300, account="", owner="", force=False)</div>
 
-在已有活跃实例上使用 `uv`/`pip` 安装 Python 依赖（无活跃实例时请先调用 `colab_runtime(action="create")`）。
+在已有活跃实例上使用 `uv`/`pip` 安装 Python 依赖（受多 Agent GPU 租约保护，需传匹配 `owner` 或 `force=True`；无活跃实例时请先调用 `colab_runtime(action="create")`）。
 
 ### `colab_job` <span class="api-badge api-badge-agent">Agent + App</span>
 <div class="api-sig">colab_job(action="logs", job_id="", code="", command="", file_path="", label="", session="", accelerator="", high_mem=False, auto_create=True, auto_stop_on_complete=False, tail_lines=120, offset_bytes=0, account="", owner="", force=False)</div>

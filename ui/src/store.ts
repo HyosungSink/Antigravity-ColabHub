@@ -249,6 +249,7 @@ export const state: AppState = {
   editorError: null,
   editorConflict: false,
   editorDiscardPrompt: null,
+  editorEpoch: 0,
 
   showTerminal: false,
   terminalId: null,

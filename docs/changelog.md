@@ -1,5 +1,25 @@
 # 更新日志
 
+## v1.7.10
+
+- **v1.7.9 全仓库深度审查 59 项缺陷全量修复（8 项 P0、30 项 P1、21 项 P2，新增 66 项回归测试，全量 319 项通过）**：
+  - **抢卡引擎、守护进程、Supervisor、配额项目与网页桥接**：
+    - 修复 `supervisor.py` 热重载关闭 `proc.stdin` 缺锁导致未捕获 `ValueError` 打崩 MCP 服务的问题；为 `_forward_host_line()` 增加 `(proc, proc_gen)` 校验杜绝重复响应与误杀新子进程；`_spawn_child()` 退出复核防孤儿 `server.py` 死占锁；非 JSON 子输出改转 `stderr` 并补齐热切换后崩溃检测。
+    - 修复 `web_sniper_bridge.py` 接管完成遇重载/停止竞态丢卡导致双开付费 GPU；为网页与 API 抢卡的显存拒卡释放增加 3 次退避重试（失败中止队列并告警）；补齐扩展心跳触发降级清理的暂停/预约/错峰/`run_id` 门禁；`backend_has_new_gpu` 排除托管/租约卡防误停扩展；增加本地回环 `Host` 头防 DNS Rebinding 校验；`acquired`/`adopted` 补齐 `high_mem` 与 `specs`。
+    - 将 `quota_project.py` Session 创建移入 `try...finally` 消除 150s 单飞死锁；`sniper.py` 让权时持久化 429/`FAILED_PRECONDITION` 冷却、对账 `resumed=False` 磁盘 UUID 并对新机显存探测做 3 次退避重试；`daemon.py` 补齐离线抢卡账单钩子与三路交接独立容错。
+  - **MCP Server、看门狗、保活、账单、后台任务、运行时与鉴权**：
+    - 修复 Colab 免费版 / `balance=None` 账号在 `format_summary()` 与 `server.py` 触发 `TypeError` 崩溃的问题。
+    - `watchdog.py` `poll_vm_warnings()` 改为非执行 Jupyter Contents API 读取，同时禁止 `no_history=True` 探针覆盖 `last_execution`，彻底恢复闲置计时且不再干扰关闭保活的实例；修复仅配 Keep Plan 时被静默删除、`extend()` 漏继承默认 Keep Plan、同名备份互相覆盖、`idle_timeout` 60s 缓冲期不复查忙碌态、已租约 GPU 本地目录备份被拒，以及退出账号残留预警把保活锁死在 15s 轮询的问题。
+    - 封堵 `colab_job(stop)` 跨账号 GPU 租约绕过；`auto_stop_on_complete=True` 停机前检查同机其他后台任务与繁忙内核；拦截非法实例名导致的图片输出路径穿越；缓存快照叠加最新 `a["watchdog"]` 与实时 `kernel_status`；`cu_ledger.py` 为 `get_summary()` 加跨进程文件锁、为同号已有实例补标并发兄弟防双倍归因、对网页短会话去重；消除 `auth_adapter._scoped_session_timeout()` 引用环并支持元组超时；修正空白本清理部分失败的文本计数。
+  - **配置、DriveFS、空白笔记本清理与 SSH 隧道**：
+    - `settings.py` `update_settings()` 引入严格读取与损坏备份（`.corrupt.<ts>`），杜绝瞬时 I/O 错误或损坏 JSON 静默清空整份配置。
+    - 修复 `v1.7.8` 在 `drive_mount.py` 引入的 `_drive_account` 拼写回归（每 4 分钟强拆健康 DriveFS Reverse SSH 隧道）；`unmount_drive()` 失败改 fail-closed；`clear_endpoint()` 与重建隧道加端点锁防泄漏；`dfs_push` 清理远端 `user_ns` 令牌残留；`drive_creds.py` 加单飞刷新锁并保护并发 OAuth 流程。
+    - 收紧 `v1.7.9` 空白本清理：无效 `account` 严格报错不回退当前号、超 200 文件时对显式 `file_ids` 直查元数据校验、`alt=media` 流式下载硬限 256 KB、补齐安全 JSON 解析、`pageSize=100` 页数/循环保护及 `429`/`503`/`403` 退避。
+    - `ssh_tunnel.py` 重建 `ControlMaster` 时清理/重挂 `-R`/`-L` 转发并在恢复时校验本地端口监听，`list_forwards()` 将子进程探活移出锁外。
+  - **前端面板、空白本清理 UI、Chrome 扩展与文档**：
+    - 修复扩展在专用抢卡标签页 90s 内被关闭时回退繁忙用户标签页并叠加残留 `pendingAttempt` 误删运行中实例的 P0 缺陷；`syncAndRunTick` 尊重 `remoteState.adopting` 防止接管期双开 GPU；为 `runIdleHeartbeat()` 增加代际/Token 守卫并为 `passiveUsageTabs` 加串行互斥锁；收紧 `content.js` 降级提示解析。
+    - 修复 `v1.7.9` 空白本清理部分移入回收站后反选误删与统计错乱、≥2 个 Drive 账号默认选中失配、切换默认盘缓存串盘及轮询重绘收起详情/跳顶的问题；为文件编辑器与内嵌 SSH 终端补齐异步代际号保护，断连/报错时始终显示关闭按钮；补齐 `SKILL.md` 与在线文档。
+
 ## v1.7.9
 
 - **安全清理 Google Drive 空白笔记本（`server/drive_cleanup.py`、`colab_drive`、面板「清理空白笔记本」）**：

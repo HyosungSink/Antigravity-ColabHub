@@ -664,10 +664,20 @@ function renderInteractiveTerminalCard(snap: Snapshot): string {
         </div>
         <div class="controls">
           ${
-            state.showTerminal && state.terminalConnected
-              ? `<button id="btn-term-ctrlc" type="button" class="btn btn-ghost btn-sm" title="Send Ctrl+C">Ctrl+C</button>
-                 <button id="btn-term-clear" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("清屏", "Clear"))}</button>
-                 <button id="btn-term-close" type="button" class="btn btn-outline-danger btn-sm">${escapeHtml(t("断开", "Disconnect"))}</button>`
+            state.showTerminal
+              ? `${
+                  state.terminalConnected
+                    ? `<button id="btn-term-ctrlc" type="button" class="btn btn-ghost btn-sm" title="Send Ctrl+C">Ctrl+C</button>
+                       <button id="btn-term-clear" type="button" class="btn btn-ghost btn-sm">${escapeHtml(t("清屏", "Clear"))}</button>`
+                    : activeSession
+                    ? `<button id="btn-term-open" type="button" class="btn btn-secondary btn-sm" ${state.terminalOpening ? "disabled" : ""}>${escapeHtml(
+                        state.terminalOpening ? t("连接中...", "Connecting...") : t("重新连接", "Reconnect")
+                      )}</button>`
+                    : ""
+                }
+                 <button id="btn-term-close" type="button" class="btn btn-outline-danger btn-sm">${escapeHtml(
+                   state.terminalConnected ? t("断开", "Disconnect") : t("关闭", "Close")
+                 )}</button>`
               : activeSession
               ? `<button id="btn-term-open" type="button" class="btn btn-secondary btn-sm" ${state.terminalOpening ? "disabled" : ""}>${escapeHtml(
                   state.terminalOpening ? t("连接中...", "Connecting...") : t("打开终端", "Open Terminal")

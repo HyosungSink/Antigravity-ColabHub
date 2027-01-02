@@ -9,6 +9,7 @@ import json
 import logging
 import os
 import re
+import shutil
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
@@ -218,9 +219,74 @@ def load_settings() -> dict[str, Any]:
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             return raw if isinstance(raw, dict) else {}
-        except (OSError, json.JSONDecodeError) as exc:
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError) as exc:
             logger.warning("Failed reading settings from %s: %s", path, exc)
             return {}
+
+
+def _backup_corrupt_settings(path: Path) -> Optional[Path]:
+    """Best-effort preservation of a corrupted settings.json before refusing to overwrite."""
+    ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    backup = path.with_name(f"{path.name}.corrupt.{ts}")
+    try:
+        shutil.copy2(path, backup)
+        try:
+            os.chmod(backup, 0o600)
+        except OSError:
+            pass
+        return backup
+    except OSError as exc:
+        logger.warning("Failed backing up corrupt settings %s -> %s: %s", path, backup, exc)
+        return None
+
+
+def _load_settings_strict() -> dict[str, Any]:
+    """Read settings.json strictly for read-modify-write mutations.
+
+    - Missing file (`FileNotFoundError`): returns `{}`.
+    - Any other `OSError` (e.g. `EMFILE`, `EACCES`, `EIO`): re-raises directly so
+      callers never clobber existing settings with `{}`.
+    - Corrupt JSON / invalid UTF-8 / non-dict root: preserves a timestamped backup
+      `settings.json.corrupt.<ts>` (best-effort) and raises `RuntimeError`.
+    """
+    with _settings_lock:
+        path = settings_path()
+        try:
+            text = path.read_text(encoding="utf-8")
+        except FileNotFoundError:
+            return {}
+        except UnicodeDecodeError as exc:
+            backup = _backup_corrupt_settings(path)
+            backup_note = f"（已备份损坏文件至 {backup}）" if backup else ""
+            logger.error("Corrupt non-UTF-8 settings.json at %s: %s%s", path, exc, backup_note)
+            raise RuntimeError(
+                f"settings.json 编码损坏，已拒绝覆盖以保护现有配置{backup_note}：{exc}"
+            ) from exc
+
+        try:
+            parsed = json.loads(text)
+        except json.JSONDecodeError as exc:
+            backup = _backup_corrupt_settings(path)
+            backup_note = f"（已备份损坏文件至 {backup}）" if backup else ""
+            logger.error("Corrupt JSON in settings.json at %s: %s%s", path, exc, backup_note)
+            raise RuntimeError(
+                f"settings.json JSON 格式损坏，已拒绝覆盖以保护现有配置{backup_note}：{exc}"
+            ) from exc
+
+        if not isinstance(parsed, dict):
+            backup = _backup_corrupt_settings(path)
+            backup_note = f"（已备份损坏文件至 {backup}）" if backup else ""
+            logger.error(
+                "Invalid settings.json root type %s at %s%s",
+                type(parsed).__name__,
+                path,
+                backup_note,
+            )
+            raise RuntimeError(
+                f"settings.json 根节点不是 JSON 对象（实际为 {type(parsed).__name__}），"
+                f"已拒绝覆盖以保护现有配置{backup_note}"
+            )
+        return parsed
 
 
 def save_settings(data: dict[str, Any]) -> None:
@@ -234,7 +300,7 @@ def update_settings(mutator: Callable[[dict[str, Any]], T]) -> tuple[dict[str, A
     """Perform an intra-process + cross-process locked read-modify-write cycle on settings.json."""
     with _settings_lock:
         with file_lock(get_data_dir() / ".settings.lock"):
-            data = load_settings()
+            data = _load_settings_strict()
             result = mutator(data)
             atomic_write_json(settings_path(), data)
             return data, result

@@ -77,6 +77,42 @@ _pending_drive_flow: Optional[dict[str, Any]] = None
 _token_cache_lock = threading.Lock()
 # drive_aid -> {"access_token": str, "expires_at": float, "user_id": str, "email": str, "scopes": list[str]}
 _access_token_cache: dict[str, dict[str, Any]] = {}
+_refresh_locks_guard = threading.Lock()
+_account_refresh_locks: dict[str, threading.Lock] = {}
+
+
+def _get_account_refresh_lock(drive_aid: str) -> threading.Lock:
+    """Return a dedicated per-account lock serializing OAuth access_token refreshes."""
+    with _refresh_locks_guard:
+        if len(_account_refresh_locks) > 256:
+            stale = [
+                k
+                for k, lk in _account_refresh_locks.items()
+                if k != drive_aid and not lk.locked()
+            ]
+            for k in stale[: len(stale) // 2 + 1]:
+                _account_refresh_locks.pop(k, None)
+        lock = _account_refresh_locks.get(drive_aid)
+        if lock is None:
+            lock = threading.Lock()
+            _account_refresh_locks[drive_aid] = lock
+        return lock
+
+
+def _cached_token_response(drive_aid: str, now: float) -> Optional[dict[str, Any]]:
+    with _token_cache_lock:
+        cached = _access_token_cache.get(drive_aid)
+        if cached and cached.get("access_token") and float(cached.get("expires_at") or 0) - 120 > now:
+            return {
+                "drive_account": drive_aid,
+                "access_token": cached["access_token"],
+                "expires_at": float(cached["expires_at"]),
+                "expires_in": max(60, int(float(cached["expires_at"]) - now)),
+                "user_id": cached["user_id"],
+                "email": cached["email"],
+                "scopes": list(cached.get("scopes") or []),
+            }
+    return None
 
 
 def _read_drive_secret_raw(drive_aid: str) -> Optional[dict[str, Any]]:
@@ -311,7 +347,8 @@ def complete_drive_oauth_flow(code: str, *, label: str = "") -> dict[str, Any]:
 
     _, entry = update_settings(_mutate)
     with _drive_auth_lock:
-        _pending_drive_flow = None
+        if _pending_drive_flow is pending:
+            _pending_drive_flow = None
 
     return {
         "id": entry["id"],
@@ -527,12 +564,16 @@ def resolve_effective_drive_target(
 ) -> dict[str, Any]:
     """Resolve effective `(drive_account_id, has_dfs_creds, is_cross_account, read_only)`."""
     s = load_settings()
-    compute_aid = (
-        resolve_account_id(s, compute_account, strict=False)
-        or get_active_account_id(s)
-        or normalize_account_id(compute_account)
-    )
-    acct_bucket = get_account_settings(s, compute_aid)
+    raw_compute = (compute_account or "").strip()
+    if raw_compute:
+        resolved_compute = resolve_account_id(s, raw_compute, strict=False)
+        compute_aid = resolved_compute or normalize_account_id(raw_compute)
+        compute_resolved = resolved_compute is not None
+        acct_bucket = get_account_settings(s, resolved_compute) if resolved_compute else {}
+    else:
+        compute_aid = get_active_account_id(s) or ""
+        compute_resolved = bool(compute_aid)
+        acct_bucket = get_account_settings(s, compute_aid)
     default_drv = normalize_account_id(acct_bucket.get("default_drive_account"))
     default_ro = bool(acct_bucket.get("default_drive_readonly", False))
     read_only = default_ro if explicit_read_only is None else bool(explicit_read_only)
@@ -553,6 +594,7 @@ def resolve_effective_drive_target(
     is_cross_account = bool(target_aid and compute_aid and target_aid != compute_aid)
     return {
         "compute_account": compute_aid or "",
+        "compute_account_resolved": compute_resolved,
         "drive_account": target_aid,
         "source": source,
         "has_dfs_creds": has_creds,
@@ -573,79 +615,76 @@ def mint_drive_access_token(
     if not drive_aid:
         raise RuntimeError("未指定已授权的零浏览器 Drive 账号")
 
-    now = time.time()
     if not force_refresh:
-        with _token_cache_lock:
-            cached = _access_token_cache.get(drive_aid)
-            if cached and cached.get("access_token") and float(cached.get("expires_at") or 0) - 120 > now:
-                return {
-                    "drive_account": drive_aid,
-                    "access_token": cached["access_token"],
-                    "expires_at": float(cached["expires_at"]),
-                    "expires_in": max(60, int(float(cached["expires_at"]) - now)),
-                    "user_id": cached["user_id"],
-                    "email": cached["email"],
-                    "scopes": list(cached.get("scopes") or []),
-                }
+        hit = _cached_token_response(drive_aid, time.time())
+        if hit is not None:
+            return hit
 
-    secret = _read_drive_secret_raw(drive_aid)
-    if not secret or not secret.get("refresh_token") or not secret.get("client_id"):
-        raise RuntimeError(
-            f"账号 {drive_aid} 尚未完成一次性零浏览器 Drive 授权，请在 ColabHub 面板「账号管理」中先授权"
+    refresh_lock = _get_account_refresh_lock(drive_aid)
+    with refresh_lock:
+        if not force_refresh:
+            hit = _cached_token_response(drive_aid, time.time())
+            if hit is not None:
+                return hit
+
+        secret = _read_drive_secret_raw(drive_aid)
+        if not secret or not secret.get("refresh_token") or not secret.get("client_id"):
+            raise RuntimeError(
+                f"账号 {drive_aid} 尚未完成一次性零浏览器 Drive 授权，请在 ColabHub 面板「账号管理」中先授权"
+            )
+        user_id = str(secret.get("user_id") or "").strip()
+        if not user_id:
+            raise RuntimeError(f"账号 {drive_aid} 的 DriveFS 凭据缺少 Gaia user_id，请重新授权")
+
+        sync_process_proxy_env()
+        creds = Credentials(
+            token=None,
+            refresh_token=str(secret["refresh_token"]),
+            client_id=str(secret["client_id"]),
+            client_secret=str(secret.get("client_secret") or "") or None,
+            token_uri=str(secret.get("token_uri") or DEFAULT_TOKEN_URI),
+            scopes=list(secret.get("scopes") or DFS_SCOPES),
         )
-    user_id = str(secret.get("user_id") or "").strip()
-    if not user_id:
-        raise RuntimeError(f"账号 {drive_aid} 的 DriveFS 凭据缺少 Gaia user_id，请重新授权")
-
-    sync_process_proxy_env()
-    creds = Credentials(
-        token=None,
-        refresh_token=str(secret["refresh_token"]),
-        client_id=str(secret["client_id"]),
-        client_secret=str(secret.get("client_secret") or "") or None,
-        token_uri=str(secret.get("token_uri") or DEFAULT_TOKEN_URI),
-        scopes=list(secret.get("scopes") or DFS_SCOPES),
-    )
-    sess = create_proxied_session()
-    try:
-        creds.refresh(Request(session=sess))
-    finally:
+        sess = create_proxied_session()
         try:
-            sess.close()
-        except Exception:
-            pass
+            creds.refresh(Request(session=sess))
+        finally:
+            try:
+                sess.close()
+            except Exception:
+                pass
 
-    access_token = str(creds.token or "").strip()
-    if not access_token:
-        raise RuntimeError(f"刷新账号 {drive_aid} 的 Drive access_token 失败")
+        access_token = str(creds.token or "").strip()
+        if not access_token:
+            raise RuntimeError(f"刷新账号 {drive_aid} 的 Drive access_token 失败")
 
-    if getattr(creds, "expiry", None) is not None:
-        exp_dt = creds.expiry
-        exp_ts = (
-            exp_dt.replace(tzinfo=timezone.utc).timestamp()
-            if exp_dt.tzinfo is None
-            else exp_dt.timestamp()
-        )
-    else:
-        exp_ts = time.time() + 3500.0
+        if getattr(creds, "expiry", None) is not None:
+            exp_dt = creds.expiry
+            exp_ts = (
+                exp_dt.replace(tzinfo=timezone.utc).timestamp()
+                if exp_dt.tzinfo is None
+                else exp_dt.timestamp()
+            )
+        else:
+            exp_ts = time.time() + 3500.0
 
-    email = str(secret.get("email") or drive_aid)
-    scopes = list(creds.scopes or secret.get("scopes") or DFS_SCOPES)
-    rec = {
-        "access_token": access_token,
-        "expires_at": float(exp_ts),
-        "user_id": user_id,
-        "email": email,
-        "scopes": scopes,
-    }
-    with _token_cache_lock:
-        _access_token_cache[drive_aid] = rec
-    return {
-        "drive_account": drive_aid,
-        "access_token": access_token,
-        "expires_at": float(exp_ts),
-        "expires_in": max(60, int(exp_ts - time.time())),
-        "user_id": user_id,
-        "email": email,
-        "scopes": scopes,
-    }
+        email = str(secret.get("email") or drive_aid)
+        scopes = list(creds.scopes or secret.get("scopes") or DFS_SCOPES)
+        rec = {
+            "access_token": access_token,
+            "expires_at": float(exp_ts),
+            "user_id": user_id,
+            "email": email,
+            "scopes": scopes,
+        }
+        with _token_cache_lock:
+            _access_token_cache[drive_aid] = rec
+        return {
+            "drive_account": drive_aid,
+            "access_token": access_token,
+            "expires_at": float(exp_ts),
+            "expires_in": max(60, int(exp_ts - time.time())),
+            "user_id": user_id,
+            "email": email,
+            "scopes": scopes,
+        }

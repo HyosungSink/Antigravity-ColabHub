@@ -356,15 +356,23 @@ def _sync_watchdog_keep_paths() -> None:
         target_dir.mkdir(parents=True, exist_ok=True)
     except OSError:
         return
-    for raw_p in keep_paths:
-        src = Path(str(raw_p).strip())
+    src_items = [Path(str(raw_p).strip().rstrip("/") or "/") for raw_p in keep_paths if str(raw_p or "").strip()]
+    name_counts: dict[str, int] = {}
+    for _sp in src_items:
+        name_counts[_sp.name] = name_counts.get(_sp.name, 0) + 1
+    for src in src_items:
         if not src.exists():
             continue
-        dst = target_dir / src.name
+        if name_counts.get(src.name, 0) > 1:
+            rel_parts = [p for p in str(src).lstrip("/").split("/") if p and p not in (".", "..")]
+            dst = target_dir.joinpath(*rel_parts) if rel_parts else (target_dir / src.name)
+        else:
+            dst = target_dir / src.name
         try:
+            dst.parent.mkdir(parents=True, exist_ok=True)
             if shutil.which("rsync"):
                 subprocess.run(
-                    ["rsync", "-a", str(src), str(target_dir) + "/"],
+                    ["rsync", "-a", str(src), str(dst.parent) + "/"],
                     capture_output=True,
                     text=True,
                     timeout=180,
@@ -376,6 +384,72 @@ def _sync_watchdog_keep_paths() -> None:
                 shutil.copy2(src, dst)
         except Exception:
             pass
+
+
+def _is_pid_live(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    stat_path = Path(f"/proc/{pid}/stat")
+    if stat_path.is_file():
+        try:
+            raw = stat_path.read_text(encoding="utf-8", errors="replace")
+            rp = raw.rfind(")")
+            if rp >= 0 and raw[rp + 1 :].lstrip().split(" ", 1)[0] in ("Z", "X", "x"):
+                return False
+        except OSError:
+            pass
+    try:
+        os.kill(pid, 0)
+        return True
+    except OSError:
+        return False
+
+
+def _has_active_sibling_jobs(jobs_root: Path, current_job_dir: Path) -> list[str]:
+    active = []
+    if not jobs_root.is_dir():
+        return active
+    try:
+        cur_resolved = current_job_dir.resolve()
+    except OSError:
+        cur_resolved = current_job_dir
+    for sib in jobs_root.iterdir():
+        if not sib.is_dir():
+            continue
+        try:
+            if sib.resolve() == cur_resolved:
+                continue
+        except OSError:
+            if sib.name == current_job_dir.name:
+                continue
+        if (sib / "exit_code").is_file():
+            continue
+        pf = sib / "pid"
+        if pf.is_file():
+            try:
+                spid = int(pf.read_text(encoding="utf-8").strip())
+                if spid != os.getpid() and _is_pid_live(spid):
+                    active.append(sib.name)
+            except Exception:
+                pass
+    return active
+
+
+def _has_busy_jupyter_kernel() -> bool:
+    import urllib.request
+
+    for port in (8080, 9000, 8888):
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/kernels", timeout=1.5) as resp:
+                data = json.loads(resp.read().decode("utf-8", errors="replace"))
+                if isinstance(data, list) and any(
+                    isinstance(k, dict) and str(k.get("execution_state") or "").lower() == "busy"
+                    for k in data
+                ):
+                    return True
+        except Exception:
+            continue
+    return False
 
 
 pid_path.write_text(str(os.getpid()), encoding="utf-8")
@@ -418,14 +492,30 @@ if auto_stop and not cancelled and not cancel_path.exists():
         # Brief grace window so host polling can capture non-zero failure logs & exit code before unassign
         time.sleep(5)
     if not cancelled and not cancel_path.exists():
-        try:
-            subprocess.run(
-                [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
-                timeout=15,
-                check=False,
-            )
-        except Exception:
-            pass
+        active_sibs = _has_active_sibling_jobs(job_dir.parent, job_dir)
+        busy_kernel = _has_busy_jupyter_kernel()
+        if active_sibs or busy_kernel:
+            reasons = []
+            if active_sibs:
+                reasons.append(f"active sibling job(s): {', '.join(active_sibs)}")
+            if busy_kernel:
+                reasons.append("busy Jupyter kernel")
+            try:
+                with open(log_path, "ab") as log_fh:
+                    log_fh.write(
+                        f"\n[ColabHub] Skipping auto_stop_on_complete runtime.unassign(): {'; '.join(reasons)}\n".encode("utf-8")
+                    )
+            except OSError:
+                pass
+        else:
+            try:
+                subprocess.run(
+                    [sys.executable, "-c", "from google.colab import runtime; runtime.unassign()"],
+                    timeout=15,
+                    check=False,
+                )
+            except Exception:
+                pass
 '''
 
 
@@ -1059,11 +1149,35 @@ class DetachedJobManager:
             "next_offset_bytes": next_offset_bytes,
         }
 
-    def stop_job(self, job_id: str, *, account: str = "") -> dict[str, Any]:
+    def get_job_meta(self, job_id: str) -> Optional[dict[str, Any]]:
+        """Look up persisted job metadata across all accounts by job_id."""
+        return self._find_job(job_id)
+
+    def stop_job(
+        self,
+        job_id: str,
+        *,
+        account: str = "",
+        owner: str = "",
+        force: bool = False,
+    ) -> dict[str, Any]:
         """Gracefully terminate (SIGTERM -> SIGKILL) a detached cloud job process group."""
         rec = self._find_job(job_id)
         if rec is None:
             raise ValueError(f"未找到后台任务 '{job_id}'")
+        lease_mgr = getattr(self._engine, "_gpu_lease_manager", None)
+        if lease_mgr is None:
+            from gpu_leases import GpuLeaseManager
+
+            lease_mgr = GpuLeaseManager()
+        ep_to_check = str(rec.get("endpoint") or "").strip()
+        if ep_to_check:
+            lease_mgr.check_mutation_allowed(
+                ep_to_check,
+                caller_owner=owner,
+                force=force,
+                action_label="停止后台任务",
+            )
         raw_acct = str(rec.get("account_id") or "").strip() or (account or "").strip()
         acct = normalize_account_id(
             resolve_account_id(load_settings(), raw_acct, strict=False) or raw_acct
@@ -1073,6 +1187,13 @@ class DetachedJobManager:
             auto_create=False,
             account=acct,
         )
+        if s.endpoint and s.endpoint != ep_to_check:
+            lease_mgr.check_mutation_allowed(
+                s.endpoint,
+                caller_owner=owner,
+                force=force,
+                action_label="停止后台任务",
+            )
         outs = self._exec_vm(
             s, _build_stop_job_code(job_id), label=f"stop-{job_id}", timeout=30.0, account=acct, no_history=True
         )

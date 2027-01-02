@@ -57,6 +57,7 @@ server/
 ├── terminal_pty.py       内嵌 xterm.js 交互式 SSH 终端的本地 PTY 管理器
 ├── drive_creds.py        零浏览器 DriveFS 授权、macOS Keychain 存储与短时 Token 签发
 ├── drive_mount.py        零浏览器 DriveFS（反向 SSH/内存推送、只读、跨账号）与 FUSE 修复
+├── drive_cleanup.py      Colab Notebooks 空白 Untitled*.ipynb 严格校验与安全移入回收站
 ├── keepalive.py          4 分钟后台保活调度
 ├── colab_engine.py       核心运行引擎装配（组合实例管理、执行器与文件传输）
 ├── engine_utils.py       远端路径规范化、内核无历史执行与硬件规格解析

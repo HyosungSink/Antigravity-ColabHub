@@ -6,6 +6,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 import json
 import logging
+import re
 import threading
 import time
 import uuid
@@ -501,9 +502,26 @@ class RuntimeManagerMixin:
         preferred_name: Optional[str] = None,
         account_id: Optional[str] = None,
     ) -> SessionState:
-        hw = hardware_label(assignment.accelerator.value).lower()
-        short_id = assignment.endpoint.split("-")[-1][:5]
-        name = (preferred_name or "").strip() or f"{hw}-{short_id}"
+        hw = (
+            re.sub(
+                r"[^A-Za-z0-9_.-]+", "_", hardware_label(assignment.accelerator.value).lower()
+            ).strip("._")
+            or "runtime"
+        )
+        short_id = (
+            re.sub(r"[^A-Za-z0-9_-]+", "", assignment.endpoint.split("-")[-1])[:5]
+            or uuid.uuid4().hex[:5]
+        )
+        raw_pref = preferred_name or ""
+        if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_pref):
+            raise ValueError("实例名称不能包含换行符或控制字符")
+        cleaned_pref = raw_pref.strip()
+        if cleaned_pref:
+            if "/" in cleaned_pref or "\\" in cleaned_pref or ".." in cleaned_pref or cleaned_pref in (".", ".."):
+                raise ValueError("实例名称不能包含路径分隔符（'/'、'\\'）或 '..'")
+            name = cleaned_pref
+        else:
+            name = f"{hw}-{short_id}"
         store = self._state_store(account_id)
         existing = store.get(name)
         if existing and existing.endpoint != assignment.endpoint:
@@ -598,8 +616,12 @@ class RuntimeManagerMixin:
         raw_name = name or ""
         if any(ord(ch) < 32 or ord(ch) == 127 for ch in raw_name):
             raise ValueError("实例名称不能包含换行符或控制字符")
+        cleaned_name = raw_name.strip()
+        if cleaned_name:
+            if "/" in cleaned_name or "\\" in cleaned_name or ".." in cleaned_name or cleaned_name in (".", ".."):
+                raise ValueError("实例名称不能包含路径分隔符（'/'、'\\'）或 '..'")
         session_name = (
-            raw_name.strip()
+            cleaned_name
             or f"{('cpu' if accel == Accelerator.NONE else accel.value.lower())}-{uuid.uuid4().hex[:5]}"
         )
 

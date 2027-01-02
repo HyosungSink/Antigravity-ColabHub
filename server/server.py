@@ -133,6 +133,7 @@ from settings import (  # noqa: E402
     ALLOWED_API_BACKENDS,
     ALLOWED_POLL_INTERVALS,
     ALLOWED_UI_LOCALES,
+    DEFAULT_KEEP_DEST_DIR,
     MAX_CONSOLE_HISTORY_LIMIT,
     MAX_COST_LIMIT_CU,
     MAX_IDLE_ALERT_MINUTES,
@@ -752,14 +753,30 @@ def _run_lightweight_usage_poll_once(force: bool = False) -> None:
                 a.runtime_proxy_info.url,
                 a.runtime_proxy_info.token,
                 timeout=2.5,
-                include_kernels=False,
+                include_kernels=True,
                 use_cache=False,
             )
+            cached_tel, _ = get_cached_jupyter_telemetry_with_age(a.runtime_proxy_info.url)
+            ka_tel = keepalive_manager.get_cached_telemetry(a.endpoint) or {}
+            raw_kstat = (
+                telem.get("kernel_status")
+                or (cached_tel or {}).get("kernel_status")
+                or ka_tel.get("kernel_status")
+            )
+            telem_kstat = str(raw_kstat or "").strip().lower()
             jstatus = telem.get("jupyter_status") or {}
             specs = _merge_live_telemetry_into_specs(
                 engine.get_cached_specs(a.endpoint, account_id=eff_aid), telem
             )
             local = local_by_ep.get(a.endpoint)
+            if (local and local.running) or telem_kstat == "busy":
+                eff_kstat: Optional[str] = "busy"
+            elif telem_kstat in ("starting", "idle", "ready"):
+                eff_kstat = telem_kstat
+            elif local and local.kernel_id:
+                eff_kstat = "idle"
+            else:
+                eff_kstat = raw_kstat
             items.append(
                 {
                     "endpoint": a.endpoint,
@@ -767,7 +784,7 @@ def _run_lightweight_usage_poll_once(force: bool = False) -> None:
                     "hardware": hw,
                     "shape": sh,
                     "rate_hourly": rate_hr,
-                    "kernel_status": "busy" if (local and local.running) else telem.get("kernel_status"),
+                    "kernel_status": eff_kstat,
                     "jupyter_started": jstatus.get("started"),
                     "specs": specs,
                 }
@@ -1052,11 +1069,29 @@ def _fetch_single_account_brief(
                 max_retries=2,
                 total_budget=10.0,
             )
+            raw_bal = raw.get("currentBalance")
+            bal_val = (
+                round(float(raw_bal), 2)
+                if isinstance(raw_bal, (int, float)) and not isinstance(raw_bal, bool)
+                else None
+            )
+            raw_rate = raw.get("consumptionRateHourly")
+            rate_val = (
+                round(float(raw_rate), 2)
+                if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool)
+                else 0.0
+            )
+            raw_cnt = raw.get("assignmentsCount")
+            cnt_val = (
+                int(raw_cnt)
+                if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool)
+                else 0
+            )
             summary = {
                 "authenticated": True,
-                "balance": round(float(raw.get("currentBalance", 0.0)), 2),
-                "rate_hourly": round(float(raw.get("consumptionRateHourly", 0.0)), 2),
-                "assignments_count": int(raw.get("assignmentsCount", 0)),
+                "balance": bal_val,
+                "rate_hourly": rate_val,
+                "assignments_count": cnt_val,
                 "error": None,
             }
         except Exception as exc:
@@ -1303,10 +1338,20 @@ def _collect_colab_cloud(
     try:
         raw_ccu = fut_ccu.result(timeout=_CLOUD_IO_RESULT_TIMEOUT_SEC)
         raw_bal = raw_ccu.get("currentBalance")
-        has_bal = isinstance(raw_bal, (int, float))
+        has_bal = isinstance(raw_bal, (int, float)) and not isinstance(raw_bal, bool)
         balance = round(float(raw_bal), 2) if has_bal else None
-        rate = round(float(raw_ccu.get("consumptionRateHourly", 0.0)), 2)
-        assignments_count = int(raw_ccu.get("assignmentsCount", 0))
+        raw_rate = raw_ccu.get("consumptionRateHourly")
+        rate = (
+            round(float(raw_rate), 2)
+            if isinstance(raw_rate, (int, float)) and not isinstance(raw_rate, bool)
+            else 0.0
+        )
+        raw_cnt = raw_ccu.get("assignmentsCount")
+        assignments_count = (
+            int(raw_cnt)
+            if isinstance(raw_cnt, (int, float)) and not isinstance(raw_cnt, bool)
+            else 0
+        )
         est_hours = round(balance / rate, 1) if (balance is not None and rate > 0) else None
         usage_data = {
             "balance": balance,
@@ -1368,7 +1413,7 @@ def _collect_colab_cloud(
                     a.runtime_proxy_info.url,
                     a.runtime_proxy_info.token,
                     timeout=3.0,
-                    include_kernels=False,
+                    include_kernels=True,
                 )
             elif ka_tel:
                 telemetry_map[a.endpoint] = ka_tel
@@ -1376,7 +1421,7 @@ def _collect_colab_cloud(
                     a.runtime_proxy_info.url,
                     a.runtime_proxy_info.token,
                     timeout=3.0,
-                    include_kernels=False,
+                    include_kernels=True,
                 )
             elif engine.get_cached_specs(a.endpoint, account_id=resolved_aid):
                 telemetry_map[a.endpoint] = {}
@@ -1384,7 +1429,7 @@ def _collect_colab_cloud(
                     a.runtime_proxy_info.url,
                     a.runtime_proxy_info.token,
                     timeout=3.0,
-                    include_kernels=False,
+                    include_kernels=True,
                 )
             else:
                 cold_assignments.append(a)
@@ -1396,7 +1441,7 @@ def _collect_colab_cloud(
                     a.runtime_proxy_info.url,
                     a.runtime_proxy_info.token,
                     2.5,
-                    include_kernels=False,
+                    include_kernels=True,
                     use_cache=True,
                 )
                 for a in cold_assignments
@@ -1412,8 +1457,15 @@ def _collect_colab_cloud(
         for a in assignments:
             hw_label = hardware_label(a.accelerator.value)
             local = local_by_endpoint.get(a.endpoint)
-            if local and local.running:
+            telem = telemetry_map.get(a.endpoint) or {}
+            telem_kstat = str(telem.get("kernel_status") or "").strip().lower()
+            if not telem_kstat:
+                ka_tel = keepalive_manager.get_cached_telemetry(a.endpoint) or {}
+                telem_kstat = str(ka_tel.get("kernel_status") or "").strip().lower()
+            if (local and local.running) or telem_kstat == "busy":
                 kernel_status = "busy"
+            elif telem_kstat in ("starting", "idle", "ready"):
+                kernel_status = telem_kstat
             elif local and local.kernel_id:
                 kernel_status = "idle"
             else:
@@ -1424,7 +1476,6 @@ def _collect_colab_cloud(
                 src, _, ts = local.last_execution
                 last_exec_str = f"{src} @ {ts}"
 
-            telem = telemetry_map.get(a.endpoint) or {}
             jstatus = telem.get("jupyter_status") or {}
             cached_specs = engine.get_cached_specs(a.endpoint, account_id=resolved_aid)
             merged_specs = _merge_live_telemetry_into_specs(cached_specs, telem)
@@ -1585,24 +1636,86 @@ def _compose_snapshot_from_cached_cloud(
         account_id=viewed_aid or "",
         filter_by_account=bool(viewed_aid),
     )
+    wd_status = watchdog_manager.get_status(account_id=viewed_aid or "")
+    wd_policies = wd_status.get("policies") if isinstance(wd_status.get("policies"), dict) else {}
+    wd_pending_by_ep = {
+        str(w.get("endpoint") or ""): w
+        for w in (wd_status.get("pending_shutdowns") or [])
+        if isinstance(w, dict) and w.get("endpoint")
+    }
+    wd_default_cap = float(wd_status.get("default_spending_cap_cu") or 0.0)
+    wd_balance_floor = float(wd_status.get("balance_floor_cu") or 0.0)
+    wd_default_keep_paths = normalize_keep_paths(wd_status.get("default_keep_paths") or "")
+    wd_default_keep_dest = str(wd_status.get("default_keep_dest_dir") or DEFAULT_KEEP_DEST_DIR)
+    wd_default_keep_local = str(wd_status.get("default_keep_local_dir") or "").strip()
 
     for a in assignments:
         if not isinstance(a, dict):
             continue
         ep = str(a.get("endpoint") or "")
         local = local_by_endpoint.get(ep)
+        telem = keepalive_manager.get_cached_telemetry(ep) or {}
+        cached_tel_live, _ = get_cached_jupyter_telemetry_with_age(str(a.get("proxy_url") or ""))
+        live_kstat = str(
+            (cached_tel_live or {}).get("kernel_status") or telem.get("kernel_status") or ""
+        ).strip().lower()
         if local:
             a["name"] = local.name
             a["kernel_id"] = local.kernel_id
             a["running_task"] = local.running
-            a["kernel_status"] = "busy" if local.running else ("idle" if local.kernel_id else "ready")
-        telem = keepalive_manager.get_cached_telemetry(ep) or {}
+        if (local and local.running) or live_kstat == "busy":
+            a["kernel_status"] = "busy"
+        elif live_kstat in ("starting", "idle", "ready"):
+            a["kernel_status"] = live_kstat
+        elif local:
+            a["kernel_status"] = "idle" if local.kernel_id else "ready"
         cached_specs = engine.get_cached_specs(ep, account_id=viewed_aid) or a.get("specs")
         a["specs"] = _merge_live_telemetry_into_specs(cached_specs, telem)
         a["drive_mounted"] = drive_mount_manager.get_mounted_path(ep)
         a["drive_info"] = drive_mount_manager.get_mount_info(ep)
         a["drive_mount_job"] = drive_mount_manager.get_job_for_endpoint(ep)
         a["lease"] = live_leases.get(ep)
+        prev_wd = a.get("watchdog") if isinstance(a.get("watchdog"), dict) else {}
+        pol_view = wd_policies.get(ep)
+        pend = wd_pending_by_ep.get(ep)
+        eff_cap = float((pol_view or {}).get("spending_cap_cu") or 0.0) or wd_default_cap
+        if pol_view is not None:
+            wd_view: Optional[dict[str, Any]] = dict(pol_view)
+            if eff_cap > 0 and not wd_view.get("spending_cap_cu"):
+                wd_view["spending_cap_cu"] = eff_cap
+            if eff_cap > 0 or wd_balance_floor > 0:
+                wd_view["enabled"] = True
+            if "session_spent_cu" in prev_wd:
+                wd_view["session_spent_cu"] = prev_wd["session_spent_cu"]
+        elif eff_cap > 0 or wd_balance_floor > 0 or pend is not None:
+            wd_view = {
+                "enabled": True,
+                "endpoint": ep,
+                "session": str(a.get("name") or ep),
+                "max_runtime_minutes": 0,
+                "remaining_minutes": 0 if pend is not None else None,
+                "deadline_iso": "",
+                "idle_stop_minutes": 0,
+                "spending_cap_cu": eff_cap,
+                "keep_paths": wd_default_keep_paths,
+                "keep_dest_dir": wd_default_keep_dest,
+                "keep_local_dir": wd_default_keep_local,
+            }
+            if "session_spent_cu" in prev_wd:
+                wd_view["session_spent_cu"] = prev_wd["session_spent_cu"]
+        else:
+            wd_view = None
+        if wd_view is not None:
+            if pend is not None:
+                wd_view["warning_countdown_sec"] = pend.get("remaining_sec")
+                wd_view["warning_reason"] = pend.get("reason")
+                if pend.get("lease_owner"):
+                    wd_view["lease_owner"] = pend["lease_owner"]
+            else:
+                wd_view.pop("warning_countdown_sec", None)
+                wd_view.pop("warning_reason", None)
+                wd_view.pop("lease_owner", None)
+        a["watchdog"] = wd_view
         hw = a.get("hardware")
         cat = merged_catalog.get(hw) if hw else None
         if cat:
@@ -1680,7 +1793,7 @@ def _compose_snapshot_from_cached_cloud(
         "preferences": prefs,
         "alerts": alerts,
         "keepalive": keepalive_manager.get_status(),
-        "watchdog": watchdog_manager.get_status(account_id=viewed_aid or ""),
+        "watchdog": wd_status,
         "ledger": ledger_manager.get_summary(days=14, account_id=viewed_aid or ""),
         "secrets": get_vault_status(),
         "daemon": get_daemon_status(),
@@ -2195,6 +2308,7 @@ async def app_auth(
             removed_id, next_active = await asyncio.to_thread(sign_out, account)
             if removed_id:
                 drive_mount_manager.cancel_for_account(removed_id)
+                watchdog_manager.clear_for_account(removed_id)
             _invalidate_accounts_cache()
             _invalidate_snapshot_cache(None, clear_disk=True)
             notice = (

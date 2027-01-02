@@ -33,7 +33,7 @@ description: All-in-one macOS Google Colab workbench, zero-browser DriveFS (read
 - `run_colab_code(code="", file_path="", session="", accelerator="", high_mem=False, auto_create=True, auto_stop=False, timeout=180, save_images_dir="", env=None, account="", owner="", force=False)`
 - `run_colab_shell(command, session="", accelerator="", high_mem=False, auto_create=True, auto_stop=False, timeout=180, cwd="", account="", owner="", force=False)`
 - `run_colab_notebook(notebook_path, session="", accelerator="", high_mem=False, auto_create=True, auto_stop=False, in_place=True, output_path="", cell_indices=None, stop_on_error=True, timeout=300, save_images_dir="", account="", owner="", force=False)`
-- `install_colab_packages(packages=None, requirements_file="", session="", timeout=300, account="")`: Installs packages via `uv`/`pip` on an active runtime (call `colab_runtime(action="create")` first if no runtime exists).
+- `install_colab_packages(packages=None, requirements_file="", session="", timeout=300, account="", owner="", force=False)`: Installs packages via `uv`/`pip` on an active runtime (lease-protected; call `colab_runtime(action="create")` first if no runtime exists).
 - `colab_job(action="start"|"logs"|"stop", job_id="", code="", command="", file_path="", label="", session="", accelerator="", high_mem=False, auto_create=True, auto_stop_on_complete=False, tail_lines=120, offset_bytes=0, account="", owner="", force=False)`: Detached background jobs in `/tmp/colabhub_jobs/<job_id>/` (>2 min workloads) with 0-LLM-Token tqdm/Epoch progress, Auto-ETA, Loss curves, and error highlights.
 
 ### Remote Files & Zero-Browser Google DriveFS

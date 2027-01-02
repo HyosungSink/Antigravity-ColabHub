@@ -1,7 +1,7 @@
 import { ICONS } from "../constants.js";
 import { t } from "../i18n.js";
 import { escapeHtml, formatBytes, state } from "../store.js";
-import type { DriveBlankNotebookItem, Snapshot } from "../types.js";
+import type { DriveAuthInfo, DriveBlankNotebookItem, Snapshot } from "../types.js";
 
 function formatShortDateTime(iso: string | undefined | null): string {
   if (!iso) return "—";
@@ -24,6 +24,25 @@ function formatCellBadge(item: DriveBlankNotebookItem): string {
   return t(`${n} 个空 cell`, `${n} empty cell${n > 1 ? "s" : ""}`);
 }
 
+export function resolveEffectiveCleanupDriveAccount(
+  driveAuth: DriveAuthInfo | undefined | null,
+  explicitSelection = ""
+): string {
+  const driveAccounts = (driveAuth?.accounts || []).filter((a) => a.has_credentials);
+  if (driveAccounts.length === 0) return "";
+  const validIds = new Set(driveAccounts.map((a) => a.id));
+  if (explicitSelection && validIds.has(explicitSelection)) {
+    return explicitSelection;
+  }
+  if (driveAuth?.effective_drive_account && validIds.has(driveAuth.effective_drive_account)) {
+    return driveAuth.effective_drive_account;
+  }
+  if (driveAuth?.default_drive_account && validIds.has(driveAuth.default_drive_account)) {
+    return driveAuth.default_drive_account;
+  }
+  return driveAccounts[0]?.id || "";
+}
+
 export function renderBlankNotebookCleanupPanel(
   snap: Snapshot,
   context: "accounts" | "sniper"
@@ -31,15 +50,10 @@ export function renderBlankNotebookCleanupPanel(
   const driveAuth = snap.drive_auth;
   const driveAccounts = (driveAuth?.accounts || []).filter((a) => a.has_credentials);
   const hasAnyDriveCreds = driveAccounts.length > 0;
-  const effectiveDefault =
-    driveAuth?.effective_drive_account ||
-    driveAuth?.default_drive_account ||
-    (driveAccounts.length === 1 ? driveAccounts[0].id : "");
-  const selectedDrive =
-    state.driveCleanupDriveAccount &&
-    driveAccounts.some((a) => a.id === state.driveCleanupDriveAccount)
-      ? state.driveCleanupDriveAccount
-      : effectiveDefault;
+  const selectedDrive = resolveEffectiveCleanupDriveAccount(
+    driveAuth,
+    state.driveCleanupDriveAccount
+  );
 
   const res = state.driveCleanupResult;
   const busy = state.driveCleanupScanning || state.driveCleanupTrashing;

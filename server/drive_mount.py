@@ -368,28 +368,11 @@ def _build_dfs_mount_script(
     cfg_b64 = base64.b64encode(json.dumps(cfg).encode("utf-8")).decode("ascii")
 
     return (
-        "import base64, json, os, shutil, socket, subprocess, sys, time, urllib.request\n"
-        f"_cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
-        "_mp = _cfg['mountpoint']\n"
-        "_transport = _cfg['transport']\n"
-        "_readonly = bool(_cfg['readonly'])\n"
-        "_force = bool(_cfg['force'])\n"
-        "_purge = bool(_cfg['purge_state'])\n"
-        "_timeout = int(_cfg['timeout'])\n"
-        "_port = int(_cfg['port'])\n"
-        "_drive_dir = '/opt/google/drive'\n"
-        "_drive_bin = os.path.join(_drive_dir, 'drive')\n"
-        "_dfs_log = '/root/.config/Google/DriveFS/Logs/drive_fs.txt'\n"
-        "_shim_src_path = '/tmp/colabhub_dfs_shim.py'\n"
-        "\n"
-        "def _emit(ok, **extra):\n"
-        "    print('COLABHUB_DFS_RESULT ' + json.dumps(dict(ok=ok, **extra), ensure_ascii=False))\n"
-        "    sys.stdout.flush()\n"
-        "\n"
         "def _decode_mount_path(raw_p):\n"
         "    return raw_p.replace('\\\\040', ' ').rstrip('/') or '/'\n"
         "\n"
         "def _in_mounts(mp):\n"
+        "    import os\n"
         "    target = mp.rstrip('/') or '/'\n"
         "    try:\n"
         "        target_real = os.path.realpath(target) if os.path.exists(target) else target\n"
@@ -408,183 +391,217 @@ def _build_dfs_mount_script(
         "    return False\n"
         "\n"
         "def _has_mydrive(mp):\n"
+        "    import os\n"
         "    return _in_mounts(mp) and any(os.path.isdir(os.path.join(mp, d)) for d in ('MyDrive', 'My Drive'))\n"
         "\n"
-        "def _kill_drivefs_and_shim():\n"
+        "def _colabhub_dfs_mount_run():\n"
+        "    import base64, json, os, shutil, socket, subprocess, sys, time, urllib.request\n"
+        "    _cfg = None\n"
         "    try:\n"
-        "        import psutil\n"
-        "        for p in psutil.process_iter(['pid', 'name', 'cmdline', 'exe']):\n"
-        "            try:\n"
-        "                if p.pid == os.getpid():\n"
-        "                    continue\n"
-        "                exe = p.info.get('exe') or ''\n"
-        "                name = p.info.get('name') or ''\n"
-        "                cmd = ' '.join(p.info.get('cmdline') or [])\n"
-        "                if exe == _drive_bin or name == 'drive' or 'colabhub_dfs_shim.py' in cmd:\n"
-        "                    p.kill()\n"
-        "            except Exception:\n"
-        "                pass\n"
-        "    except ImportError:\n"
-        "        subprocess.run(['pkill', '-9', '-x', 'drive'], capture_output=True, check=False)\n"
-        "        subprocess.run(['pkill', '-9', '-f', '[c]olabhub_dfs_shim.py'], capture_output=True, check=False)\n"
+        f"        _cfg = json.loads(base64.b64decode({cfg_b64!r}).decode('utf-8'))\n"
+        "        _mp = _cfg['mountpoint']\n"
+        "        _transport = _cfg['transport']\n"
+        "        _readonly = bool(_cfg['readonly'])\n"
+        "        _force = bool(_cfg['force'])\n"
+        "        _purge = bool(_cfg['purge_state'])\n"
+        "        _timeout = int(_cfg['timeout'])\n"
+        "        _port = int(_cfg['port'])\n"
+        "        _drive_dir = '/opt/google/drive'\n"
+        "        _drive_bin = os.path.join(_drive_dir, 'drive')\n"
+        "        _dfs_log = '/root/.config/Google/DriveFS/Logs/drive_fs.txt'\n"
+        "        _shim_src_path = '/tmp/colabhub_dfs_shim.py'\n"
         "\n"
-        "def _probe_meta(port):\n"
-        "    req = urllib.request.Request(\n"
-        "        f'http://127.0.0.1:{port}/computeMetadata/v1/instance/service-accounts/default/token',\n"
-        "        headers={'Metadata-Flavor': 'Google'},\n"
-        "    )\n"
-        "    with urllib.request.urlopen(req, timeout=5) as resp:\n"
-        "        data = json.loads(resp.read().decode('utf-8'))\n"
-        "    return bool(data.get('access_token'))\n"
+        "        def _emit(ok, **extra):\n"
+        "            print('COLABHUB_DFS_RESULT ' + json.dumps(dict(ok=ok, **extra), ensure_ascii=False))\n"
+        "            sys.stdout.flush()\n"
         "\n"
-        "if not os.path.isfile(_drive_bin):\n"
-        "    _emit(False, stage='binary', error='未找到 /opt/google/drive/drive，当前镜像不支持 DriveFS')\n"
-        "elif _has_mydrive(_mp) and not _force:\n"
-        "    _emit(True, already_mounted=True, mountpoint=_mp, port=_port, transport=_transport, readonly=_readonly)\n"
-        "else:\n"
-        "    _kill_drivefs_and_shim()\n"
-        "    time.sleep(0.8)\n"
-        "    for _ucmd in (['fusermount', '-uz', _mp], ['umount', '-f', _mp], ['umount', _mp]):\n"
-        "        try:\n"
-        "            subprocess.run(_ucmd, capture_output=True, check=False)\n"
-        "        except OSError:\n"
-        "            pass\n"
-        "    time.sleep(0.4)\n"
-        "    if _in_mounts(_mp) or os.path.ismount(_mp):\n"
-        "        _emit(False, stage='teardown', error=f'挂载点 {_mp} 仍处于挂载状态，为防止误删真实云盘文件已拒绝清理目录，请先卸载')\n"
-        "    else:\n"
-        "        _teardown_blocked = False\n"
-        "        if os.path.isdir(_mp):\n"
+        "        def _kill_drivefs_and_shim():\n"
         "            try:\n"
-        "                _existing_items = os.listdir(_mp)\n"
-        "            except OSError as _le:\n"
-        "                _emit(False, stage='teardown', error=f'无法检查挂载点目录 {_mp} 内容（{_le}），为保护本地数据已拒绝清理')\n"
-        "                _teardown_blocked = True\n"
-        "            else:\n"
-        "                if _existing_items:\n"
-        "                    _emit(False, stage='teardown', error=f'挂载点 {_mp} 为非空本地目录（包含 {len(_existing_items)} 项，如 {_existing_items[:3]}），为防止误删本地文件已拒绝删除，请手动清空或更换挂载路径')\n"
-        "                    _teardown_blocked = True\n"
-        "                else:\n"
+        "                import psutil\n"
+        "                for p in psutil.process_iter(['pid', 'name', 'cmdline', 'exe']):\n"
         "                    try:\n"
-        "                        os.rmdir(_mp)\n"
-        "                    except OSError:\n"
-        "                        pass\n"
-        "        if not _teardown_blocked:\n"
-        "            os.makedirs(_mp, exist_ok=True)\n"
-        "            if _purge:\n"
-        "                for _sd in ('/root/.config/Google/DriveFS', os.path.join(os.environ.get('HOME', '/root'), '.config/Google/DriveFS')):\n"
-        "                    if os.path.isdir(_sd):\n"
-        "                        shutil.rmtree(_sd, ignore_errors=True)\n"
-        "            _meta_ok = False\n"
-        "            _meta_err = ''\n"
-        "            if _transport == 'dfs_push':\n"
-        "                _chosen_port = None\n"
-        "                for _cand in range(_port, _port + 30):\n"
-        "                    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _sk:\n"
-        "                        try:\n"
-        "                            _sk.bind(('127.0.0.1', _cand))\n"
-        "                            _chosen_port = _cand\n"
-        "                            break\n"
-        "                        except OSError:\n"
+        "                        if p.pid == os.getpid():\n"
         "                            continue\n"
-        "                if _chosen_port is None:\n"
-        "                    _emit(False, stage='port', error='VM 本地无可用回环端口用于 DriveFS Metadata Shim')\n"
-        "                else:\n"
-        "                    _port = _chosen_port\n"
-        "                    _fd = os.open(_shim_src_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
-        "                    with os.fdopen(_fd, 'w', encoding='utf-8') as _sf:\n"
-        "                        _sf.write(_cfg['shim_src'])\n"
-        "                    _senv = dict(os.environ, COLABHUB_DFS_SHIM_PORT=str(_port))\n"
-        "                    with open('/tmp/colabhub_dfs_shim.log', 'w') as _slog:\n"
-        "                        _sp = subprocess.Popen(\n"
-        "                            [sys.executable, _shim_src_path],\n"
-        "                            stdin=subprocess.PIPE,\n"
-        "                            stdout=_slog,\n"
-        "                            stderr=subprocess.STDOUT,\n"
-        "                            start_new_session=True,\n"
-        "                            env=_senv,\n"
-        "                        )\n"
-        "                    _sp.stdin.write(json.dumps(_cfg['push_init']).encode('utf-8'))\n"
-        "                    _sp.stdin.close()\n"
-        "                    for _ in range(20):\n"
-        "                        try:\n"
-        "                            if _probe_meta(_port):\n"
-        "                                _meta_ok = True\n"
-        "                                break\n"
-        "                        except Exception as _pe:\n"
-        "                            _meta_err = str(_pe)\n"
-        "                        time.sleep(0.3)\n"
-        "            else:\n"
-        "                for _ in range(10):\n"
-        "                    try:\n"
-        "                        if _probe_meta(_port):\n"
-        "                            _meta_ok = True\n"
-        "                            break\n"
-        "                    except Exception as _pe:\n"
-        "                        _meta_err = str(_pe)\n"
-        "                    time.sleep(0.4)\n"
-        "            if not _meta_ok:\n"
-        "                _emit(False, stage='metadata', error=f'Metadata 服务探测失败（{_transport} / port {_port}）：{_meta_err[:220]}')\n"
-        "            else:\n"
-        "                _features = (\n"
-        "                    f'crash_throttle_percentage:100,fuse_max_background:1000,max_read_qps:1000,'\n"
-        "                    f'max_write_qps:1000,max_operation_batch_size:15,max_parallel_push_task_instances:10,'\n"
-        "                    f'opendir_timeout_ms:{_timeout * 1000},virtual_folders_omit_spaces:true,'\n"
-        "                    f'read_only_mode:{\"true\" if _readonly else \"false\"}'\n"
-        "                )\n"
-        "                _prefs = (\n"
-        "                    f'trusted_root_certs_file_path:{_drive_dir}/roots.pem,'\n"
-        "                    f'feature_flag_restart_seconds:129600,mount_point_path:{_mp}'\n"
-        "                )\n"
-        "                _cmd = [\n"
-        "                    _drive_bin,\n"
-        "                    '--features=' + _features,\n"
-        "                    f'--metadata_server_auth_uri=127.0.0.1:{_port}/computeMetadata/v1',\n"
-        "                    '--preferences=' + _prefs,\n"
-        "                    _mp,\n"
-        "                ]\n"
-        "                with open('/tmp/colabhub_dfs_drive.log', 'w') as _dlog:\n"
-        "                    _dp = subprocess.Popen(\n"
-        "                        _cmd,\n"
-        "                        stdout=_dlog,\n"
-        "                        stderr=subprocess.STDOUT,\n"
-        "                        start_new_session=True,\n"
-        "                        env={\n"
-        "                            'HOME': os.environ.get('HOME', '/root'),\n"
-        "                            'FUSE_DEV_NAME': '/dev/fuse',\n"
-        "                            'PATH': '/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:.',\n"
-        "                        },\n"
-        "                    )\n"
-        "                _deadline = time.time() + _timeout\n"
-        "                _dfs_err = ''\n"
-        "                while time.time() < _deadline:\n"
-        "                    if _has_mydrive(_mp):\n"
-        "                        break\n"
-        "                    if _dp.poll() is not None:\n"
-        "                        try:\n"
-        "                            if os.path.isfile(_dfs_log):\n"
-        "                                with open(_dfs_log, 'r', errors='replace') as _lf:\n"
-        "                                    _lines = _lf.read().splitlines()\n"
-        "                                _dfs_err = ' | '.join([l for l in _lines if any(k in l for k in ('PERMISSION_DENIED', 'insufficient_scope', 'AUTH_ERROR', 'Failed to', 'CANNOT_'))][-4:])\n"
-        "                        except Exception:\n"
-        "                            pass\n"
-        "                        break\n"
-        "                    time.sleep(0.8)\n"
-        "                if _has_mydrive(_mp):\n"
-        "                    _myd = os.path.join(_mp, 'MyDrive') if os.path.isdir(os.path.join(_mp, 'MyDrive')) else os.path.join(_mp, 'My Drive')\n"
-        "                    try:\n"
-        "                        _cnt = len(os.listdir(_myd))\n"
-        "                    except Exception:\n"
-        "                        _cnt = None\n"
-        "                    _emit(True, mountpoint=_mp, entries=_cnt, port=_port, transport=_transport, readonly=_readonly)\n"
-        "                else:\n"
-        "                    _tail = ''\n"
-        "                    try:\n"
-        "                        with open('/tmp/colabhub_dfs_drive.log', 'r', errors='replace') as _tlf:\n"
-        "                            _tail = _tlf.read()[-800:]\n"
+        "                        exe = p.info.get('exe') or ''\n"
+        "                        name = p.info.get('name') or ''\n"
+        "                        cmd = ' '.join(p.info.get('cmdline') or [])\n"
+        "                        if exe == _drive_bin or name == 'drive' or 'colabhub_dfs_shim.py' in cmd:\n"
+        "                            p.kill()\n"
         "                    except Exception:\n"
         "                        pass\n"
-        "                    _emit(False, stage='drive', rc=_dp.poll(), error=(_dfs_err or _tail or 'DriveFS 挂载超时')[:400])\n"
+        "            except ImportError:\n"
+        "                subprocess.run(['pkill', '-9', '-x', 'drive'], capture_output=True, check=False)\n"
+        "                subprocess.run(['pkill', '-9', '-f', '[c]olabhub_dfs_shim.py'], capture_output=True, check=False)\n"
+        "\n"
+        "        def _probe_meta(port):\n"
+        "            req = urllib.request.Request(\n"
+        "                f'http://127.0.0.1:{port}/computeMetadata/v1/instance/service-accounts/default/token',\n"
+        "                headers={'Metadata-Flavor': 'Google'},\n"
+        "            )\n"
+        "            with urllib.request.urlopen(req, timeout=5) as resp:\n"
+        "                data = json.loads(resp.read().decode('utf-8'))\n"
+        "            return bool(data.get('access_token'))\n"
+        "\n"
+        "        if not os.path.isfile(_drive_bin):\n"
+        "            _emit(False, stage='binary', error='未找到 /opt/google/drive/drive，当前镜像不支持 DriveFS')\n"
+        "        elif _has_mydrive(_mp) and not _force:\n"
+        "            _emit(True, already_mounted=True, mountpoint=_mp, port=_port, transport=_transport, readonly=_readonly)\n"
+        "        else:\n"
+        "            _kill_drivefs_and_shim()\n"
+        "            time.sleep(0.8)\n"
+        "            for _ucmd in (['fusermount', '-uz', _mp], ['umount', '-f', _mp], ['umount', _mp]):\n"
+        "                try:\n"
+        "                    subprocess.run(_ucmd, capture_output=True, check=False)\n"
+        "                except OSError:\n"
+        "                    pass\n"
+        "            time.sleep(0.4)\n"
+        "            if _in_mounts(_mp) or os.path.ismount(_mp):\n"
+        "                _emit(False, stage='teardown', error=f'挂载点 {_mp} 仍处于挂载状态，为防止误删真实云盘文件已拒绝清理目录，请先卸载')\n"
+        "            else:\n"
+        "                _teardown_blocked = False\n"
+        "                if os.path.isdir(_mp):\n"
+        "                    try:\n"
+        "                        _existing_items = os.listdir(_mp)\n"
+        "                    except OSError as _le:\n"
+        "                        _emit(False, stage='teardown', error=f'无法检查挂载点目录 {_mp} 内容（{_le}），为保护本地数据已拒绝清理')\n"
+        "                        _teardown_blocked = True\n"
+        "                    else:\n"
+        "                        if _existing_items:\n"
+        "                            _emit(False, stage='teardown', error=f'挂载点 {_mp} 为非空本地目录（包含 {len(_existing_items)} 项，如 {_existing_items[:3]}），为防止误删本地文件已拒绝删除，请手动清空或更换挂载路径')\n"
+        "                            _teardown_blocked = True\n"
+        "                        else:\n"
+        "                            try:\n"
+        "                                os.rmdir(_mp)\n"
+        "                            except OSError:\n"
+        "                                pass\n"
+        "                if not _teardown_blocked:\n"
+        "                    os.makedirs(_mp, exist_ok=True)\n"
+        "                    if _purge:\n"
+        "                        for _sd in ('/root/.config/Google/DriveFS', os.path.join(os.environ.get('HOME', '/root'), '.config/Google/DriveFS')):\n"
+        "                            if os.path.isdir(_sd):\n"
+        "                                shutil.rmtree(_sd, ignore_errors=True)\n"
+        "                    _meta_ok = False\n"
+        "                    _meta_err = ''\n"
+        "                    if _transport == 'dfs_push':\n"
+        "                        _chosen_port = None\n"
+        "                        for _cand in range(_port, _port + 30):\n"
+        "                            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as _sk:\n"
+        "                                try:\n"
+        "                                    _sk.bind(('127.0.0.1', _cand))\n"
+        "                                    _chosen_port = _cand\n"
+        "                                    break\n"
+        "                                except OSError:\n"
+        "                                    continue\n"
+        "                        if _chosen_port is None:\n"
+        "                            _emit(False, stage='port', error='VM 本地无可用回环端口用于 DriveFS Metadata Shim')\n"
+        "                        else:\n"
+        "                            _port = _chosen_port\n"
+        "                            _fd = os.open(_shim_src_path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)\n"
+        "                            with os.fdopen(_fd, 'w', encoding='utf-8') as _sf:\n"
+        "                                _sf.write(_cfg['shim_src'])\n"
+        "                            _senv = dict(os.environ, COLABHUB_DFS_SHIM_PORT=str(_port))\n"
+        "                            with open('/tmp/colabhub_dfs_shim.log', 'w') as _slog:\n"
+        "                                _sp = subprocess.Popen(\n"
+        "                                    [sys.executable, _shim_src_path],\n"
+        "                                    stdin=subprocess.PIPE,\n"
+        "                                    stdout=_slog,\n"
+        "                                    stderr=subprocess.STDOUT,\n"
+        "                                    start_new_session=True,\n"
+        "                                    env=_senv,\n"
+        "                                )\n"
+        "                            _sp.stdin.write(json.dumps(_cfg['push_init']).encode('utf-8'))\n"
+        "                            _sp.stdin.close()\n"
+        "                            for _ in range(20):\n"
+        "                                try:\n"
+        "                                    if _probe_meta(_port):\n"
+        "                                        _meta_ok = True\n"
+        "                                        break\n"
+        "                                except Exception as _pe:\n"
+        "                                    _meta_err = str(_pe)\n"
+        "                                time.sleep(0.3)\n"
+        "                    else:\n"
+        "                        for _ in range(10):\n"
+        "                            try:\n"
+        "                                if _probe_meta(_port):\n"
+        "                                    _meta_ok = True\n"
+        "                                    break\n"
+        "                            except Exception as _pe:\n"
+        "                                _meta_err = str(_pe)\n"
+        "                            time.sleep(0.4)\n"
+        "                    if not _meta_ok:\n"
+        "                        _emit(False, stage='metadata', error=f'Metadata 服务探测失败（{_transport} / port {_port}）：{_meta_err[:220]}')\n"
+        "                    else:\n"
+        "                        _features = (\n"
+        "                            f'crash_throttle_percentage:100,fuse_max_background:1000,max_read_qps:1000,'\n"
+        "                            f'max_write_qps:1000,max_operation_batch_size:15,max_parallel_push_task_instances:10,'\n"
+        "                            f'opendir_timeout_ms:{_timeout * 1000},virtual_folders_omit_spaces:true,'\n"
+        "                            f'read_only_mode:{\"true\" if _readonly else \"false\"}'\n"
+        "                        )\n"
+        "                        _prefs = (\n"
+        "                            f'trusted_root_certs_file_path:{_drive_dir}/roots.pem,'\n"
+        "                            f'feature_flag_restart_seconds:129600,mount_point_path:{_mp}'\n"
+        "                        )\n"
+        "                        _cmd = [\n"
+        "                            _drive_bin,\n"
+        "                            '--features=' + _features,\n"
+        "                            f'--metadata_server_auth_uri=127.0.0.1:{_port}/computeMetadata/v1',\n"
+        "                            '--preferences=' + _prefs,\n"
+        "                            _mp,\n"
+        "                        ]\n"
+        "                        with open('/tmp/colabhub_dfs_drive.log', 'w') as _dlog:\n"
+        "                            _dp = subprocess.Popen(\n"
+        "                                _cmd,\n"
+        "                                stdout=_dlog,\n"
+        "                                stderr=subprocess.STDOUT,\n"
+        "                                start_new_session=True,\n"
+        "                                env={\n"
+        "                                    'HOME': os.environ.get('HOME', '/root'),\n"
+        "                                    'FUSE_DEV_NAME': '/dev/fuse',\n"
+        "                                    'PATH': '/usr/local/bin:/usr/local/sbin:/usr/bin:/usr/sbin:/bin:/sbin:.',\n"
+        "                                },\n"
+        "                            )\n"
+        "                        _deadline = time.time() + _timeout\n"
+        "                        _dfs_err = ''\n"
+        "                        while time.time() < _deadline:\n"
+        "                            if _has_mydrive(_mp):\n"
+        "                                break\n"
+        "                            if _dp.poll() is not None:\n"
+        "                                try:\n"
+        "                                    if os.path.isfile(_dfs_log):\n"
+        "                                        with open(_dfs_log, 'r', errors='replace') as _lf:\n"
+        "                                            _lines = _lf.read().splitlines()\n"
+        "                                        _dfs_err = ' | '.join([l for l in _lines if any(k in l for k in ('PERMISSION_DENIED', 'insufficient_scope', 'AUTH_ERROR', 'Failed to', 'CANNOT_'))][-4:])\n"
+        "                                except Exception:\n"
+        "                                    pass\n"
+        "                                break\n"
+        "                            time.sleep(0.8)\n"
+        "                        if _has_mydrive(_mp):\n"
+        "                            _myd = os.path.join(_mp, 'MyDrive') if os.path.isdir(os.path.join(_mp, 'MyDrive')) else os.path.join(_mp, 'My Drive')\n"
+        "                            try:\n"
+        "                                _cnt = len(os.listdir(_myd))\n"
+        "                            except Exception:\n"
+        "                                _cnt = None\n"
+        "                            _emit(True, mountpoint=_mp, entries=_cnt, port=_port, transport=_transport, readonly=_readonly)\n"
+        "                        else:\n"
+        "                            _tail = ''\n"
+        "                            try:\n"
+        "                                with open('/tmp/colabhub_dfs_drive.log', 'r', errors='replace') as _tlf:\n"
+        "                                    _tail = _tlf.read()[-800:]\n"
+        "                            except Exception:\n"
+        "                                pass\n"
+        "                            _emit(False, stage='drive', rc=_dp.poll(), error=(_dfs_err or _tail or 'DriveFS 挂载超时')[:400])\n"
+        "    finally:\n"
+        "        if isinstance(_cfg, dict):\n"
+        "            _pi = _cfg.get('push_init')\n"
+        "            if isinstance(_pi, dict):\n"
+        "                _pi.clear()\n"
+        "            _cfg.clear()\n"
+        "        del _cfg\n"
+        "\n"
+        "try:\n"
+        "    _colabhub_dfs_mount_run()\n"
+        "finally:\n"
+        "    del _colabhub_dfs_mount_run, _decode_mount_path, _in_mounts, _has_mydrive\n"
     )
 
 
@@ -868,20 +885,23 @@ class DriveMountManager:
             if not drive_aid:
                 return {"ok": False, "endpoint": ep, "reason": "missing_drive_account"}
 
-            # If existing server serves a different Google account, replace it cleanly.
-            if (
-                existing_srv is not None
-                and normalize_account_id(getattr(existing_srv, "_drive_account", ""))
-                != normalize_account_id(drive_aid)
-            ):
-                with self._lock:
-                    stale_srv = self._local_meta_servers.pop(ep, None)
-                if stale_srv is not None:
-                    try:
-                        stale_srv.close()
-                    except Exception:
-                        pass
-                existing_srv = None
+            # If existing server serves a different Google account or its server thread died, replace cleanly.
+            if existing_srv is not None:
+                srv_acct = (
+                    getattr(existing_srv, "drive_account", "")
+                    or getattr(existing_srv, "_drive_account", "")
+                )
+                srv_thr = getattr(existing_srv, "_thread", None)
+                srv_dead = srv_thr is not None and not srv_thr.is_alive()
+                if srv_dead or normalize_account_id(srv_acct) != normalize_account_id(drive_aid):
+                    with self._lock:
+                        stale_srv = self._local_meta_servers.pop(ep, None)
+                    if stale_srv is not None:
+                        try:
+                            stale_srv.close()
+                        except Exception:
+                            pass
+                    existing_srv = None
 
             # Check if both local metadata server and reverse SSH tunnel are already healthy
             if existing_srv is not None and hasattr(self._ssh_tunnel_manager, "is_reverse_forward_alive"):
@@ -925,11 +945,37 @@ class DriveMountManager:
                         except Exception:
                             pass
                 start_rev_fn(**start_kwargs)
-                self._set_local_meta_server(ep, srv)
+                still_tracked = False
+                replaced_srv: Optional[_LocalDriveMetadataServer] = None
                 with self._lock:
                     cur_info = self._mount_info_by_endpoint.get(ep)
-                    if isinstance(cur_info, dict):
+                    if isinstance(cur_info, dict) and cur_info.get("transport") == "dfs_ssh":
+                        existing_stored = self._local_meta_servers.get(ep)
+                        if existing_stored is not None and existing_stored is not srv:
+                            replaced_srv = self._local_meta_servers.pop(ep, None)
+                        self._local_meta_servers[ep] = srv
                         cur_info["local_port"] = srv.port
+                        still_tracked = True
+                if replaced_srv is not None:
+                    try:
+                        replaced_srv.close()
+                    except Exception:
+                        pass
+                if not still_tracked:
+                    try:
+                        srv.close()
+                    except Exception:
+                        pass
+                    if hasattr(self._ssh_tunnel_manager, "stop_reverse_forward"):
+                        stop_rev_fn = self._ssh_tunnel_manager.stop_reverse_forward
+                        try:
+                            if _fn_accepts_kwarg(stop_rev_fn, "local_port"):
+                                stop_rev_fn(ep, remote_port=vm_port, local_port=int(srv.port))
+                            else:
+                                stop_rev_fn(ep, remote_port=vm_port)
+                        except Exception:
+                            pass
+                    return {"ok": False, "endpoint": ep, "reason": "endpoint_cleared"}
                 self._save_mounts_state(upsert_endpoints={ep})
                 logger.info("Re-attached DriveFS Reverse SSH metadata server on %s (vm_port=%d, local_port=%d)", ep, vm_port, srv.port)
                 return {"ok": True, "endpoint": ep, "reattached": True, "vm_port": vm_port, "local_port": srv.port}
@@ -1193,20 +1239,22 @@ class DriveMountManager:
         ep = (endpoint or "").strip()
         if not ep:
             return
-        self._teardown_local_meta(ep)
-        with self._lock:
-            self._mounted_by_endpoint.pop(ep, None)
-            self._mount_info_by_endpoint.pop(ep, None)
-            job = self._active_by_endpoint.pop(ep, None)
-            if job is not None and not job.done_event.is_set():
-                job.cancel_event.set()
-                job.confirm_event.set()
-                job.status = "cancelled"
-                job.message = "已取消挂载（实例已停止）"
-                job.finished_at = time.time()
-                job.ready_event.set()
-                job.done_event.set()
-        self._save_mounts_state(remove_endpoints={ep})
+        # Always acquire per-endpoint meta lock OUTSIDE self._lock to match reattach/mount ordering.
+        with self._get_endpoint_meta_lock(ep):
+            self._teardown_local_meta(ep)
+            with self._lock:
+                self._mounted_by_endpoint.pop(ep, None)
+                self._mount_info_by_endpoint.pop(ep, None)
+                job = self._active_by_endpoint.pop(ep, None)
+                if job is not None and not job.done_event.is_set():
+                    job.cancel_event.set()
+                    job.confirm_event.set()
+                    job.status = "cancelled"
+                    job.message = "已取消挂载（实例已停止）"
+                    job.finished_at = time.time()
+                    job.ready_event.set()
+                    job.done_event.set()
+            self._save_mounts_state(remove_endpoints={ep})
 
     def prune_endpoints(self, active_endpoints: set[str], account_id: Optional[str] = None) -> None:
         scope = normalize_account_id(
@@ -1652,12 +1700,22 @@ class DriveMountManager:
                     }
                 )
                 push_code = (
-                    "import urllib.request\n"
-                    f"_req = urllib.request.Request('http://127.0.0.1:{vm_port}/_colabhub/refresh', "
+                    "def _colabhub_dfs_refresh_run():\n"
+                    "    import urllib.request as _ur\n"
+                    "    _req = None\n"
+                    "    try:\n"
+                    f"        _req = _ur.Request('http://127.0.0.1:{vm_port}/_colabhub/refresh', "
                     f"data={payload.encode('utf-8')!r}, "
                     f"headers={{'Content-Type': 'application/json', 'X-ColabHub-Shim-Secret': {shim_secret!r}}}, "
                     "method='POST')\n"
-                    "urllib.request.urlopen(_req, timeout=5).read()\n"
+                    "        with _ur.urlopen(_req, timeout=5) as _resp:\n"
+                    "            _resp.read()\n"
+                    "    finally:\n"
+                    "        del _req\n"
+                    "try:\n"
+                    "    _colabhub_dfs_refresh_run()\n"
+                    "finally:\n"
+                    "    del _colabhub_dfs_refresh_run\n"
                 )
                 outs = self._execute_silent(
                     s, push_code, label="drive-dfs-token-refresh", timeout=15.0, account=compute_aid
@@ -1833,33 +1891,52 @@ class DriveMountManager:
         text = "".join(
             str(o.get("text") or "") for o in (outs or []) if o.get("output_type") == "stream"
         )
+        err_items = [
+            o for o in (outs or []) if isinstance(o, dict) and o.get("output_type") == "error"
+        ]
+        has_error = bool(err_items)
         res = None
         for line in text.splitlines():
             if line.startswith("COLABHUB_DFS_UNMOUNT "):
                 try:
-                    res = json.loads(line[len("COLABHUB_DFS_UNMOUNT "):])
+                    parsed = json.loads(line[len("COLABHUB_DFS_UNMOUNT "):])
+                    if isinstance(parsed, dict):
+                        res = parsed
                 except ValueError:
                     res = None
 
-        self._teardown_local_meta(s.endpoint)
-        ok = bool((res or {}).get("ok", True))
+        ok = isinstance(res, dict) and bool(res.get("ok")) and not has_error
         if ok:
-            with self._lock:
-                self._mounted_by_endpoint.pop(s.endpoint, None)
-                self._mount_info_by_endpoint.pop(s.endpoint, None)
-            self._save_mounts_state(remove_endpoints={s.endpoint})
+            with self._get_endpoint_meta_lock(s.endpoint):
+                self._teardown_local_meta(s.endpoint)
+                with self._lock:
+                    self._mounted_by_endpoint.pop(s.endpoint, None)
+                    self._mount_info_by_endpoint.pop(s.endpoint, None)
+                self._save_mounts_state(remove_endpoints={s.endpoint})
+        if ok:
+            still_mounted = False
+            msg = f"已安全卸载 {s.name} 上的 Google Drive ({clean_path})"
+        elif has_error:
+            first_err = err_items[0]
+            ename = str(first_err.get("ename") or "Error")
+            evalue = str(first_err.get("evalue") or first_err.get("text") or "").strip()
+            detail = f"{ename}: {evalue}" if evalue else ename
+            still_mounted = bool(res.get("still_mounted", True)) if isinstance(res, dict) else True
+            msg = f"卸载 {clean_path} 执行失败（{detail[:200]}），已保留挂载保护状态"
+        elif isinstance(res, dict) and res.get("still_mounted"):
+            still_mounted = True
+            msg = f"卸载 {clean_path} 未完全释放（/proc/mounts 仍有挂载项，请检查占用进程）"
+        else:
+            still_mounted = bool(res.get("still_mounted", True)) if isinstance(res, dict) else True
+            msg = f"卸载 {clean_path} 未收到确认状态，已保留挂载保护状态"
         return {
             "ok": ok,
             "endpoint": s.endpoint,
             "session": s.name,
             "mount_path": clean_path,
-            "still_mounted": bool((res or {}).get("still_mounted", False)),
+            "still_mounted": still_mounted,
             "status": "unmounted" if ok else "error",
-            "message": (
-                f"已安全卸载 {s.name} 上的 Google Drive ({clean_path})"
-                if ok
-                else f"卸载 {clean_path} 未完全释放（/proc/mounts 仍有挂载项，请检查占用进程）"
-            ),
+            "message": msg,
         }
 
     def get_mount_status(

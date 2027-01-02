@@ -656,6 +656,14 @@ def _default_list_endpoints(account_id: str) -> Optional[set[str]]:
     return {str(a.endpoint) for a in assignments if getattr(a, "endpoint", None)}
 
 
+class _VramStopFailedError(RuntimeError):
+    """Raised internally when releasing a low-VRAM rejected runtime fails across all retries."""
+
+    def __init__(self, message: str, *, endpoint: str = "") -> None:
+        super().__init__(message)
+        self.endpoint = endpoint
+
+
 class SniperQueueManager:
     """Background GPU/TPU/CPU sniper queue synchronized between MCP tools, standalone daemon, and MCP App UI."""
 
@@ -673,6 +681,9 @@ class SniperQueueManager:
         yield_when_fn: Optional[Callable[[], bool]] = None,
         use_process_lock: bool = False,
         ensure_daemon_fn: Optional[Callable[[], Any]] = None,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        vram_probe_retry_delay_sec: float = 2.0,
+        vram_stop_backoff_sec: tuple[float, ...] = (1.0, 2.0),
     ) -> None:
         self._engine = engine
         self._on_acquired = on_acquired
@@ -685,11 +696,17 @@ class SniperQueueManager:
         self._yield_when_fn = yield_when_fn
         self._use_process_lock = bool(use_process_lock)
         self._ensure_daemon_fn = ensure_daemon_fn
+        self._sleep_fn = sleep_fn
+        self._vram_probe_retry_delay_sec = float(vram_probe_retry_delay_sec)
+        self._vram_stop_backoff_sec = tuple(vram_stop_backoff_sec)
         self._lock = threading.RLock()
         self._stop_event = threading.Event()
         self._run_id = 0
         self._run_uuid = ""
+        self._run_started_at: float = 0.0
         self._running = False
+        self._yielding = False
+        self._last_inspected_specs_pair: tuple[str, Optional[dict[str, Any]]] = ("", None)
         self._account_id = ""
         self._account_label = ""
         self._accounts_pool: list[dict[str, str]] = []
@@ -771,16 +788,24 @@ class SniperQueueManager:
         }
 
     def _save_state(
-        self, *, force: bool = False, expected_run_id: Optional[int] = None
+        self,
+        *,
+        force: bool = False,
+        expected_run_id: Optional[int] = None,
+        preserve_running_on_yield: bool = False,
+        expected_run_uuid: Optional[str] = None,
     ) -> bool:
         """Atomically persist sniper queue state & recent logs under file_lock without resurrecting stopped runs."""
         with self._lock:
             if expected_run_id is not None and expected_run_id != self._run_id:
                 return False
+            if expected_run_uuid is not None and expected_run_uuid != self._run_uuid:
+                return False
             payload: dict[str, Any] = {
                 "version": 2,
                 "run_uuid": self._run_uuid,
-                "running": bool(self._running),
+                "started_at": self._run_started_at,
+                "running": True if preserve_running_on_yield else bool(self._running),
                 "updated_at": time.time(),
                 "params": dict(self._start_params),
                 "scheduled_start_at": self._scheduled_start_at,
@@ -870,7 +895,11 @@ class SniperQueueManager:
         with self._lock:
             if self._running:
                 return {"restored": False, "resumed": False, "reason": "already_running"}
+            self._yielding = False
             self._run_uuid = restored_uuid
+            self._run_started_at = float(
+                raw.get("started_at") or raw.get("updated_at") or time.time()
+            )
             self._logs = saved_logs
             self._attempts = max(0, int(raw.get("attempts") or 0))
             self._vram_rejections = max(0, int(raw.get("vram_rejections") or 0))
@@ -1040,6 +1069,7 @@ class SniperQueueManager:
             self._run_uuid = restored_uuid
             my_stop = threading.Event()
             self._stop_event = my_stop
+            self._yielding = False
             self._running = True
             self._account_id = acct_pool[0]["id"]
             self._account_label = acct_summary
@@ -1192,6 +1222,7 @@ class SniperQueueManager:
         with self._lock:
             if not self._running:
                 return
+            self._yielding = True
             self._run_id += 1
             self._stop_event.set()
             self._running = False
@@ -1201,6 +1232,7 @@ class SniperQueueManager:
     def shutdown(self) -> None:
         """Graceful process exit: stop in-process thread WITHOUT clearing running=True on disk so daemon/reload resumes."""
         with self._lock:
+            self._yielding = False
             self._run_id += 1
             self._stop_event.set()
             self._running = False
@@ -1377,8 +1409,10 @@ class SniperQueueManager:
             self._run_id += 1
             my_run_id = self._run_id
             self._run_uuid = uuid.uuid4().hex
+            self._run_started_at = time.time()
             my_stop = threading.Event()
             self._stop_event = my_stop
+            self._yielding = False
             self._running = True
             self._account_id = primary_acct["id"]
             self._account_label = acct_summary
@@ -1522,6 +1556,7 @@ class SniperQueueManager:
     def stop(self) -> dict[str, Any]:
         with self._lock:
             was_running = self._running
+            self._yielding = False
             self._run_id += 1
             self._stop_event.set()
             self._running = False
@@ -1538,7 +1573,13 @@ class SniperQueueManager:
         self._save_state(force=True)
         return {"ok": True, **self.get_status()}
 
-    def _inspect_vram_gb(self, sess: Any, account_id: str) -> Optional[float]:
+    def _inspect_specs_and_vram(
+        self,
+        sess: Any,
+        account_id: str,
+        *,
+        min_vram_gb: Optional[float] = None,
+    ) -> tuple[Optional[dict[str, Any]], Optional[float]]:
         def _extract_vram(sp: Any) -> Optional[float]:
             if isinstance(sp, dict):
                 val = sp.get("gpu_vram_total_gb")
@@ -1546,30 +1587,62 @@ class SniperQueueManager:
                     return float(val)
             return None
 
-        specs = None
+        eff_min_vram = float(min_vram_gb) if min_vram_gb is not None else float(self._min_vram_gb)
+        best_specs: Optional[dict[str, Any]] = None
         if hasattr(self._engine, "get_cached_specs"):
             try:
-                specs = self._engine.get_cached_specs(sess.endpoint, account_id=account_id)
-            except Exception:
-                specs = None
-        vram = _extract_vram(specs)
-        if vram is not None:
-            return vram
-        if hasattr(sess, "specs"):
-            specs = getattr(sess, "specs", None)
-            vram = _extract_vram(specs)
-            if vram is not None:
-                return vram
-        if hasattr(self._engine, "probe_runtime_specs"):
-            try:
-                insp = self._engine.probe_runtime_specs(session=sess.endpoint, account=account_id)
-                specs = insp.get("specs") if isinstance(insp, dict) else None
-                vram = _extract_vram(specs)
-                if vram is not None:
-                    return vram
+                sp = self._engine.get_cached_specs(sess.endpoint, account_id=account_id)
+                if isinstance(sp, dict) and sp:
+                    best_specs = dict(sp)
             except Exception:
                 pass
-        return None
+        vram = _extract_vram(best_specs)
+        if vram is not None:
+            return best_specs, vram
+        if hasattr(sess, "specs"):
+            sp = getattr(sess, "specs", None)
+            if isinstance(sp, dict) and sp:
+                best_specs = dict(sp)
+            vram = _extract_vram(sp)
+            if vram is not None:
+                return best_specs, vram
+        if hasattr(self._engine, "probe_runtime_specs"):
+            max_attempts = 3 if eff_min_vram > 0 else 1
+            for attempt_idx in range(max_attempts):
+                try:
+                    insp = self._engine.probe_runtime_specs(
+                        session=sess.endpoint, account=account_id
+                    )
+                    sp = insp.get("specs") if isinstance(insp, dict) else None
+                    if isinstance(sp, dict) and sp:
+                        best_specs = dict(sp)
+                    vram = _extract_vram(sp)
+                    if vram is not None:
+                        return best_specs, vram
+                except Exception:
+                    pass
+                if attempt_idx + 1 < max_attempts:
+                    delay = float(self._vram_probe_retry_delay_sec)
+                    if delay > 0:
+                        self._sleep_fn(delay)
+        return best_specs, None
+
+    def _inspect_vram_gb(
+        self,
+        sess: Any,
+        account_id: str,
+        *,
+        min_vram_gb: Optional[float] = None,
+    ) -> Optional[float]:
+        specs, vram = self._inspect_specs_and_vram(
+            sess, account_id, min_vram_gb=min_vram_gb
+        )
+        ep = str(getattr(sess, "endpoint", "") or "").strip()
+        self._last_inspected_specs_pair = (
+            ep,
+            dict(specs) if isinstance(specs, dict) and specs else None,
+        )
+        return vram
 
     def _run_post_acquire_pipeline(
         self,
@@ -1912,7 +1985,8 @@ class SniperQueueManager:
                 return None, None, exc, False, active_count
 
         # Min VRAM Guard (e.g. reject A100 40GB when min_vram_gb=80)
-        vram_gb = self._inspect_vram_gb(sess, aid)
+        self._last_inspected_specs_pair = ("", None)
+        vram_gb = self._inspect_vram_gb(sess, aid, min_vram_gb=min_vram_gb)
         if min_vram_gb > 0 and not vram_meets_minimum(vram_gb, min_vram_gb):
             with self._lock:
                 self._vram_rejections += 1
@@ -1932,16 +2006,47 @@ class SniperQueueManager:
                     account=acct["label"],
                 )
             else:
-                self._push_log(
-                    f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
-                    "warn",
-                    hardware=hw_name,
-                    account=acct["label"],
-                )
-                try:
-                    self._engine.stop_runtime(sess.endpoint, account=aid)
-                except Exception as stop_exc:
-                    self._push_log(f"自动释放不达标实例失败：{stop_exc}", "warn")
+                stop_ok = False
+                last_stop_exc: Optional[Exception] = None
+                backoff_delays = self._vram_stop_backoff_sec
+                for attempt_idx in range(3):
+                    try:
+                        self._engine.stop_runtime(sess.endpoint, account=aid)
+                        stop_ok = True
+                        break
+                    except Exception as stop_exc:
+                        last_stop_exc = stop_exc
+                        if attempt_idx < 2:
+                            delay = (
+                                backoff_delays[attempt_idx]
+                                if attempt_idx < len(backoff_delays)
+                                else 2.0
+                            )
+                            if delay > 0:
+                                self._sleep_fn(delay)
+                if stop_ok:
+                    self._push_log(
+                        f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，自动释放 {sess.endpoint} 重抽",
+                        "warn",
+                        hardware=hw_name,
+                        account=acct["label"],
+                    )
+                else:
+                    safe_stop_err = scrub_secrets(
+                        str(last_stop_exc or "unknown"), use_cache_only=True
+                    )[:180]
+                    halt_msg = (
+                        f"显存验收未通过：{hw_name} 实测 {actual_str} < 最低要求 {min_vram_gb:g} GB，"
+                        f"但连续 3 次自动释放实例 {sess.endpoint} 均失败（{safe_stop_err}）。"
+                        "为防止重复开卡与计费泄漏，已立即中止抢卡队列，请手动停止该实例！"
+                    )
+                    return (
+                        None,
+                        vram_gb,
+                        _VramStopFailedError(halt_msg, endpoint=sess.endpoint),
+                        True,
+                        active_count,
+                    )
             return None, vram_gb, RuntimeError(f"显存不达标（{actual_str} < {min_vram_gb:g} GB）"), True, active_count
 
         return sess, vram_gb, None, False, active_count
@@ -1989,6 +2094,86 @@ class SniperQueueManager:
             if stop_ev.wait(step):
                 return "stop"
 
+    def _record_and_persist_yield_failure(
+        self,
+        *,
+        exc: Exception,
+        hw_name: str,
+        acct_label: str,
+        active_cnt: Optional[int],
+        attempt_no: int,
+        attempt_elapsed: float,
+        base_interval: int,
+        eff_off_peak_mode: str,
+        primary_hw: str,
+        my_run_uuid: str,
+    ) -> None:
+        """Persist 429 / 0-active FAILED_PRECONDITION cooldown before releasing sniper_worker.lock on yield."""
+        is_429 = _is_rate_limit_error(exc)
+        ra = _extract_retry_after_seconds(exc) if is_429 else None
+        is_zero_precond = (not is_429) and _is_precondition_error(exc) and active_cnt == 0
+        if not is_429 and not is_zero_precond:
+            return
+
+        op_after = (
+            evaluate_off_peak_window(
+                primary_hw,
+                base_interval=base_interval,
+                off_peak_mode=eff_off_peak_mode,
+            )
+            if eff_off_peak_mode != "off"
+            else None
+        )
+        effective_base = (
+            int(op_after["effective_interval"]) if op_after is not None else base_interval
+        )
+
+        with self._lock:
+            if my_run_uuid and self._run_uuid != my_run_uuid:
+                return
+            if is_429:
+                self._consecutive_429 += 1
+                self._consecutive_zero_precondition = 0
+            else:
+                self._consecutive_429 = 0
+                self._consecutive_zero_precondition += 1
+            wait_sec = compute_backoff_seconds(
+                effective_base, self._consecutive_429, retry_after=ra
+            )
+            precond_wait = 0
+            if self._consecutive_zero_precondition >= 2 and not is_429:
+                precond_wait = compute_precondition_cooldown_seconds(
+                    effective_base, self._consecutive_zero_precondition
+                )
+                if precond_wait > wait_sec:
+                    wait_sec = precond_wait
+            self._backoff_seconds = (
+                wait_sec if (is_429 or ra or precond_wait > effective_base) else 0
+            )
+            next_dt = datetime.now(timezone.utc) + timedelta(seconds=wait_sec)
+            self._next_attempt_at = next_dt.isoformat()
+            clean_err = _format_sniper_attempt_error(exc, hw_name, active_count=active_cnt)
+            err_item = f"[{hw_name}/{acct_label} · {attempt_elapsed:.1f}s] {clean_err}"
+            self._last_error = scrub_secrets(err_item, use_cache_only=True)[:260]
+            if is_429:
+                self._status_text = f"第 {attempt_no} 轮未获分配（触发 429 退避至 {wait_sec}s，已移交冷却）"
+            elif precond_wait > effective_base:
+                self._status_text = f"第 {attempt_no} 轮未获分配（前置条件冷却 {wait_sec}s，已移交冷却）"
+            else:
+                self._status_text = f"第 {attempt_no} 轮未获分配（{wait_sec}s 后重试，已移交冷却）"
+
+        self._push_log(
+            f"让权移交前已持久化冷却状态（第 {attempt_no} 轮）：{err_item[:240]}（冷却 {wait_sec}s）",
+            "warn",
+            hardware=hw_name,
+            attempt=attempt_no,
+            account=acct_label,
+        )
+        self._save_state(
+            preserve_running_on_yield=True,
+            expected_run_uuid=my_run_uuid or None,
+        )
+
     def _worker(
         self,
         run_id: int,
@@ -2008,6 +2193,9 @@ class SniperQueueManager:
         resumed: bool = False,
         resume_wait_dt: Optional[datetime] = None,
     ) -> None:
+        with self._lock:
+            my_run_uuid = self._run_uuid
+            my_run_started_at = self._run_started_at
         proc_lock_fh: Any = None
         if self._use_process_lock:
             from daemon import release_sniper_lock, try_acquire_sniper_lock
@@ -2035,7 +2223,7 @@ class SniperQueueManager:
                 if stop_ev.wait(0.4):
                     return
 
-            # Reconcile latest disk state ONLY when resuming (never merge stale disk state onto a brand-new start())
+            # Reconcile latest disk state after acquiring sniper_worker.lock for BOTH resumed and fresh runs
             if resumed:
                 try:
                     fresh = None
@@ -2102,6 +2290,92 @@ class SniperQueueManager:
                                     self._acquired_runtime = dict(fresh["acquired_runtime"])
                                 release_sniper_lock(proc_lock_fh)
                                 return
+                except Exception:
+                    pass
+            else:
+                try:
+                    fresh = None
+                    with file_lock(get_data_dir() / ".sniper_state.lock"):
+                        sp = _sniper_state_path()
+                        if sp.is_file():
+                            fresh = json.loads(sp.read_text(encoding="utf-8"))
+                    if isinstance(fresh, dict):
+                        reclaim_disk = False
+                        should_abort = False
+                        abort_log = ""
+                        with self._lock:
+                            if run_id != self._run_id or stop_ev.is_set():
+                                release_sniper_lock(proc_lock_fh)
+                                return
+                            disk_uuid = str(fresh.get("run_uuid") or "").strip()
+                            disk_running = bool(fresh.get("running", False))
+                            disk_acq = (
+                                dict(fresh["acquired_runtime"])
+                                if isinstance(fresh.get("acquired_runtime"), dict)
+                                else None
+                            )
+                            disk_started_at = float(
+                                fresh.get("started_at") or fresh.get("updated_at") or 0.0
+                            )
+                            if disk_uuid and my_run_uuid and disk_uuid == my_run_uuid:
+                                if not disk_running:
+                                    self._running = False
+                                    self._status_text = str(
+                                        fresh.get("status_text") or self._status_text
+                                    )
+                                    if disk_acq is not None:
+                                        self._acquired_runtime = disk_acq
+                                    should_abort = True
+                            elif disk_uuid and my_run_uuid and disk_uuid != my_run_uuid:
+                                if disk_running and disk_started_at >= my_run_started_at:
+                                    self._running = False
+                                    self._status_text = "已被更新的抢卡队列接替"
+                                    should_abort = True
+                                elif (not disk_running) and disk_acq is not None:
+                                    acq_hw = str(disk_acq.get("hardware") or "").strip().upper()
+                                    acq_aid = str(disk_acq.get("account_id") or "").strip()
+                                    want_hws = {
+                                        str(t.get("accelerator") or "").strip().upper()
+                                        for t in targets
+                                    }
+                                    want_aids = {
+                                        str(a.get("id") or "").strip() for a in acct_pool
+                                    }
+                                    acq_vram = disk_acq.get("vram_gb")
+                                    vram_ok = vram_meets_minimum(
+                                        float(acq_vram)
+                                        if isinstance(acq_vram, (int, float))
+                                        else None,
+                                        min_vram_gb,
+                                    )
+                                    if (
+                                        (not want_hws or acq_hw in want_hws)
+                                        and (not want_aids or not acq_aid or acq_aid in want_aids)
+                                        and vram_ok
+                                    ):
+                                        self._running = False
+                                        self._acquired_runtime = disk_acq
+                                        self._status_text = str(
+                                            fresh.get("status_text")
+                                            or f"上一轮在途抢卡已成功分配 {acq_hw} ({disk_acq.get('session') or disk_acq.get('endpoint')})，已自动停止防重复开卡"
+                                        )
+                                        abort_log = (
+                                            f"检测到上一轮在途抢卡刚刚成功获取目标实例 {acq_hw} "
+                                            f"({disk_acq.get('session') or disk_acq.get('endpoint')})，"
+                                            "为防止重复开卡已自动终止本次重复排队"
+                                        )
+                                        should_abort = True
+                                    else:
+                                        reclaim_disk = True
+                                else:
+                                    reclaim_disk = True
+                        if should_abort:
+                            if abort_log:
+                                self._push_log(abort_log, "info")
+                            release_sniper_lock(proc_lock_fh)
+                            return
+                        if reclaim_disk:
+                            self._save_state(force=True, expected_run_id=run_id)
                 except Exception:
                     pass
 
@@ -2325,16 +2599,71 @@ class SniperQueueManager:
                             min_vram_gb=min_vram_gb,
                         )
                         attempt_elapsed = round(max(0.0, time.monotonic() - attempt_t0), 1)
+                        # If releasing a low-VRAM rejected GPU failed across all retries, ALWAYS halt
+                        # and alert (even under concurrent yield/stop) to prevent leaking & double-allocating.
+                        if isinstance(exc, _VramStopFailedError):
+                            halt_msg = str(exc)
+                            with self._lock:
+                                self._stop_event.set()
+                                self._running = False
+                                self._next_attempt_at = ""
+                                self._backoff_seconds = 0
+                                self._attempt_started_mono = 0.0
+                                self._attempt_started_at = ""
+                                self._last_error = scrub_secrets(halt_msg, use_cache_only=True)[:260]
+                                self._status_text = (
+                                    f"已自动停止：释放低显存实例 {exc.endpoint} 失败，请手动停机防扣费"
+                                )
+                            self._push_log(
+                                halt_msg,
+                                "error",
+                                hardware=hw_name,
+                                attempt=attempt_no,
+                                account=acct["label"],
+                            )
+                            self._save_state(force=True)
+                            self._notify_fn(
+                                "ColabHub 告警：低显存 GPU 释放失败，已停止抢卡",
+                                halt_msg[:180],
+                            )
+                            return
+
                         # Guard stale/stopped worker ONLY when no live billing runtime was allocated.
                         # If a live GPU `sess` was just acquired while stop()/yield_to_primary()/shutdown() ran,
                         # we MUST still arm Watchdog/Drive/init, notify the user, and persist running=False +
                         # acquired_runtime BEFORE releasing sniper_worker.lock so it is never leaked or double-allocated.
+                        stopped_early = False
+                        yielding_on_fail = False
                         with self._lock:
                             if sess is None and (run_id != self._run_id or stop_ev.is_set()):
-                                return
+                                stopped_early = True
+                                yielding_on_fail = bool(self._yielding) and (
+                                    not my_run_uuid or self._run_uuid == my_run_uuid
+                                )
+                            elif sess is None and self._should_yield():
+                                stopped_early = True
+                                yielding_on_fail = True
                             if run_id == self._run_id:
                                 self._attempt_started_mono = 0.0
                                 self._attempt_started_at = ""
+                        if stopped_early:
+                            if yielding_on_fail and exc is not None:
+                                self._record_and_persist_yield_failure(
+                                    exc=exc,
+                                    hw_name=hw_name,
+                                    acct_label=acct["label"],
+                                    active_cnt=active_cnt,
+                                    attempt_no=attempt_no,
+                                    attempt_elapsed=attempt_elapsed,
+                                    base_interval=base_interval,
+                                    eff_off_peak_mode=eff_off_peak_mode,
+                                    primary_hw=primary_hw,
+                                    my_run_uuid=my_run_uuid,
+                                )
+                            with self._lock:
+                                if run_id == self._run_id:
+                                    self._running = False
+                            return
                         record_sniper_outcome(hw_name, hit=(sess is not None), source="api")
                         if sess is not None:
                             with self._lock:
@@ -2348,14 +2677,38 @@ class SniperQueueManager:
                                 init_auto_stop=init_auto_stop,
                                 init_label=init_label,
                             )
+                            acq_specs: Optional[dict[str, Any]] = None
+                            insp_ep, insp_sp = self._last_inspected_specs_pair
+                            if (
+                                insp_ep == str(getattr(sess, "endpoint", "") or "").strip()
+                                and isinstance(insp_sp, dict)
+                                and insp_sp
+                            ):
+                                acq_specs = dict(insp_sp)
+                            elif hasattr(self._engine, "get_cached_specs"):
+                                try:
+                                    sp = self._engine.get_cached_specs(
+                                        sess.endpoint, account_id=acct["id"]
+                                    )
+                                    if isinstance(sp, dict) and sp:
+                                        acq_specs = dict(sp)
+                                except Exception:
+                                    pass
+                            if acq_specs is None:
+                                sp_attr = getattr(sess, "specs", None)
+                                if isinstance(sp_attr, dict) and sp_attr:
+                                    acq_specs = dict(sp_attr)
+                            shape_lbl = shape_display_label(sess.machine_shape)
                             acquired = {
                                 "session": sess.name,
                                 "endpoint": sess.endpoint,
                                 "hardware": hardware_label(sess.accelerator),
-                                "shape": shape_display_label(sess.machine_shape),
+                                "shape": shape_lbl,
+                                "high_mem": shape_lbl == "High-RAM",
                                 "account_id": acct["id"],
                                 "account_label": acct["label"],
                                 "vram_gb": round(vram_gb, 1) if vram_gb is not None else None,
+                                **({"specs": acq_specs} if acq_specs else {}),
                                 "web_url": build_colab_web_url(sess.endpoint),
                                 "acquired_at": datetime.now(timezone.utc).isoformat(),
                                 **post_meta,

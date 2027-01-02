@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import logging
 import os
+import re
 import time
 import uuid
 from datetime import datetime, timezone
@@ -119,7 +120,17 @@ class KernelExecutorMixin:
                         if save_images_dir:
                             img_dir = Path(save_images_dir)
                         else:
-                            img_dir = self._get_data_dir() / "outputs" / session_name
+                            outputs_root = (self._get_data_dir() / "outputs").resolve()
+                            safe_sess = re.sub(
+                                r"[^A-Za-z0-9_.-]+", "_", str(session_name or "runtime")
+                            )
+                            while ".." in safe_sess:
+                                safe_sess = safe_sess.replace("..", "_")
+                            safe_sess = safe_sess.strip("._") or "runtime"
+                            candidate = (outputs_root / safe_sess).resolve()
+                            if not candidate.is_relative_to(outputs_root):
+                                raise ValueError(f"非法的输出会话路径：{session_name}")
+                            img_dir = candidate
                         img_dir.mkdir(parents=True, exist_ok=True)
                     img_counter += 1
                     ts = datetime.now().strftime("%Y%m%d_%H%M%S")
@@ -206,11 +217,12 @@ class KernelExecutorMixin:
                     on_session_started=on_sess_started,
                 )
                 s.running = label
-                s.last_execution = (
-                    label,
-                    None,
-                    datetime.now(timezone.utc).isoformat(),
-                )
+                if not no_history:
+                    s.last_execution = (
+                        label,
+                        None,
+                        datetime.now(timezone.utc).isoformat(),
+                    )
                 store.add(s)
                 try:
                     if was_fresh:

@@ -18,6 +18,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -562,6 +563,7 @@ def _run_daemon_loop(
     drive_mgr = None
     ssh_mgr = None
     jobs_mgr = None
+    sniper_acquired_wake = threading.Event()
     try:
         daemon_pid_path().write_text(str(pid), encoding="utf-8")
         _write_status(0, running=True, mcp_alive=is_mcp_server_alive())
@@ -583,7 +585,7 @@ def _run_daemon_loop(
             from engine_utils import hardware_label
             from gpu_leases import GpuLeaseManager
             from keepalive import KeepAliveManager
-            from pricing import load_pricing_catalog
+            from pricing import build_merged_catalog, load_pricing_catalog
             from proxy_tunnel import sync_process_proxy_env
             from runtime_manager import fetch_jupyter_telemetry, parse_colab_resources_to_specs
             from sniper import SniperQueueManager
@@ -611,8 +613,61 @@ def _run_daemon_loop(
             wd_mgr = WatchdogManager(engine=eng, lease_manager=gpu_lease_manager)
             ledger_mgr = CuLedgerManager()
             jobs_mgr = DetachedJobManager(engine=eng)
+
+            def _lookup_daemon_catalog_rate(
+                hw: str, *, high_mem: bool = False, account_id: str = ""
+            ) -> float:
+                try:
+                    base_cat, pricing_meta = load_pricing_catalog(force_remote=False)
+                    merged_cat, _ = build_merged_catalog(
+                        base_cat,
+                        pricing_meta["source"],
+                        load_settings(),
+                        [],
+                        [],
+                        [],
+                        account_id=account_id or None,
+                    )
+                    m = merged_cat.get(str(hw or "").upper()) or {}
+                    use_hm = (
+                        high_mem
+                        and m.get("supports_high_mem")
+                        and m.get("rate_high_mem") is not None
+                    )
+                    r = m.get("rate_high_mem") if use_hm else m.get("rate_standard")
+                    return float(r) if isinstance(r, (int, float)) and float(r) > 0 else 0.0
+                except Exception:
+                    return 0.0
+
+            def _on_daemon_sniper_acquired(acq: dict[str, Any]) -> None:
+                try:
+                    ep = str(acq.get("endpoint") or "").strip()
+                    if ep:
+                        aid = str(acq.get("account_id") or acq.get("account") or "").strip()
+                        hw = str(acq.get("hardware") or "GPU").strip().upper()
+                        is_hm = bool(acq.get("high_mem")) or (
+                            str(acq.get("shape") or "").strip().lower() == "high-ram"
+                        )
+                        sh = "High-RAM" if is_hm else "Standard"
+                        ledger_mgr.record_session_start(
+                            ep,
+                            session=str(acq.get("session") or ep),
+                            account_id=aid,
+                            hardware=hw,
+                            shape=sh,
+                            rate_hourly=_lookup_daemon_catalog_rate(
+                                hw, high_mem=is_hm, account_id=aid
+                            ),
+                            source="api_sniper",
+                            specs=acq.get("specs") if isinstance(acq.get("specs"), dict) else None,
+                        )
+                except Exception as exc:
+                    logger.warning("Daemon sniper on_acquired ledger hook failed: %s", exc)
+                sniper_acquired_wake.set()
+
             sniper_mgr = SniperQueueManager(
                 engine=eng,
+                on_acquired=_on_daemon_sniper_acquired,
                 detached_jobs=jobs_mgr,
                 watchdog_manager=wd_mgr,
                 drive_mount_manager=drive_mgr,
@@ -800,42 +855,61 @@ def _run_daemon_loop(
 
             # 1. Single-owner handoff for Sniper, DriveFS Reverse SSH, and SSH Port Forwards
             if not dry_run:
-                try:
-                    if not mcp_alive:
-                        # Antigravity is closed: daemon seamlessly takes over active offline workflows.
-                        # Wait a brief grace window before taking over Sniper, DriveFS, or SSH so ~1s MCP
-                        # hot-reloads never cause double-firing or ControlMaster -R/-L tunnel collisions.
-                        offline_elapsed = (
-                            (time.monotonic() - mcp_offline_since_mono)
-                            if mcp_offline_since_mono is not None
-                            else 0.0
-                        )
-                        if offline_elapsed >= DAEMON_SNIPER_TAKEOVER_GRACE_SEC:
+                if not mcp_alive:
+                    # Antigravity is closed: daemon seamlessly takes over active offline workflows.
+                    # Wait a brief grace window before taking over Sniper, DriveFS, or SSH so ~1s MCP
+                    # hot-reloads never cause double-firing or ControlMaster -R/-L tunnel collisions.
+                    offline_elapsed = (
+                        (time.monotonic() - mcp_offline_since_mono)
+                        if mcp_offline_since_mono is not None
+                        else 0.0
+                    )
+                    if offline_elapsed >= DAEMON_SNIPER_TAKEOVER_GRACE_SEC:
+                        try:
                             if sniper_mgr is not None:
                                 sniper_st = sniper_mgr.get_status()
                                 if offline_state["sniper_running"] and not sniper_st.get("running"):
                                     sniper_mgr.restore_from_disk()
+                        except Exception as handoff_exc:
+                            logger.warning("Daemon sniper takeover warning: %s", handoff_exc)
+                        try:
                             if drive_mgr is not None and offline_state["drive_mounts_count"] > 0:
                                 drive_mgr.refresh_expiring_shims(
                                     include_dfs_ssh=True, reload_from_disk=True
                                 )
+                        except Exception as handoff_exc:
+                            logger.warning("Daemon DriveFS takeover warning: %s", handoff_exc)
+                        try:
                             if ssh_mgr is not None and offline_state["ssh_forwards_count"] > 0:
                                 ssh_mgr.restore_from_disk(reestablish=True, sync=True)
-                    else:
-                        # Antigravity MCP Server is online: yield sniper, dfs_ssh & SSH ownership back cleanly
+                        except Exception as handoff_exc:
+                            logger.warning("Daemon SSH takeover warning: %s", handoff_exc)
+                else:
+                    # Antigravity MCP Server is online: yield sniper, dfs_ssh & SSH ownership back cleanly
+                    try:
                         if sniper_mgr is not None and sniper_mgr.get_status().get("running"):
                             sniper_mgr.yield_to_primary()
+                    except Exception as handoff_exc:
+                        logger.warning("Daemon sniper yield warning: %s", handoff_exc)
+                    try:
                         if drive_mgr is not None:
                             drive_mgr.teardown_local_tunnels_only()
+                    except Exception as handoff_exc:
+                        logger.warning("Daemon DriveFS yield warning: %s", handoff_exc)
+                    try:
                         if ssh_mgr is not None and hasattr(ssh_mgr, "yield_to_primary"):
                             ssh_mgr.yield_to_primary()
-                except Exception as handoff_exc:
-                    logger.debug("Daemon offline handoff step warning: %s", handoff_exc)
+                    except Exception as handoff_exc:
+                        logger.warning("Daemon SSH yield warning: %s", handoff_exc)
 
             # 2. Periodic keep-alive / cost-breaker / ledger / detached-job sweep
             now_mono = time.monotonic()
+            sniper_wake_now = (not dry_run) and sniper_acquired_wake.is_set()
+            if sniper_wake_now:
+                sniper_acquired_wake.clear()
             should_run_keepalive = (
                 dry_run
+                or sniper_wake_now
                 or last_keepalive_mono <= 0.0
                 or (now_mono - last_keepalive_mono) >= float(interval_sec)
                 or (wd_mgr is not None and wd_mgr.has_urgent_pending())
@@ -919,8 +993,10 @@ def _run_daemon_loop(
             sleep_until = time.monotonic() + next_sleep
             last_disk_poll_mono = time.monotonic()
             while not stop_requested["flag"] and time.monotonic() < sleep_until:
-                # Wake promptly if MCP Server state flips or newly queued offline work appears on disk
+                # Wake promptly if MCP Server state flips, sniper acquires a GPU, or newly queued offline work appears on disk
                 if not dry_run:
+                    if sniper_acquired_wake.is_set():
+                        break
                     now_loop = time.monotonic()
                     due_periodic = (now_loop - last_disk_poll_mono) >= 2.0
                     if offline_state["has_offline_work"] or due_periodic:

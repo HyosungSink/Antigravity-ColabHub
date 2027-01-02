@@ -382,14 +382,40 @@ def _has_urgent_watchdog_pending(
         return True
     now = time.time()
     try:
+        s = settings_data if isinstance(settings_data, dict) else load_settings()
+    except Exception:
+        s = {}
+    accts_map = s.get("accounts") if isinstance(s, dict) else None
+    reg_aids: Optional[set[str]] = (
+        {str(k).strip().lower() for k in accts_map.keys() if str(k).strip()}
+        if isinstance(accts_map, dict) and len(accts_map) > 0
+        else None
+    )
+
+    def _warning_is_active(w: Any) -> bool:
+        if not isinstance(w, dict):
+            return False
+        sh_at = float(w.get("shutdown_at") or 0.0)
+        if sh_at > 0.0 and (now - sh_at) > 180.0:
+            return False
+        w_acct = str(w.get("account_id") or "").strip().lower()
+        if reg_aids is not None and w_acct and w_acct not in reg_aids:
+            return False
+        return True
+
+    try:
         rt_path = get_data_dir() / "watchdog_runtime.json"
         if rt_path.is_file():
             raw = json.loads(rt_path.read_text(encoding="utf-8"))
             if isinstance(raw, dict):
                 for key in ("pending_warnings", "pending_shutdowns"):
                     pw = raw.get(key)
-                    if isinstance(pw, (dict, list)) and len(pw) > 0:
-                        return True
+                    if isinstance(pw, dict):
+                        if any(_warning_is_active(v) for v in pw.values()):
+                            return True
+                    elif isinstance(pw, list):
+                        if any(_warning_is_active(v) for v in pw):
+                            return True
     except Exception:
         pass
     try:
@@ -405,16 +431,19 @@ def _has_urgent_watchdog_pending(
                 if isinstance(nxt, (int, float)) and 0 < float(nxt) <= 60.0:
                     return True
             with getattr(wd_mgr, "_lock", contextlib.nullcontext()):
-                if getattr(wd_mgr, "_pending_warnings", None):
+                in_mem = getattr(wd_mgr, "_pending_warnings", None)
+                if isinstance(in_mem, dict) and any(_warning_is_active(v) for v in in_mem.values()):
                     return True
     except Exception:
         pass
     try:
-        s = settings_data if isinstance(settings_data, dict) else load_settings()
-        pols = s.get("watchdog_policies")
+        pols = s.get("watchdog_policies") if isinstance(s, dict) else None
         if isinstance(pols, dict):
             for pol in pols.values():
                 if not isinstance(pol, dict) or not pol.get("enabled"):
+                    continue
+                pol_acct = str(pol.get("account_id") or "").strip().lower()
+                if reg_aids is not None and pol_acct and pol_acct not in reg_aids:
                     continue
                 dl = float(pol.get("deadline_epoch") or 0.0)
                 if dl > 0 and (dl - now) <= 120.0:

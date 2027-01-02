@@ -765,6 +765,8 @@ class CuLedgerManager:
                     for k, r in active.items()
                     if normalize_account_id(r.get("account_id")) == scope
                 ]
+                for sibling_ep in same_scope:
+                    active[sibling_ep]["had_concurrent_siblings"] = True
                 rec = {
                     "endpoint": ep,
                     "session": sess_name,
@@ -901,15 +903,39 @@ class CuLedgerManager:
                         if rec.get("pending_web_disconnect")
                         else "reclaimed_or_external"
                     )
-                    closed = self._finalize_record(
-                        rec,
-                        now=now,
-                        stop_reason=stop_r,
-                        balance_val=balance_val if len(live_eps) == 0 else None,
-                        is_single_runtime=(len(live_eps) == 0 and len(scope_active_eps) == 1),
-                    )
-                    sessions.insert(0, closed)
-                    newly_closed.append(closed)
+                    # Deduplicate dying external VMs already archived as ephemeral web-* disconnects
+                    dup_web = False
+                    if stop_r == "reclaimed_or_external" and rec.get("source") == "external":
+                        rec_hw_u = str(rec.get("hardware") or "").strip().upper()
+                        rec_start_ts = float(rec.get("started_ts") or now)
+                        if (now - rec_start_ts) <= 120.0:
+                            for prev_s in sessions[:15]:
+                                if not isinstance(prev_s, dict):
+                                    continue
+                                if not str(prev_s.get("endpoint") or "").startswith("web-"):
+                                    continue
+                                if prev_s.get("stop_reason") != "web_disconnect":
+                                    continue
+                                if scope and normalize_account_id(prev_s.get("account_id")) != scope:
+                                    continue
+                                prev_hw = str(prev_s.get("hardware") or "").strip().upper()
+                                prev_end = _safe_float(prev_s.get("ended_ts")) or 0.0
+                                if (
+                                    _web_hw_matches(prev_hw, rec_hw_u)
+                                    and abs(prev_end - rec_start_ts) <= 30.0
+                                ):
+                                    dup_web = True
+                                    break
+                    if not dup_web:
+                        closed = self._finalize_record(
+                            rec,
+                            now=now,
+                            stop_reason=stop_r,
+                            balance_val=balance_val if len(live_eps) == 0 else None,
+                            is_single_runtime=(len(live_eps) == 0 and len(scope_active_eps) == 1),
+                        )
+                        sessions.insert(0, closed)
+                        newly_closed.append(closed)
                     active.pop(ep, None)
                     changed = True
 
@@ -1259,10 +1285,13 @@ class CuLedgerManager:
                             if not isinstance(s, dict):
                                 continue
                             s_end = _safe_float(s.get("ended_ts")) or 0.0
-                            if abs(s_end - ts) <= 20.0 and (
-                                not scope or normalize_account_id(s.get("account_id")) == scope
+                            s_hw = str(s.get("hardware") or "").strip().upper()
+                            if (
+                                abs(s_end - ts) <= 20.0
+                                and (not scope or normalize_account_id(s.get("account_id")) == scope)
+                                and _web_hw_matches(hw, s_hw)
                             ):
-                                return {"ok": True, "event": ev, "trigger_sync": True, "recorded_ephemeral": False}
+                                return {"ok": True, "event": ev, "trigger_sync": False, "recorded_ephemeral": False}
 
                         dur_sec = max(1, int(round(max(0.0, ts - conn_ts))))
                         if dur_sec >= 2:
@@ -1322,7 +1351,7 @@ class CuLedgerManager:
                             return {
                                 "ok": True,
                                 "event": ev,
-                                "trigger_sync": True,
+                                "trigger_sync": False,
                                 "recorded_ephemeral": True,
                                 "session": closed,
                             }
@@ -1439,15 +1468,13 @@ class CuLedgerManager:
         trend_days = max(7, min(30, int(days or 14)))
         scope = normalize_account_id(account_id)
 
-        with self._lock:
+        with self._lock, file_lock(self._lock_path()):
             data = self._load()
             idx = self._read_index()
             needs_rebuild = self._is_index_missing_or_corrupt()
             if (not idx.get("migrated_from_ledger") and (data.get("sessions") or [])) or needs_rebuild:
-                with file_lock(self._lock_path()):
-                    data = self._load()
-                    self._ensure_archive_migrated_locked(data)
-                    idx = self._read_index()
+                self._ensure_archive_migrated_locked(data)
+                idx = self._read_index()
             active_raw = dict(data["active"])
             closed_raw = list(data["sessions"])
             # When hot cache hits 500 cap (or archive has more entries), scan full archive so 30d totals never truncate

@@ -26,13 +26,14 @@ import {
   renderOtherAccountsBurnBanner,
 } from "./views/accounts.js";
 import { renderConsoleTab } from "./views/console.js";
+import { resolveEffectiveCleanupDriveAccount } from "./views/drive_cleanup.js";
 import { renderHistoryTab } from "./views/history.js";
 import { renderOnboarding } from "./views/onboarding.js";
 import { renderOverviewTab } from "./views/overview.js";
 import { renderSettingsPanel, renderUpdatePopup } from "./views/settings.js";
 import { renderSniperTab } from "./views/sniper.js";
 
-const app = new App({ name: "ColabHub", version: "1.7.9" }, {});
+const app = new App({ name: "ColabHub", version: "1.7.10" }, {});
 
 // Persistent xterm.js instance + host element preserved across full dashboard re-renders
 let xtermInstance: Terminal | null = null;
@@ -121,6 +122,9 @@ function enqueueTerminalWrite(data: string, immediate = false) {
 
 function pauseTerminalPolling() {
   terminalPollEpoch++;
+  if (state.terminalOpening) {
+    state.terminalOpening = false;
+  }
 }
 
 function maybeResumeTerminalPoll() {
@@ -162,6 +166,7 @@ function isEditorDirty(): boolean {
 }
 
 function clearEditorState() {
+  state.editorEpoch++;
   state.editorPath = null;
   state.editorSession = null;
   state.editorContent = "";
@@ -313,18 +318,23 @@ async function handleOpenTerminal(sessionOverride?: string) {
   // C-12: If an active terminal is open for a DIFFERENT session, close it cleanly first
   if (state.terminalId && state.terminalSession && state.terminalSession !== targetSession) {
     const oldTid = state.terminalId;
-    terminalPollEpoch++;
+    const closeEpoch = ++terminalPollEpoch;
     resetTerminalWriteQueue();
     state.terminalId = null;
     state.terminalConnected = false;
+    state.terminalOpening = true;
     try {
       await app.callServerTool({
         name: "app_terminal",
         arguments: { action: "close", term_id: oldTid },
       });
     } catch {}
+    if (closeEpoch !== terminalPollEpoch) {
+      return;
+    }
   }
 
+  const openEpoch = ++terminalPollEpoch;
   state.showTerminal = true;
   state.terminalOpening = true;
   state.terminalError = null;
@@ -345,6 +355,17 @@ async function handleOpenTerminal(sessionOverride?: string) {
       },
     });
     const sc: any = res.structuredContent;
+    if (openEpoch !== terminalPollEpoch) {
+      if (sc?.term_id) {
+        void app
+          .callServerTool({
+            name: "app_terminal",
+            arguments: { action: "close", term_id: String(sc.term_id) },
+          })
+          .catch(() => {});
+      }
+      return;
+    }
     if (res.isError || sc?.ok === false || !sc?.term_id) {
       state.terminalError = sc?.error || t("启动 SSH 终端失败", "Failed to open SSH terminal");
       state.terminalConnected = false;
@@ -365,24 +386,26 @@ async function handleOpenTerminal(sessionOverride?: string) {
       if (sc.output) {
         term.write(String(sc.output));
       }
-      const myEpoch = ++terminalPollEpoch;
-      void startTerminalPollLoop(state.terminalId, myEpoch);
+      void startTerminalPollLoop(state.terminalId, openEpoch);
     }
   } catch (err: any) {
+    if (openEpoch !== terminalPollEpoch) return;
     state.terminalError = `${t("启动终端失败", "Terminal error")}: ${err?.message || err}`;
     state.terminalConnected = false;
   } finally {
-    state.terminalOpening = false;
-    render();
-    // H-19: Focus xterm AFTER render() completes so focus isn't lost on DOM replacement
-    if (
-      state.terminalConnected &&
-      state.showTerminal &&
-      state.activeTab === "console" &&
-      !state.showSettings &&
-      xtermInstance
-    ) {
-      xtermInstance.focus();
+    if (openEpoch === terminalPollEpoch) {
+      state.terminalOpening = false;
+      render();
+      // H-19: Focus xterm AFTER render() completes so focus isn't lost on DOM replacement
+      if (
+        state.terminalConnected &&
+        state.showTerminal &&
+        state.activeTab === "console" &&
+        !state.showSettings &&
+        xtermInstance
+      ) {
+        xtermInstance.focus();
+      }
     }
   }
 }
@@ -393,6 +416,7 @@ async function handleCloseTerminal() {
   const tid = state.terminalId;
   state.terminalId = null;
   state.terminalSession = null;
+  state.terminalOpening = false;
   state.terminalConnected = false;
   state.showTerminal = false;
   state.terminalError = null;
@@ -567,11 +591,16 @@ async function handleOpenFileEditor(remotePath: string, forceDiscard = false) {
     );
     return;
   }
+  const epoch = ++state.editorEpoch;
   state.editorDiscardPrompt = null;
   pendingEditorDiscardAction = null;
   state.editorPath = remotePath;
   state.editorSession = targetSession;
+  state.editorContent = "";
+  state.editorOriginalContent = "";
+  state.editorSha256 = "";
   state.editorLoading = true;
+  state.editorSaving = false;
   state.editorError = null;
   state.editorConflict = false;
   render();
@@ -580,6 +609,7 @@ async function handleOpenFileEditor(remotePath: string, forceDiscard = false) {
       name: "app_file_editor",
       arguments: { action: "read", remote_path: remotePath, session: targetSession },
     });
+    if (epoch !== state.editorEpoch) return;
     const sc: any = res.structuredContent;
     if (res.isError || sc?.ok === false) {
       state.editorError = sc?.error || t("读取文件失败", "Failed to read file");
@@ -593,17 +623,24 @@ async function handleOpenFileEditor(remotePath: string, forceDiscard = false) {
       state.editorError = null;
     }
   } catch (err: any) {
+    if (epoch !== state.editorEpoch) return;
     state.editorError = `${t("读取文件失败", "Read error")}: ${err?.message || err}`;
   } finally {
-    state.editorLoading = false;
-    render();
+    if (epoch === state.editorEpoch) {
+      state.editorLoading = false;
+      render();
+    }
   }
 }
 
 async function handleSaveFileEditor(force = false) {
-  if (!state.editorPath || state.editorSaving) return;
+  if (!state.editorPath || state.editorSaving || state.editorLoading) return;
   const targetSession = state.editorSession || state.filesSession || getActiveFileSession();
   if (!targetSession) return;
+  const epoch = ++state.editorEpoch;
+  const targetPath = state.editorPath;
+  const savedContent = state.editorContent;
+  const expectedSha = state.editorSha256;
   state.editorSaving = true;
   state.editorError = null;
   render();
@@ -612,13 +649,14 @@ async function handleSaveFileEditor(force = false) {
       name: "app_file_editor",
       arguments: {
         action: "write",
-        remote_path: state.editorPath,
-        content: state.editorContent,
-        expected_sha256: state.editorSha256,
+        remote_path: targetPath,
+        content: savedContent,
+        expected_sha256: expectedSha,
         force,
         session: targetSession,
       },
     });
+    if (epoch !== state.editorEpoch) return;
     const sc: any = res.structuredContent;
     if (sc?.conflict) {
       state.editorConflict = true;
@@ -629,14 +667,17 @@ async function handleSaveFileEditor(force = false) {
       state.editorConflict = false;
       state.editorError = null;
       state.editorSha256 = String(sc.sha256 || "");
-      state.editorOriginalContent = state.editorContent;
-      showToast(`${t("已保存", "Saved")} ${state.editorPath}`, "success");
+      state.editorOriginalContent = savedContent;
+      showToast(`${t("已保存", "Saved")} ${targetPath}`, "success");
     }
   } catch (err: any) {
+    if (epoch !== state.editorEpoch) return;
     state.editorError = `${t("保存失败", "Save error")}: ${err?.message || err}`;
   } finally {
-    state.editorSaving = false;
-    render();
+    if (epoch === state.editorEpoch) {
+      state.editorSaving = false;
+      render();
+    }
   }
 }
 
@@ -916,7 +957,8 @@ async function pollSniperStatus() {
       !state.showSettings &&
       !state.showAccountDrawer &&
       state.activeTab === "sniper" &&
-      state.sniperLogTab !== "archive"
+      state.sniperLogTab !== "archive" &&
+      !state.showBlankCleanupPanel
     ) {
       render();
     }
@@ -1119,6 +1161,7 @@ function shouldSkipSilentRender(): boolean {
     state.showAccountDrawer ||
     state.showBillingEditor ||
     (state.activeTab === "sniper" && state.sniperLogTab === "archive") ||
+    (state.activeTab === "sniper" && state.showBlankCleanupPanel) ||
     state.activeTab === "history" ||
     state.activeTab === "console"
   );
@@ -2406,6 +2449,9 @@ async function handleSaveDriveDefaults(opts: { default_drive_account?: string; d
     if (res.isError || sc?.ok === false) {
       showToast(sc?.error || t("保存默认 Drive 配置失败", "Failed to save Drive defaults"), "error");
     } else {
+      if (opts.default_drive_account !== undefined && !state.driveCleanupDriveAccount) {
+        resetBlankCleanupState({ keepPanelOpen: state.showBlankCleanupPanel });
+      }
       applySnapshotFromResult(res);
     }
   } catch (err: any) {
@@ -2430,18 +2476,9 @@ function resetBlankCleanupState(
 }
 
 function getEffectiveCleanupDriveAccount(): string {
-  const driveAuth = state.currentSnapshot?.drive_auth;
-  const accounts = (driveAuth?.accounts || []).filter((a) => a.has_credentials);
-  if (
-    state.driveCleanupDriveAccount &&
-    accounts.some((a) => a.id === state.driveCleanupDriveAccount)
-  ) {
-    return state.driveCleanupDriveAccount;
-  }
-  return (
-    driveAuth?.effective_drive_account ||
-    driveAuth?.default_drive_account ||
-    (accounts.length === 1 ? accounts[0].id : "")
+  return resolveEffectiveCleanupDriveAccount(
+    state.currentSnapshot?.drive_auth,
+    state.driveCleanupDriveAccount
   );
 }
 
@@ -2519,7 +2556,7 @@ async function handleTrashBlankNotebooks() {
   state.driveCleanupError = null;
   render();
   try {
-    const driveAcct = getEffectiveCleanupDriveAccount();
+    const driveAcct = prev.drive_account || getEffectiveCleanupDriveAccount();
     const res = await app.callServerTool({
       name: "colab_drive",
       arguments: {
@@ -2567,14 +2604,18 @@ async function handleTrashBlankNotebooks() {
 
       state.driveCleanupResult = {
         ...next,
+        drive_account: next.drive_account || prev.drive_account,
+        scanned_count: prev.scanned_count,
+        trashed_count: (prev.trashed_count || 0) + (next.trashed_count || 0),
         blank_files: mergedBlanks,
         blank_count: mergedBlanks.length,
         skipped_files: Array.from(mergedSkippedMap.values()),
         skipped_count: mergedSkippedMap.size,
       };
-      state.driveCleanupSelectedIds = mergedBlanks
-        .filter((f) => !trashedIds.has(f.id) && !skippedNewIds.has(f.id))
-        .map((f) => f.id);
+      // Keep explicitly unchecked items unchecked; only keep failed items selected for retry
+      state.driveCleanupSelectedIds = failedBlanks
+        .filter((f: any) => !trashedIds.has(f.id) && !skippedNewIds.has(f.id))
+        .map((f: any) => f.id);
 
       if (next.trashed_count > 0 && next.failed_count === 0) {
         showToast(next.message, "success");

@@ -21,10 +21,12 @@ Safety invariants:
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import inspect
 import json
 import logging
 import re
 import threading
+import time
 from typing import Any, Callable, Optional
 from urllib.parse import quote
 
@@ -49,7 +51,13 @@ BLANK_NOTEBOOK_NAME_RE = re.compile(r"^Untitled(?:\d+)?(?:\s*\(\d+\))?\.ipynb$")
 MAX_BLANK_NOTEBOOK_BYTES = 256 * 1024
 DEFAULT_MAX_SCAN = 200
 MAX_SCAN_LIMIT = 500
+LIST_PAGE_SIZE = 100
+MAX_LIST_PAGES = 20
+DOWNLOAD_CHUNK_BYTES = 16384
 REQUEST_TIMEOUT_SEC = 20
+MAX_TRANSIENT_RETRIES = 3
+RETRY_BASE_DELAY_SEC = 0.5
+RATE_LIMIT_REASONS = frozenset({"userRateLimitExceeded", "rateLimitExceeded"})
 
 SKIP_REASON_LABELS: dict[str, str] = {
     "has_cell_content": "包含代码或文本内容",
@@ -145,6 +153,105 @@ def _escape_drive_query_literal(value: str) -> str:
     return value.replace("\\", "\\\\").replace("'", "\\'")
 
 
+class _FileTooLargeError(RuntimeError):
+    """Raised when a streaming media download exceeds MAX_BLANK_NOTEBOOK_BYTES."""
+
+    def __init__(self, message: str, *, reported_size: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.reported_size = reported_size
+
+
+def _fn_accepts_kwarg(fn: Any, name: str) -> bool:
+    try:
+        params = inspect.signature(fn).parameters
+        return name in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        )
+    except (TypeError, ValueError):
+        return False
+
+
+def _get_header_ci(resp: Any, header_name: str) -> Optional[str]:
+    headers = getattr(resp, "headers", None)
+    if not headers:
+        return None
+    target = header_name.lower()
+    if isinstance(headers, dict):
+        for k, v in headers.items():
+            if str(k).lower() == target:
+                return str(v) if v is not None else None
+        return None
+    if hasattr(headers, "items"):
+        try:
+            for k, v in headers.items():
+                if str(k).lower() == target:
+                    return str(v) if v is not None else None
+        except Exception:
+            pass
+    if hasattr(headers, "get"):
+        val = headers.get(header_name)
+        if val is None:
+            val = headers.get(target)
+        return str(val) if val is not None else None
+    return None
+
+
+def _parse_json_dict(resp: Any, context: str) -> dict[str, Any]:
+    """Safely parse a Drive API JSON response and require a dict payload."""
+    if not hasattr(resp, "json"):
+        raise RuntimeError(f"{context}失败：响应缺少 JSON 解析方法")
+    try:
+        data = resp.json()
+    except (ValueError, TypeError) as exc:
+        snippet = str(getattr(resp, "text", "") or "").strip()[:120]
+        detail = f"（响应片段：{snippet}）" if snippet else ""
+        raise RuntimeError(f"{context}失败：Drive API 返回非 JSON 响应{detail}") from exc
+    if not isinstance(data, dict):
+        raise RuntimeError(
+            f"{context}失败：Drive API 返回了非对象 JSON（{type(data).__name__}）"
+        )
+    return data
+
+
+def _is_retryable_drive_response(resp: Any) -> bool:
+    """Return True for transient 429/503 or Drive API 403 rate-limit responses."""
+    status = getattr(resp, "status_code", 0)
+    if status in (429, 503):
+        return True
+    if status == 403:
+        try:
+            payload = resp.json()
+            if isinstance(payload, dict):
+                err = payload.get("error")
+                if isinstance(err, dict):
+                    errors = err.get("errors")
+                    if isinstance(errors, list):
+                        for entry in errors:
+                            if (
+                                isinstance(entry, dict)
+                                and str(entry.get("reason") or "") in RATE_LIMIT_REASONS
+                            ):
+                                return True
+                    msg = str(err.get("message") or "")
+                    if any(r in msg for r in RATE_LIMIT_REASONS):
+                        return True
+        except Exception:
+            pass
+    return False
+
+
+def _compute_retry_delay(resp: Any, retry_idx: int) -> float:
+    raw_ra = _get_header_ci(resp, "Retry-After")
+    if raw_ra is not None:
+        try:
+            val = float(raw_ra.strip())
+            if val > 0:
+                return min(val, 5.0)
+        except ValueError:
+            pass
+    return min(RETRY_BASE_DELAY_SEC * (2**retry_idx), 4.0)
+
+
 def _extract_google_api_error(resp: Any) -> str:
     status = getattr(resp, "status_code", "?")
     try:
@@ -166,7 +273,7 @@ def _extract_google_api_error(resp: Any) -> str:
 
 
 class _DriveApiClient:
-    """Thread-safe Google Drive API v3 client with automatic 401 token refresh (GET & PATCH only)."""
+    """Thread-safe Google Drive API v3 client with automatic 401 refresh & rate-limit retry (GET & PATCH only)."""
 
     def __init__(
         self,
@@ -174,10 +281,12 @@ class _DriveApiClient:
         *,
         token_minter: Callable[..., dict[str, Any]] = mint_drive_access_token,
         session_factory: Callable[[], Any] = create_proxied_session,
+        sleep_fn: Callable[[float], None] = time.sleep,
     ) -> None:
         self._drive_account = drive_account
         self._token_minter = token_minter
         self._session_factory = session_factory
+        self._sleep_fn = sleep_fn
         self._token_lock = threading.Lock()
         self._token_info: dict[str, Any] = self._mint_initial()
 
@@ -207,6 +316,86 @@ class _DriveApiClient:
             self._token_info = self._token_minter(self._drive_account, force_refresh=True)
             return str(self._token_info.get("access_token") or "")
 
+    def _send_with_retries(
+        self,
+        method: str,
+        url: str,
+        *,
+        params: Optional[dict[str, Any]] = None,
+        json_body: Optional[dict[str, Any]] = None,
+        timeout: int = REQUEST_TIMEOUT_SEC,
+        stream: bool = False,
+        on_response: Optional[Callable[[Any], Any]] = None,
+    ) -> Any:
+        upper = method.upper()
+        if upper not in ("GET", "PATCH"):
+            raise ValueError(f"Drive cleanup client only permits GET and PATCH, refused: {upper}")
+
+        refreshed_401 = False
+        transient_retries = 0
+        token = self._get_token()
+        while True:
+            retry_delay: Optional[float] = None
+            should_retry = False
+            sess = self._session_factory()
+            resp = None
+            close_resp = False
+            try:
+                headers = {"Authorization": f"Bearer {token}"}
+                if upper == "GET":
+                    get_kwargs: dict[str, Any] = {
+                        "headers": headers,
+                        "params": params,
+                        "timeout": timeout,
+                    }
+                    if stream and _fn_accepts_kwarg(sess.get, "stream"):
+                        get_kwargs["stream"] = True
+                    resp = sess.get(url, **get_kwargs)
+                else:
+                    resp = sess.patch(
+                        url,
+                        headers=headers,
+                        params=params,
+                        json=json_body,
+                        timeout=timeout,
+                    )
+
+                if resp.status_code == 401 and not refreshed_401:
+                    refreshed_401 = True
+                    close_resp = True
+                    should_retry = True
+                    token = self._refresh_token(token)
+                elif _is_retryable_drive_response(resp) and transient_retries < MAX_TRANSIENT_RETRIES:
+                    retry_delay = _compute_retry_delay(resp, transient_retries)
+                    transient_retries += 1
+                    close_resp = True
+                    should_retry = True
+                else:
+                    if on_response is not None:
+                        close_resp = True
+                        return on_response(resp)
+                    return resp
+            except Exception:
+                close_resp = True
+                raise
+            finally:
+                if close_resp and resp is not None:
+                    try:
+                        close_fn = getattr(resp, "close", None)
+                        if callable(close_fn):
+                            close_fn()
+                    except Exception:
+                        pass
+                try:
+                    sess.close()
+                except Exception:
+                    pass
+
+            if should_retry:
+                if retry_delay is not None and retry_delay > 0:
+                    self._sleep_fn(retry_delay)
+                continue
+
     def request(
         self,
         method: str,
@@ -216,36 +405,14 @@ class _DriveApiClient:
         json_body: Optional[dict[str, Any]] = None,
         timeout: int = REQUEST_TIMEOUT_SEC,
     ) -> Any:
-        upper = method.upper()
-        if upper not in ("GET", "PATCH"):
-            raise ValueError(f"Drive cleanup client only permits GET and PATCH, refused: {upper}")
-
-        token = self._get_token()
-        for attempt in range(2):
-            sess = self._session_factory()
-            try:
-                headers = {"Authorization": f"Bearer {token}"}
-                if upper == "GET":
-                    resp = sess.get(url, headers=headers, params=params, timeout=timeout)
-                else:
-                    resp = sess.patch(
-                        url,
-                        headers=headers,
-                        params=params,
-                        json=json_body,
-                        timeout=timeout,
-                    )
-            finally:
-                try:
-                    sess.close()
-                except Exception:
-                    pass
-
-            if resp.status_code == 401 and attempt == 0:
-                token = self._refresh_token(token)
-                continue
-            return resp
-        return resp  # pragma: no cover
+        return self._send_with_retries(
+            method,
+            url,
+            params=params,
+            json_body=json_body,
+            timeout=timeout,
+            stream=False,
+        )
 
     def list_colab_notebook_folders(self) -> list[dict[str, Any]]:
         escaped_name = _escape_drive_query_literal(COLAB_NOTEBOOKS_FOLDER_NAME)
@@ -257,6 +424,7 @@ class _DriveApiClient:
         )
         folders: list[dict[str, Any]] = []
         page_token: Optional[str] = None
+        seen_page_tokens: set[str] = set()
         for _ in range(5):
             params: dict[str, Any] = {
                 "q": query,
@@ -273,13 +441,16 @@ class _DriveApiClient:
                 raise RuntimeError(
                     f"查询 My Drive/Colab Notebooks 目录失败：{_extract_google_api_error(resp)}"
                 )
-            data = resp.json() if hasattr(resp, "json") else {}
-            for item in data.get("files") or []:
+            data = _parse_json_dict(resp, "查询 My Drive/Colab Notebooks 目录")
+            raw_files = data.get("files")
+            for item in (raw_files if isinstance(raw_files, list) else []):
                 if isinstance(item, dict) and item.get("id"):
                     folders.append(item)
-            page_token = data.get("nextPageToken")
-            if not page_token:
+            next_tok = str(data.get("nextPageToken") or "").strip()
+            if not next_tok or next_tok in seen_page_tokens:
                 break
+            seen_page_tokens.add(next_tok)
+            page_token = next_tok
         return folders
 
     def list_untitled_candidates(
@@ -299,8 +470,10 @@ class _DriveApiClient:
                 f"and mimeType != '{SHORTCUT_MIME_TYPE}'"
             )
             page_token: Optional[str] = None
-            while len(candidates) < max_scan:
-                page_size = min(100, max(10, max_scan - len(candidates)))
+            seen_page_tokens: set[str] = set()
+            pages_fetched = 0
+            while len(candidates) < max_scan and pages_fetched < MAX_LIST_PAGES:
+                pages_fetched += 1
                 params: dict[str, Any] = {
                     "q": query,
                     "fields": (
@@ -309,7 +482,7 @@ class _DriveApiClient:
                         "ownedByMe, webViewLink, capabilities(canTrash))"
                     ),
                     "orderBy": "modifiedTime desc",
-                    "pageSize": page_size,
+                    "pageSize": LIST_PAGE_SIZE,
                     "spaces": "drive",
                     "includeItemsFromAllDrives": "false",
                     "supportsAllDrives": "false",
@@ -321,8 +494,9 @@ class _DriveApiClient:
                     raise RuntimeError(
                         f"扫描 Colab Notebooks 文件列表失败：{_extract_google_api_error(resp)}"
                     )
-                data = resp.json() if hasattr(resp, "json") else {}
-                files = data.get("files") or []
+                data = _parse_json_dict(resp, "扫描 Colab Notebooks 文件列表")
+                raw_files = data.get("files")
+                files = raw_files if isinstance(raw_files, list) else []
                 for idx, item in enumerate(files):
                     if not isinstance(item, dict):
                         continue
@@ -347,28 +521,109 @@ class _DriveApiClient:
                         if data.get("nextPageToken") or has_more_in_page or folder_idx < len(folder_ids) - 1:
                             truncated = True
                         break
-                page_token = data.get("nextPageToken")
-                if not page_token:
+                next_tok = str(data.get("nextPageToken") or "").strip()
+                if not next_tok:
                     break
+                if next_tok in seen_page_tokens:
+                    logger.warning(
+                        "Detected repeated Drive nextPageToken cycle while scanning folder %s; stopping",
+                        folder_id,
+                    )
+                    break
+                seen_page_tokens.add(next_tok)
                 if len(candidates) >= max_scan:
                     truncated = True
                     break
+                if pages_fetched >= MAX_LIST_PAGES:
+                    truncated = True
+                    break
+                page_token = next_tok
             if len(candidates) >= max_scan:
                 break
 
         candidates.sort(key=lambda x: str(x.get("modifiedTime") or ""), reverse=True)
         return candidates, truncated
 
-    def download_file_bytes(self, file_id: str) -> bytes:
+    def get_file_metadata(self, file_id: str) -> Optional[dict[str, Any]]:
+        """Directly fetch live metadata for an explicit file ID outside the top-N listing."""
         url = f"{DRIVE_FILES_API_URL}/{quote(file_id, safe='')}"
-        resp = self.request("GET", url, params={"alt": "media"})
-        if resp.status_code >= 400:
-            raise RuntimeError(_extract_google_api_error(resp))
-        content = getattr(resp, "content", None)
-        if content is None:
-            txt = str(getattr(resp, "text", "") or "")
-            return txt.encode("utf-8")
-        return bytes(content)
+        resp = self.request(
+            "GET",
+            url,
+            params={
+                "fields": (
+                    "id, name, parents, mimeType, size, modifiedTime, trashed, "
+                    "ownedByMe, webViewLink, capabilities(canTrash)"
+                ),
+                "supportsAllDrives": "false",
+            },
+        )
+        if resp.status_code != 200:
+            if resp.status_code >= 500:
+                logger.warning(
+                    "Direct metadata lookup for %s failed: %s",
+                    file_id,
+                    _extract_google_api_error(resp),
+                )
+            return None
+        try:
+            return _parse_json_dict(resp, f"读取文件 {file_id} 元信息")
+        except RuntimeError as exc:
+            logger.warning("Direct metadata lookup for %s returned invalid JSON: %s", file_id, exc)
+            return None
+
+    def download_file_bytes(
+        self, file_id: str, *, max_bytes: int = MAX_BLANK_NOTEBOOK_BYTES
+    ) -> bytes:
+        url = f"{DRIVE_FILES_API_URL}/{quote(file_id, safe='')}"
+
+        def _read_bounded(resp: Any) -> bytes:
+            if resp.status_code >= 400:
+                raise RuntimeError(_extract_google_api_error(resp))
+
+            raw_cl = _get_header_ci(resp, "Content-Length")
+            cl = _parse_file_size(raw_cl)
+            if cl is not None and cl > max_bytes:
+                raise _FileTooLargeError(
+                    f"Content-Length {cl} exceeds limit {max_bytes}",
+                    reported_size=cl,
+                )
+
+            iter_fn = getattr(resp, "iter_content", None)
+            if callable(iter_fn):
+                buf = bytearray()
+                limit = max_bytes + 1
+                for chunk in iter_fn(chunk_size=DOWNLOAD_CHUNK_BYTES):
+                    if not chunk:
+                        continue
+                    if len(buf) + len(chunk) >= limit:
+                        raise _FileTooLargeError(
+                            f"Streamed body exceeds limit {max_bytes}",
+                            reported_size=cl,
+                        )
+                    buf.extend(chunk)
+                return bytes(buf)
+
+            content = getattr(resp, "content", None)
+            if content is None:
+                txt = str(getattr(resp, "text", "") or "")
+                raw_data = txt.encode("utf-8")
+            else:
+                raw_data = bytes(content)
+            if len(raw_data) > max_bytes:
+                raise _FileTooLargeError(
+                    f"Body size {len(raw_data)} exceeds limit {max_bytes}",
+                    reported_size=len(raw_data),
+                )
+            return raw_data
+
+        return self._send_with_retries(
+            "GET",
+            url,
+            params={"alt": "media"},
+            stream=True,
+            on_response=_read_bounded,
+        )
 
     def trash_file(self, file_id: str) -> dict[str, Any]:
         """Move a file to Google Drive Trash via PATCH `trashed=true` (NEVER permanent DELETE)."""
@@ -381,8 +636,8 @@ class _DriveApiClient:
         )
         if resp.status_code >= 400:
             raise RuntimeError(_extract_google_api_error(resp))
-        data = resp.json() if hasattr(resp, "json") else {}
-        if not isinstance(data, dict) or data.get("trashed") is not True:
+        data = _parse_json_dict(resp, f"将文件 {file_id} 移入回收站")
+        if data.get("trashed") is not True:
             raise RuntimeError("Drive API 未确认文件已进入回收站")
         return data
 
@@ -442,6 +697,14 @@ def _classify_candidate(
 
     try:
         raw = client.download_file_bytes(fid)
+    except _FileTooLargeError as exc:
+        if size is None and exc.reported_size is not None:
+            base_rec["size"] = exc.reported_size
+        return "skipped", {
+            **base_rec,
+            "reason": "file_too_large",
+            "reason_label": SKIP_REASON_LABELS["file_too_large"],
+        }
     except Exception as exc:
         logger.warning("Failed downloading candidate notebook %s (%s): %s", fname, fid, exc)
         return "skipped", {
@@ -478,6 +741,7 @@ def cleanup_blank_notebooks(
     max_scan: int = DEFAULT_MAX_SCAN,
     token_minter: Callable[..., dict[str, Any]] = mint_drive_access_token,
     session_factory: Callable[[], Any] = create_proxied_session,
+    sleep_fn: Callable[[float], None] = time.sleep,
 ) -> dict[str, Any]:
     """Scan and optionally trash blank `Untitled*.ipynb` notebooks in `My Drive/Colab Notebooks/`.
 
@@ -486,13 +750,24 @@ def cleanup_blank_notebooks(
     - `file_ids`: optional allowlist of file IDs (from preview). Passing an explicit empty list `[]`
       with `dry_run=False` safely trashes 0 files.
     """
+    raw_account = (account or "").strip()
+    raw_drive_account = (drive_account or "").strip()
     target = resolve_effective_drive_target(
-        compute_account=account,
-        explicit_drive_account=drive_account,
+        compute_account=raw_account,
+        explicit_drive_account=raw_drive_account,
     )
+    if (
+        raw_account
+        and not raw_drive_account
+        and target.get("compute_account_resolved") is False
+    ):
+        raise RuntimeError(
+            f"未找到指定的账号 '{raw_account}'（可能未登录或拼写有误），"
+            "已拒绝回退至当前激活账号的云盘。请检查账号名称/邮箱，或显式传入已授权的 drive_account。"
+        )
     resolved_drive_aid = str(target.get("drive_account") or "").strip()
     if not target.get("has_dfs_creds") or not resolved_drive_aid:
-        acct_disp = resolved_drive_aid or "当前账号"
+        acct_disp = resolved_drive_aid or raw_drive_account or raw_account or "当前账号"
         raise RuntimeError(
             f"账号 {acct_disp} 尚未完成零浏览器 Google Drive 授权，无法直连 Drive API 清理空白笔记本。"
             "请先在 ColabHub 面板右上角「账号管理」→「授权 Drive 账号」完成一次授权（Refresh Token 仅存本机 macOS Keychain）。"
@@ -534,6 +809,7 @@ def cleanup_blank_notebooks(
         resolved_drive_aid,
         token_minter=token_minter,
         session_factory=session_factory,
+        sleep_fn=sleep_fn,
     )
     drive_email = client.email
 
@@ -563,23 +839,49 @@ def cleanup_blank_notebooks(
 
     if requested_ids is not None:
         by_id = {str(c.get("id") or ""): c for c in candidates}
+        folder_id_set = set(folder_ids)
         filtered_candidates: list[dict[str, Any]] = []
         for req_id in requested_ids:
             matched = by_id.get(req_id)
             if matched is not None:
                 filtered_candidates.append(matched)
-            else:
-                skipped_files.append(
-                    {
-                        "id": req_id,
-                        "name": req_id,
-                        "size": None,
-                        "modified_time": "",
-                        "web_view_link": _build_colab_link(req_id),
-                        "reason": "not_found_or_out_of_scope",
-                        "reason_label": SKIP_REASON_LABELS["not_found_or_out_of_scope"],
-                    }
+                continue
+            # Explicit ID may fall outside top-max_scan window; fetch live metadata directly
+            # and strictly verify folder membership, filename, type, and non-trashed state.
+            meta = client.get_file_metadata(req_id)
+            if isinstance(meta, dict):
+                meta_id = str(meta.get("id") or req_id).strip()
+                meta_name = str(meta.get("name") or "").strip()
+                meta_mime = str(meta.get("mimeType") or "").strip()
+                raw_parents = meta.get("parents")
+                parent_list = (
+                    [str(p).strip() for p in raw_parents if isinstance(p, str)]
+                    if isinstance(raw_parents, list)
+                    else []
                 )
+                in_scope = (
+                    meta_id == req_id
+                    and meta.get("trashed") is not True
+                    and meta_mime not in (FOLDER_MIME_TYPE, SHORTCUT_MIME_TYPE)
+                    and is_untitled_notebook_name(meta_name)
+                    and any(p in folder_id_set for p in parent_list)
+                )
+                if in_scope:
+                    if not meta.get("id"):
+                        meta = {**meta, "id": req_id}
+                    filtered_candidates.append(meta)
+                    continue
+            skipped_files.append(
+                {
+                    "id": req_id,
+                    "name": req_id,
+                    "size": None,
+                    "modified_time": "",
+                    "web_view_link": _build_colab_link(req_id),
+                    "reason": "not_found_or_out_of_scope",
+                    "reason_label": SKIP_REASON_LABELS["not_found_or_out_of_scope"],
+                }
+            )
         inspect_targets = filtered_candidates
     else:
         inspect_targets = candidates

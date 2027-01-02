@@ -242,13 +242,22 @@
             lower.includes("無法使用") ||
             lower.includes("unavailable")));
       if (!isDowngrade) continue;
-      const m =
-        rawTxt.match(
-          /(?:已连接到|已連線至|connected\s+to(?:\s+an?)?)\s*(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/i
-        ) || rawTxt.match(/\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/i);
+      let hardware = "";
+      const clauseMatch = rawTxt.match(/(?:已连接到|已連線至|connected\s+to)\s*([\s\S]*)/i);
+      if (clauseMatch && clauseMatch[1]) {
+        const afterClause = clauseMatch[1];
+        const hwMatch = afterClause.match(
+          /\b(H100|G4|A100|L4|T4|V6e-?1|V5e-?1|V2-?8|V6e|V5e|TPU|CPU)\b/i
+        );
+        if (hwMatch) {
+          hardware = normalizeHwName(hwMatch[1]);
+        } else if (/\b(?:python\s*3|compute\s+engine)\b/i.test(afterClause)) {
+          hardware = "CPU";
+        }
+      }
       return {
         element: el,
-        hardware: m ? normalizeHwName(m[1]) : "",
+        hardware,
         text: rawTxt.slice(0, 180),
       };
     }
@@ -1558,8 +1567,13 @@
       opts.allowPreexistingDelete || opts.sniperOwnedTab || _sniperAllocatedInTab
     );
     const connHintNorm = normalizeHwName(conn.gpuHint || "");
+    const toastHw = (downgradeToast && downgradeToast.hardware) || "";
+    const effectiveToastHw =
+      conn.connected && conn.isCpu && toastHw && isHardwareAllowed(toastHw, targetHw, allowedTargets)
+        ? "CPU"
+        : toastHw;
     const observedDowngradeHw =
-      (downgradeToast && downgradeToast.hardware) ||
+      effectiveToastHw ||
       (conn.connected && conn.isCpu
         ? "CPU"
         : conn.connected && connHintNorm && !isGenericAccelHint(connHintNorm)
@@ -1679,8 +1693,16 @@
     }
 
     const afterHintNorm = normalizeHwName(afterConn.gpuHint || "");
+    const afterToastHw = (afterToast && afterToast.hardware) || "";
+    const effectiveAfterToastHw =
+      afterConn.connected &&
+      afterConn.isCpu &&
+      afterToastHw &&
+      isHardwareAllowed(afterToastHw, targetHw, allowedTargets)
+        ? "CPU"
+        : afterToastHw;
     const afterDownHw =
-      (afterToast && afterToast.hardware) ||
+      effectiveAfterToastHw ||
       (afterConn.connected && afterConn.isCpu
         ? "CPU"
         : afterConn.connected && afterHintNorm && !isGenericAccelHint(afterHintNorm)

@@ -918,14 +918,19 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
             if act == "stop":
                 if not (job_id or "").strip():
                     return srv._error_result("请指定要停止的任务 job_id")
-                job_meta = next(
-                    (
-                        j
-                        for j in srv.detached_job_manager.list_jobs(account=account, limit=100)
-                        if j.get("job_id") == job_id
-                    ),
-                    None,
-                )
+                if hasattr(srv.detached_job_manager, "get_job_meta"):
+                    job_meta = srv.detached_job_manager.get_job_meta(job_id)
+                elif hasattr(srv.detached_job_manager, "_find_job"):
+                    job_meta = srv.detached_job_manager._find_job(job_id)
+                else:
+                    job_meta = next(
+                        (
+                            j
+                            for j in srv.detached_job_manager.list_jobs(account="", limit=200)
+                            if j.get("job_id") == job_id
+                        ),
+                        None,
+                    )
                 if job_meta and job_meta.get("endpoint"):
                     srv.gpu_lease_manager.check_mutation_allowed(
                         str(job_meta["endpoint"]),
@@ -933,9 +938,21 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                         force=force,
                         action_label="停止后台任务",
                     )
-                res = await asyncio.to_thread(
-                    srv.detached_job_manager.stop_job, job_id=job_id, account=account
-                )
+                stop_fn = srv.detached_job_manager.stop_job
+                stop_kwargs: dict[str, Any] = {"job_id": job_id, "account": account}
+                try:
+                    sig = inspect.signature(stop_fn)
+                    if "owner" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        stop_kwargs["owner"] = owner
+                    if "force" in sig.parameters or any(
+                        p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values()
+                    ):
+                        stop_kwargs["force"] = force
+                except (TypeError, ValueError):
+                    pass
+                res = await asyncio.to_thread(stop_fn, **stop_kwargs)
                 notice = f"已终止后台任务 {res['job_id']}（{res['session']}）"
                 snap = await asyncio.to_thread(srv._collect_snapshot, notice, False, False, account)
                 return types.CallToolResult(
@@ -1110,14 +1127,22 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                 failed = res.get("failed_files") or []
                 if blanks:
                     verb = "待移入回收站" if res.get("dry_run") else "已移入回收站"
-                    shown = blanks[:20]
-                    names = ", ".join(
-                        f"{f['name']} ({f.get('cell_count', 0)} cell)"
-                        for f in shown
-                        if res.get("dry_run") or f.get("trashed")
+                    display_items = (
+                        blanks
+                        if res.get("dry_run")
+                        else [f for f in blanks if f.get("trashed")]
                     )
-                    if names:
-                        more = f" 等共 {len(blanks)} 个" if len(blanks) > len(shown) else ""
+                    if display_items:
+                        shown = display_items[:20]
+                        names = ", ".join(
+                            f"{f['name']} ({f.get('cell_count', 0)} cell)"
+                            for f in shown
+                        )
+                        more = (
+                            f" 等共 {len(display_items)} 个"
+                            if len(display_items) > len(shown)
+                            else ""
+                        )
                         lines.append(f"{verb}：{names}{more}")
                 if skipped:
                     shown_sk = skipped[:10]
@@ -1677,7 +1702,7 @@ def register_agent_tools(mcp: MCPServer, srv: Any) -> dict[str, Any]:
                         keep_local_dir,
                     )
                 )
-                if has_runtime_cfg:
+                if has_runtime_cfg or (session or "").strip():
                     await asyncio.to_thread(
                         srv._check_lease_for_session,
                         session,

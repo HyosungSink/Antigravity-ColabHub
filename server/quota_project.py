@@ -632,8 +632,11 @@ def ensure_quota_project(
 
     crm = crm_domain.rstrip("/")
     su = service_usage_domain.rstrip("/")
-    created_session = session_factory(creds) if session_factory else _make_gcp_session(creds)
+    created_session: Any = None
     try:
+        created_session = (
+            session_factory(creds) if session_factory else _make_gcp_session(creds)
+        )
         tried: set[str] = set()
         if excl_pid:
             tried.add(excl_pid)
@@ -719,18 +722,25 @@ def ensure_quota_project(
             flight.error = QuotaProjectError("BOOTSTRAP_FAILED", str(exc))
         raise
     finally:
-        try:
-            if hasattr(created_session, "close"):
-                created_session.close()
-        except Exception:
-            pass
-        try:
-            auth_req = getattr(created_session, "_auth_request", None)
-            auth_sess = getattr(auth_req, "session", None)
-            if auth_sess is not None and hasattr(auth_sess, "close"):
-                auth_sess.close()
-        except Exception:
-            pass
+        if created_session is not None:
+            try:
+                if hasattr(created_session, "close"):
+                    created_session.close()
+            except Exception:
+                pass
+            try:
+                auth_req = getattr(created_session, "_auth_request", None)
+                auth_sess = getattr(auth_req, "session", None)
+                if auth_sess is not None and hasattr(auth_sess, "close"):
+                    auth_sess.close()
+            except Exception:
+                pass
+            try:
+                auth_req_sess = getattr(created_session, "_auth_request_session", None)
+                if auth_req_sess is not None and hasattr(auth_req_sess, "close"):
+                    auth_req_sess.close()
+            except Exception:
+                pass
         with _inflight_lock:
             if _inflight_flights.get(flight_key) is flight:
                 _inflight_flights.pop(flight_key, None)
